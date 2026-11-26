@@ -82,7 +82,7 @@ public indirect enum ScriptExpression: Sendable {
                 try writeIndexed(target,indexValue(index),value)
             default: throw ResourceError.rejected("non_scalar_assignment")
             }
-            return .integer(1) // Inferred contract, docs/18; not native execution equivalence.
+            return .integer(1) // Inferred conversion behavior; native execution equivalence is unverified.
         case .binary(let op, let a, let b):
             // The reviewed logical path resolves both sides. Never use Swift short-circuit operators to evaluate operands.
             let av = try evaluateChild(a), bv = try evaluateChild(b)

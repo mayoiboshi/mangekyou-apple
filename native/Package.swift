@@ -7,8 +7,6 @@ let package = Package(
     products: [
         .library(name: "MangekyouCore", targets: ["MangekyouCore"]),
         .executable(name: "Mangekyou", targets: ["MangekyouApp"]),
-        .executable(name: "mangekyou-inspect", targets: ["MangekyouInspect"]),
-        .executable(name: "mangekyou-script", targets: ["MangekyouScript"])
     ],
     targets: [
         // The interpreter's dispatch frame exceeds the Swift worker-thread stack
@@ -18,11 +16,6 @@ let package = Package(
         ]),
         .target(name: "MangekyouMedia", dependencies: ["MangekyouCore"]),
         .executableTarget(name: "MangekyouApp", dependencies: ["MangekyouCore", "MangekyouMedia"]),
-        .executableTarget(name: "MangekyouInspect", dependencies: ["MangekyouCore", "MangekyouMedia"]),
-        .executableTarget(name: "MangekyouScript", dependencies: ["MangekyouCore", "MangekyouMedia"]),
-        .executableTarget(name: "SaveInterruptionProbe", dependencies: ["MangekyouCore"], path: "ResearchTools/SaveInterruptionProbe"),
-        .executableTarget(name: "BlurFilterProbe", dependencies: ["MangekyouCore", "MangekyouMedia"], path: "ResearchTools/BlurFilterProbe"),
-        .executableTarget(name: "ColorFilterProbe", dependencies: ["MangekyouCore", "MangekyouMedia"], path: "ResearchTools/ColorFilterProbe"),
         .testTarget(name: "MangekyouCoreTests", dependencies: ["MangekyouCore", "MangekyouMedia"])
     ]
 )
