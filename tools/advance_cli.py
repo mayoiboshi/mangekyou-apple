@@ -11,10 +11,64 @@ import subprocess
 from mangekyou_p0 import ROOT, ProbeError, absolute, read_bounded, safe_member_name, write_json
 from verify_native_scripts import fingerprints, validate_trace
 from control_state_analysis import processing_deadline
-from image_recipe import append_image_recipe
+from image_recipe import MAX_IMAGE_RECIPE_BYTES, append_image_recipe
 
 
 def sha(data):return hashlib.sha256(data).hexdigest()
+
+
+def validate_replay_receipts_catalog(receipts, catalog_bytes):
+    """Reject replay receipts that were captured against a different catalog."""
+    if not isinstance(receipts, dict) or not isinstance(catalog_bytes, bytes):
+        raise ProbeError('cli_replay_receipt_catalog_mismatch')
+    if receipts.get('corpus_report_sha256') != sha(catalog_bytes):
+        raise ProbeError('cli_replay_receipt_catalog_mismatch')
+
+
+def validate_post_menu_story_choice_scope(choices, *, verify_route_return, title_menu_target,
+                                          subsequent_buttons, publish_summary):
+    if len(choices) > 16 or any(not isinstance(choice, int) or choice not in range(6) for choice in choices):
+        raise ProbeError('cli_post_menu_story_choice_limit_or_value')
+    if choices and (not verify_route_return or title_menu_target != 'memory' or
+                    not subsequent_buttons or publish_summary):
+        raise ProbeError('cli_post_menu_story_choice_scope')
+
+
+def parse_bounded_pointer_sample(value, issue='cli_pointer_sample_invalid'):
+    if value is None:
+        return None
+    fields = value.split(',')
+    if len(fields) != 2:
+        raise ProbeError(issue)
+    try:
+        x, y = (int(field) for field in fields)
+    except ValueError as exc:
+        raise ProbeError(issue) from exc
+    if not (-32768 <= x <= 32767 and -32768 <= y <= 32767):
+        raise ProbeError(issue)
+    return x, y
+
+
+def direct_memory_route_allowed(*, target, verify_route_return, verify_story_route, script,
+                                replay_dir, save_dir, game_dir, system_file, system_exe,
+                                dispatch_stop_callback, pointer, publish_summary):
+    """Allow only a private startup replay with a pinned Mac profile to enter memory directly."""
+    return (target == 'memory' and not verify_route_return and not verify_story_route and
+            script == 'data0.pack/startup.s' and replay_dir is not None and save_dir is not None and
+            game_dir is not None and bool(system_file) and bool(system_exe) and
+            dispatch_stop_callback and pointer is not None and not publish_summary)
+
+
+def effective_stop_callback_dispatch(requested, title_menu_target):
+    """Title-menu targets require the native callback bridge even without an explicit flag."""
+    return bool(requested or title_menu_target is not None)
+
+
+def muted_audio_observer_allowed(*, enabled, verify_route_return, title_menu_target,
+                                 headless_movie_tools, publish_summary):
+    """Constrain muted AVAudioPlayer observation to a private sound-menu route."""
+    return (not enabled or (verify_route_return and title_menu_target == 'sound' and
+                            headless_movie_tools is not None and not publish_summary))
 
 
 def append_explicit_sources(requested, selected, cohort, index, lookup, allow_cross_cohort=False):
@@ -61,6 +115,20 @@ def resource_index_preflight(archive_report):
     )
 
 
+def redact_summary_diagnostics(value):
+    if isinstance(value, list):
+        return [redact_summary_diagnostics(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {}
+    for key, item in value.items():
+        if (key in ('stop_reason', 'stopReason', 'issue') or key.endswith(('_issue', 'Issue'))) and isinstance(item, str):
+            if not re.fullmatch(r'[A-Za-z_0-9]+', item):
+                item = 'script_error' if item.startswith('script_error: ') else 'runtime_error'
+        result[key] = redact_summary_diagnostics(item)
+    return result
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--assets-dir',required=True,type=Path);p.add_argument('--script',default='data0.pack/startup.s')
@@ -69,17 +137,30 @@ def main():
     p.add_argument('--maximum-steps',type=int,default=10_000)
     p.add_argument('--click-ticks',type=int)
     p.add_argument('--dispatch-stop-callback',action='store_true')
+    p.add_argument('--inspect-system-task',action='store_true',
+                   help='Run one explicitly requested linked system task in the private research route')
+    p.add_argument('--system-task-capture',type=Path,
+                   help='Supply one private PNG for an explicit system-task screen-capture request')
+    p.add_argument('--system-task-ticks',type=int,
+                   help='Bounded ticks supplied to the explicitly requested linked system task')
+    p.add_argument('--system-task-button-array')
+    p.add_argument('--system-task-button-index',type=int)
+    p.add_argument('--system-task-pointer',help='Explicit X,Y sample for one linked system-task button event')
+    p.add_argument('--system-task-click-pointer',help='Explicit X,Y canvas click without selecting a button in one linked system task')
+    p.add_argument('--system-task-pointer-move',help='Explicit X,Y pointer sample without click or button selection in one linked system task')
     p.add_argument('--message-click',action='store_true')
     p.add_argument('--message-clicks',type=int,choices=range(1,48001))
     p.add_argument('--button-index',type=int)
+    p.add_argument('--subsequent-button',action='append',default=[],help='Private ordered stop-callback input as ARRAY:INDEX; may be repeated')
     p.add_argument('--story-choice',type=int,choices=range(6),action='append',default=[])
+    p.add_argument('--post-menu-story-choice',type=int,choices=range(6),action='append',default=[])
     p.add_argument('--verify-route-return',action='store_true',
                    help='Open and cancel the title load menu, then require every supplied choice and a return to title')
     p.add_argument('--verify-story-route',action='store_true',
                    help='Start from the title and require every supplied story choice and a return to title')
     p.add_argument('--research-label-read-status',action='store_true',
                    help='Use the explicitly inferred label-read candidate in a fresh read-only replay')
-    p.add_argument('--title-menu-target',choices=('album','memory','sound'),
+    p.add_argument('--title-menu-target',choices=('album','memory','sound','config'),
                    help='After the verified route returns to title, try the named extra menu')
     p.add_argument('--load-task-capture',type=Path)
     p.add_argument('--save-dir',type=Path,help='Read-only save directory for load-menu or private system-data research')
@@ -90,11 +171,15 @@ def main():
     p.add_argument('--scene-preview-background',help='Local resource path for strict final-frame compositing')
     p.add_argument('--replay-dir',type=Path,help='Reuse a private combined catalog, image recipe and resource receipts')
     p.add_argument('--pointer',help='Explicit input sample X,Y for the stop callback')
+    p.add_argument('--initial-pointer-sample',
+                   help='Explicit bounded X,Y sample supplied before script execution')
     p.add_argument('--movie-source')
     p.add_argument('--large-movie-source', help='One pinned local Ogg movie up to 192 MiB')
     p.add_argument('--audio-source',action='append',default=[])
     p.add_argument('--wave-source',action='append',default=[])
     p.add_argument('--headless-movie-tools',type=Path)
+    p.add_argument('--research-muted-audio-observer', action='store_true',
+                   help='Probe one private sound-menu route with AVAudioPlayer force-muted and bounded lifetime')
     p.add_argument('--image-source',action='append',default=[])
     p.add_argument('--image-audit',type=Path,action='append',default=[])
     p.add_argument('--plain-image-source',action='append',default=[])
@@ -111,24 +196,97 @@ def main():
     report_mode.add_argument('--publish-summary',action='store_true',help='Write a reviewed milestone summary under reports/p1')
     p.add_argument('--full-trace',action='store_true',help='Retain and validate every execution record')
     p.add_argument('--source-visits',action='store_true',help='Record bounded source-entry metadata in private output')
+    p.add_argument('--inspect-button-availability',action='store_true',help='Record private candidate lock/enable state for live buttons')
+    p.add_argument('--inspect-message-surfaces',action='store_true',help='Record private candidate text-surface state without text payloads')
     p.add_argument('--source-coverage',help='Record executed command and label locations for one pinned source in private output')
     p.add_argument('--stage',default='round29');a=p.parse_args()
+    direct_memory_route = direct_memory_route_allowed(
+        target=a.title_menu_target, verify_route_return=a.verify_route_return,
+        verify_story_route=a.verify_story_route, script=a.script, replay_dir=a.replay_dir,
+        save_dir=a.save_dir, game_dir=a.game_dir, system_file=a.research_system_file,
+        system_exe=a.research_system_exe, dispatch_stop_callback=a.dispatch_stop_callback,
+        pointer=a.pointer, publish_summary=a.publish_summary)
+    effective_dispatch_stop_callback = effective_stop_callback_dispatch(
+        a.dispatch_stop_callback, a.title_menu_target)
+    if not muted_audio_observer_allowed(
+        enabled=a.research_muted_audio_observer, verify_route_return=a.verify_route_return,
+        title_menu_target=a.title_menu_target, headless_movie_tools=a.headless_movie_tools,
+        publish_summary=a.publish_summary):
+        p.error('--research-muted-audio-observer requires private --verify-route-return --title-menu-target sound and --headless-movie-tools')
     if a.scene_preview_background and a.publish_summary:
         p.error('--scene-preview-background requires private output')
     if a.source_visits and a.publish_summary:
         p.error('--source-visits requires private output')
+    if a.inspect_button_availability and a.publish_summary:
+        p.error('--inspect-button-availability requires private output')
+    if a.inspect_message_surfaces and a.publish_summary:
+        p.error('--inspect-message-surfaces requires private output')
+    if a.subsequent_button and (not (a.verify_route_return or direct_memory_route) or a.publish_summary):
+        p.error('--subsequent-button requires a private strict route replay or direct memory replay')
+    if len(a.subsequent_button)>16 or any(
+        not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}:[0-9]{1,9}', value)
+        for value in a.subsequent_button
+    ):
+        p.error('--subsequent-button requires bounded ARRAY:INDEX values')
+    try:
+        validate_post_menu_story_choice_scope(
+            a.post_menu_story_choice, verify_route_return=a.verify_route_return,
+            title_menu_target=a.title_menu_target, subsequent_buttons=a.subsequent_button,
+            publish_summary=a.publish_summary)
+    except ProbeError as exc:
+        p.error(str(exc))
+    initial_pointer_sample = parse_bounded_pointer_sample(a.initial_pointer_sample,
+        issue='cli_initial_pointer_sample_invalid')
     if a.source_coverage and a.publish_summary:
         p.error('--source-coverage requires private output')
     coverage_source = safe_member_name(a.source_coverage) if a.source_coverage else None
     scene_background = safe_member_name(a.scene_preview_background) if a.scene_preview_background else None
+    system_task_capture = absolute(a.system_task_capture) if a.system_task_capture else None
+    if system_task_capture:
+        if not a.inspect_system_task or system_task_capture.is_symlink() or ROOT/'private' not in system_task_capture.parents:
+            raise ProbeError('cli_system_task_capture_scope')
+        capture_data = read_bounded(system_task_capture, 8 * 1024 * 1024)
+        if not capture_data.startswith(b'\x89PNG\r\n\x1a\n'):
+            raise ProbeError('cli_system_task_capture_not_png')
+    if a.system_task_ticks is not None and (not a.inspect_system_task or not 0 <= a.system_task_ticks <= 3_000_000):
+        raise ProbeError('cli_system_task_ticks_scope')
+    system_task_button_parts=(a.system_task_button_array is not None,
+                              a.system_task_button_index is not None,
+                              a.system_task_pointer is not None)
+    if any(system_task_button_parts):
+        if (not a.inspect_system_task or not all(system_task_button_parts) or
+            not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,63}',a.system_task_button_array) or
+            not 0 <= a.system_task_button_index <= 128):
+            raise ProbeError('cli_system_task_button_scope')
+        try:
+            x,y=(int(value) for value in a.system_task_pointer.split(','))
+        except Exception as exc:
+            raise ProbeError('cli_system_task_pointer_invalid') from exc
+        if not (0<=x<1280 and 0<=y<720):raise ProbeError('cli_system_task_pointer_invalid')
+    if a.system_task_click_pointer is not None:
+        if not a.inspect_system_task or any(system_task_button_parts):
+            raise ProbeError('cli_system_task_click_pointer_scope')
+        try:
+            click_x,click_y=(int(value) for value in a.system_task_click_pointer.split(','))
+        except Exception as exc:
+            raise ProbeError('cli_system_task_click_pointer_invalid') from exc
+        if not (0<=click_x<1280 and 0<=click_y<720):raise ProbeError('cli_system_task_click_pointer_invalid')
+    if a.system_task_pointer_move is not None:
+        if not a.inspect_system_task or any(system_task_button_parts) or a.system_task_click_pointer is not None:
+            raise ProbeError('cli_system_task_pointer_move_scope')
+        try:
+            move_x,move_y=(int(value) for value in a.system_task_pointer_move.split(','))
+        except Exception as exc:
+            raise ProbeError('cli_system_task_pointer_move_invalid') from exc
+        if not (0<=move_x<1280 and 0<=move_y<720):raise ProbeError('cli_system_task_pointer_move_invalid')
     research_system_file = safe_member_name(a.research_system_file) if a.research_system_file else None
     research_system_exe = safe_member_name(a.research_system_exe) if a.research_system_exe else None
     research_system_output = safe_member_name(a.research_system_output) if a.research_system_output else None
     if bool(research_system_file) != bool(research_system_exe):
         p.error('--research-system-file and --research-system-exe must be supplied together')
     if research_system_file and (len(research_system_file.split('/')) != 1 or not a.save_dir or not a.game_dir or
-                                 not (a.verify_route_return or a.verify_story_route) or a.publish_summary):
-        p.error('--research-system-file requires a private strict route replay, --save-dir and --game-dir')
+                                 not (a.verify_route_return or a.verify_story_route or direct_memory_route) or a.publish_summary):
+        p.error('--research-system-file requires a private route replay, --save-dir and --game-dir')
     if research_system_output and (not research_system_file or len(research_system_output.split('/')) != 1 or a.publish_summary):
         p.error('--research-system-output requires a private system-data input and a leaf filename')
     if a.verify_route_return:
@@ -140,9 +298,11 @@ def main():
         p.error('--verify-story-route requires story choices, private output and no load-task verification')
     if a.source_override and (not (a.verify_story_route or a.verify_route_return) or a.publish_summary):
         p.error('--source-override requires a private strict route replay')
-    if a.title_menu_target and not a.verify_route_return:
-        p.error('--title-menu-target requires --verify-route-return')
-    if a.research_label_read_status and (not (a.verify_route_return or a.verify_story_route) or
+    if a.title_menu_target and not a.verify_route_return and not (
+        (a.title_menu_target == 'config' and not a.verify_story_route) or direct_memory_route
+    ):
+        p.error('--title-menu-target requires --verify-route-return (or a private config/direct-memory route)')
+    if a.research_label_read_status and (not (a.verify_route_return or a.verify_story_route or direct_memory_route) or
                                          (a.save_dir and not research_system_file) or a.publish_summary):
         p.error('--research-label-read-status requires a fresh private read-only route replay')
     if a.replay_dir and any((a.resource_index, a.image_source, a.image_audit,
@@ -178,15 +338,24 @@ def main():
         raise ProbeError('cli_research_system_output_exists')
     compiled_sources=[ROOT/'native/Package.swift',*sorted((ROOT/'native/Sources').rglob('*.swift'))]
     sources={s.relative_to(ROOT).as_posix():sha(read_bounded(s)) for s in compiled_sources}
-    compiled=subprocess.run(['swift','build','--package-path',str(ROOT/'native'),'-c','release','--product','mangekyou-script'],capture_output=True,timeout=120,cwd=ROOT)
-    (private/'build.log').write_bytes(compiled.stdout+compiled.stderr)
+    build_log = private / 'build.log'
+    try:
+        compiled = subprocess.run(
+            ['swift', 'build', '--package-path', str(ROOT / 'native'), '-c', 'release',
+             '--product', 'mangekyou-script'],
+            capture_output=True, timeout=600, cwd=ROOT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        build_log.write_bytes((exc.stdout or b'') + (exc.stderr or b''))
+        raise ProbeError('cli_progress_build_timeout') from exc
+    build_log.write_bytes(compiled.stdout + compiled.stderr)
     if compiled.returncode:raise ProbeError('cli_progress_build_failed')
     binary=(ROOT/'native/.build/release/mangekyou-script').resolve();raw=read_bounded(binary)
     if ROOT/'native/.build' not in binary.parents or raw[:4]!=b'\xcf\xfa\xed\xfe' or struct.unpack_from('<I',raw,4)[0]!=0x0100000c:raise ProbeError('cli_progress_binary_not_owned_arm64')
     binary_sha=sha(raw);manifest=ROOT/'reports/p1/corpus-report.json';manifest_bytes=read_bounded(manifest)
     items=json.loads(manifest_bytes)['items'];index={i['source_file']:i for i in items}
     if not 1<=len(items)<=2000 or len(index)!=len(items) or script not in index:raise ProbeError('cli_progress_catalog_identity')
-    image_sources=set();movie_source=None;recipe_path=None
+    image_sources=set();movie_source=None;recipe_path=None;partial_image_audits=[]
     extra_entries=[];recipes=[]
     def add_image(name,suffix):
         name=safe_member_name(name)
@@ -203,10 +372,14 @@ def main():
     for name,audit_path in zip(a.image_source,a.image_audit):
         content=add_image(name,'.b')
         audit=json.loads(read_bounded(absolute(audit_path),1024*1024))
-        append_image_recipe(recipes, content, audit)
+        partial = append_image_recipe(recipes, content, audit)
+        if partial:
+            partial_image_audits.append(dict(source_file=name, **partial))
 
     if recipes:
         recipe_path=private/'image-recipe.json'
+        recipe_size=len(json.dumps(recipes, indent=2, ensure_ascii=False).encode('utf-8'))+1
+        if recipe_size>MAX_IMAGE_RECIPE_BYTES:raise ProbeError('cli_image_recipe_size_limit')
         write_json(recipe_path,recipes)
     if a.movie_source:
         movie_source=safe_member_name(a.movie_source)
@@ -263,6 +436,7 @@ def main():
         pinned = json.loads(read_bounded(receipts, 8*1024*1024))
         if pinned.get('source_cohort') != a.source_cohort:
             raise ProbeError('cli_progress_seed_cohort_mismatch')
+        validate_replay_receipts_catalog(pinned, manifest_bytes)
         items = json.loads(manifest_bytes)['items']
         index = {entry['source_file']: entry for entry in items}
         if len(index) != len(items) or not 1 <= len(items) <= 2000 or script not in index:
@@ -336,13 +510,22 @@ def main():
         command=[str(binary),'--assets-dir',str(assets),'--script',script,'--experimental-run','--maximum-steps',str(a.maximum_steps),'--catalog',str(manifest)]
         if not (a.full_trace or a.publish_summary):command.append("--compact-trace")
         if a.source_visits:command.append('--source-visits')
+        if a.inspect_button_availability:command.append('--inspect-button-availability')
+        if a.inspect_message_surfaces:command.append('--inspect-message-surfaces')
         if a.research_label_read_status:command.append('--research-label-read-status')
         if coverage_source:command += ['--source-coverage',coverage_source]
         if a.resource_cache:command += ["--resource-cache",str(absolute(a.resource_cache))]
         if a.resource_provider:command += ["--resource-provider",str(absolute(a.resource_provider))]
         if a.game_dir:command+=['--game-dir',str(absolute(a.game_dir))]
         if a.headless_movie_tools:command+=['--headless-movie-tools',str(absolute(a.headless_movie_tools))]
+        if a.research_muted_audio_observer:
+            command += ['--observe-live-audio', '--research-audible-volume-filter',
+                        '--research-muted-volume-output', '--live-audio-max-starts', '8192',
+                        '--live-audio-max-seconds', '3600']
+        if initial_pointer_sample is not None:
+            command += ['--initial-pointer-sample', f'{initial_pointer_sample[0]},{initial_pointer_sample[1]}']
         for choice in a.story_choice:command+=['--story-choice',str(choice)]
+        for choice in a.post_menu_story_choice:command+=['--post-menu-story-choice',str(choice)]
         if scene_background:
             command += ['--scene-preview-background', scene_background, '--require-complete-scene-preview']
         if a.verify_route_return:
@@ -355,6 +538,8 @@ def main():
                 command += ['--title-menu-target', a.title_menu_target]
         elif a.verify_story_route:
             command += ['--start-from-title','--require-route-return']
+        elif a.title_menu_target:
+            command += ['--title-menu-target', a.title_menu_target]
         if save_directory:
             command += ['--save-dir', str(save_directory)]
         if research_system_file:
@@ -364,8 +549,20 @@ def main():
             output_relative = f"{private.relative_to(ROOT/'private').as_posix()}/{research_system_output}"
             command += ['--research-system-output',output_relative]
         if a.button_index is not None:command+=['--button-index',str(a.button_index)]
+        for value in a.subsequent_button:command += ['--subsequent-button',value]
         if a.pointer is not None:command+=['--pointer',a.pointer]
-        if a.dispatch_stop_callback:command+=['--dispatch-stop-callback']
+        if effective_dispatch_stop_callback:command+=['--dispatch-stop-callback']
+        if a.inspect_system_task:command+=['--inspect-load-task']
+        if system_task_capture:command += ['--load-task-capture', str(system_task_capture)]
+        if a.system_task_ticks is not None:command += ['--load-task-ticks', str(a.system_task_ticks)]
+        if all(system_task_button_parts):
+            command += ['--system-task-button-array',a.system_task_button_array,
+                        '--system-task-button-index',str(a.system_task_button_index),
+                        '--system-task-pointer',a.system_task_pointer]
+        if a.system_task_click_pointer is not None:
+            command += ['--system-task-click-pointer',a.system_task_click_pointer]
+        if a.system_task_pointer_move is not None:
+            command += ['--system-task-pointer-move',a.system_task_pointer_move]
         if a.message_click:command+=['--message-click']
         if a.message_clicks:command+=['--message-clicks',str(a.message_clicks)]
         if a.click_ticks is not None:command+=['--click-ticks',str(a.click_ticks)]
@@ -375,7 +572,7 @@ def main():
         stderr_path = private/f'attempt-{attempt:02}-stderr.log'
         with stderr_path.open('wb') as stderr:
             run=subprocess.run(command,stdout=subprocess.PIPE,stderr=stderr,
-                               timeout=3600 if a.resource_provider or a.verify_route_return or a.verify_story_route else 150,cwd=ROOT)
+                               timeout=3600 if a.resource_provider or a.verify_route_return or a.verify_story_route or direct_memory_route else 150,cwd=ROOT)
         if run.returncode not in {0,2} or len(run.stdout)>512*1024*1024:raise ProbeError(f'cli_progress_process_failure: exit={run.returncode}, output_bytes={len(run.stdout)}')
         if not run.stdout:
             raise ProbeError(f'cli_progress_missing_json: exit={run.returncode}, see {stderr_path}')
@@ -434,10 +631,11 @@ def main():
         else:
             system_output_receipt = dict(status='unsupported',path=research_system_output_path.relative_to(ROOT).as_posix(),
                 issue='research_system_output_not_written')
-    report=dict(large_movie_resource=index.get(large_movie_source),story_choices=a.story_choice,message_click=a.message_click,message_clicks=a.message_clicks,audio_resource=index.get(audio_sources[-1]) if audio_sources else None,audio_resources=[index[name] for name in audio_sources],headless_movie_decode=bool(a.headless_movie_tools),movie_resource=index.get(movie_source),supplied_click_tick_budget=a.click_ticks,maximum_steps=a.maximum_steps,dispatch_stop_callback=a.dispatch_stop_callback,pointer_sample=a.pointer,button_index=a.button_index,wave_resources=[index[name] for name in sorted(image_sources) if name.endswith(".wav")],image_resources=[index[name] for name in sorted(image_sources) if not name.endswith(".wav")],configuration_source=dict(source_file='GameData/System/config.txt',sha256=config_sha) if config_sha else None,schema_version=1,status='inferred',dataset='real',scope='One explicit source-cohort CLI path; no original package winner or complete-game claim',
+    report=dict(large_movie_resource=index.get(large_movie_source),story_choices=a.story_choice,post_menu_story_choices=a.post_menu_story_choice,message_click=a.message_click,message_clicks=a.message_clicks,audio_resource=index.get(audio_sources[-1]) if audio_sources else None,audio_resources=[index[name] for name in audio_sources],headless_movie_decode=bool(a.headless_movie_tools),muted_audio_observer=bool(a.research_muted_audio_observer),movie_resource=index.get(movie_source),supplied_click_tick_budget=a.click_ticks,maximum_steps=a.maximum_steps,dispatch_stop_callback=effective_dispatch_stop_callback,pointer_sample=a.pointer,initial_pointer_sample=initial_pointer_sample,button_index=a.button_index,wave_resources=[index[name] for name in sorted(image_sources) if name.endswith(".wav")],image_resources=[index[name] for name in sorted(image_sources) if not name.endswith(".wav")],configuration_source=dict(source_file='GameData/System/config.txt',sha256=config_sha) if config_sha else None,schema_version=1,status='inferred',dataset='real',scope='One explicit source-cohort CLI path; no original package winner or complete-game claim',
         profile=final['profile'],source_cohort=a.source_cohort,source_choice_is_original_precedence='not_tested',
         native_binary_sha256=binary_sha,native_source_sha256=sources,corpus_report_sha256=sha(manifest_bytes),
         selection_seed_sha256=seed_sha,resource_index_sha256=index_sha,attempts=attempts,selected_sources=[dict(source_file=s,sha256=index[s]['sha256']) for s in selected],
+        partial_image_audits=partial_image_audits,
         phase=final['phase'],steps=final['steps'],stop_reason=final.get('stopReason'),location=final.get('currentLocation'),
         terminal_command=final['trace'][-1].get('command') if final['trace'] else None,
         source_snapshot_count=final.get('sourceSnapshotCount'),loaded_programs=final.get('moduleSnapshotCount'),
@@ -471,6 +669,12 @@ def main():
             report['title_menu_target'] = a.title_menu_target
             report['title_menu_status'] = 'inferred' if run.returncode == 0 and len(budget.get('titleMenuActions', [])) == 2 else 'unsupported'
             report['title_menu_issue'] = record.get('issue')
+    elif direct_memory_route:
+        budget = record.get('replayBudget') or {}
+        report['title_menu_target'] = 'memory'
+        report['title_menu_status'] = 'inferred' if run.returncode == 0 and len(budget.get('titleMenuActions', [])) == 2 else 'unsupported'
+        report['title_menu_issue'] = record.get('issue')
+        report['title_menu_replay_budget'] = budget
     if scene_background:
         preview = record.get('scenePreview')
         report['scene_preview_status'] = (
@@ -479,8 +683,10 @@ def main():
         )
         if report['scene_preview_status'] == 'unsupported':
             report['scene_preview_issue'] = record.get('scenePreviewIssue') or 'scene_preview_incomplete'
+    if a.publish_summary:
+        report = redact_summary_diagnostics(report)
     write_json(report_path,report)
-    print(json.dumps(dict(steps=final['steps'],stop=final.get('stopReason'),selected_sources=len(selected),checked_sources=len(cache))))
+    print(json.dumps(dict(steps=final['steps'],stop=report['stop_reason'],selected_sources=len(selected),checked_sources=len(cache))))
     return run.returncode if a.verify_route_return or a.verify_story_route or scene_background else 0
 
 

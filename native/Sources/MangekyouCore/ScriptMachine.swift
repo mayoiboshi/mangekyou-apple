@@ -329,6 +329,7 @@ public struct ScriptMachineSummary: Encodable, Sendable {
     public let currentLocation: ScriptLocation?
     public let stopReason: String?
     public let saveWriteIssue: String?
+    public let unboundScalarNameSHA256: String?
     public let displayConfigurationHostStatus: EvidenceStatus
     public let displayRefreshRequested: Bool
     public let callDepth: Int
@@ -351,8 +352,31 @@ public struct ScriptMachineSummary: Encodable, Sendable {
     public let sourceCoverage: ScriptSourceCoverage?
 }
 
+public struct DisplayConfigurationHostRequest: Sendable, Equatable {
+    public let revision: UInt64
+    public let fullScreen: Int32?
+    public let interlace: Int32?
+    public let refreshRequested: Bool
+}
+
+package struct ResearchButtonAvailabilitySnapshot: Encodable, Sendable {
+    package let handle: UInt64
+    package let placement: [Int32]?
+    package let scriptTarget: String?
+    package let userIntegers: [Int: Int32]
+    package let knownLockByte: UInt8?
+    package let enabled: Bool
+    package let actionSelectionUnknown: Bool
+    package let status: EvidenceStatus = .inferred
+    package let scope = "candidate interpreter button state; original engine equivalence not_tested"
+}
+
 /// Explicit opt-in required. Unknowns are terminal; they are never advanced past.
 public struct ScriptMachine: Sendable {
+    public struct StopCallbackButton: Sendable, Equatable {
+        public let array: String
+        public let index: Int32
+    }
     package struct ScriptStepFailure: Sendable {
         package let location: ScriptLocation
         package let programSourceFile: String
@@ -423,6 +447,7 @@ public struct ScriptMachine: Sendable {
     private var sourceCoverageTruncated = false
     public private(set) var lastResult: ScriptValue?
     public private(set) var stopReason: String?
+    package private(set) var unboundScalarNameSHA256: String?
     public private(set) var pc: Int
     package private(set) var scriptStepFailure: ScriptStepFailure?
     private var macExceptionBackupTestFailure: (programSourceSHA256: String, programCounter: Int, reason: String)?
@@ -440,6 +465,8 @@ public struct ScriptMachine: Sendable {
         package let trackEnableMotion: Int32?
         package let thumbEnableMotion: Int32?
         package let progressEnableMotion: Int32?
+        package let callbackName: String?
+        package let hitTrackSize: SIMD2<Int32>?
         package let placement: [Int32]
         package let placementSet: Bool
         package let value: Int32
@@ -452,12 +479,37 @@ public struct ScriptMachine: Sendable {
         let rendering: EvidenceStatus = .unsupported
         let pointerInput: EvidenceStatus = .unsupported
     }
+    package struct SoundmodeBarControl: Sendable, Identifiable {
+        package let handle: UInt64
+        package let callbackName: String
+        package let origin: SIMD2<Int32>
+        package let trackSize: SIMD2<Int32>
+        package let value: Int32
+        package let maximum: Int32
+        package let locked: Bool
+        package var id: UInt64 { handle }
+    }
+    package var soundmodeBarControls: [SoundmodeBarControl] {
+        unrenderedBarSnapshots.compactMap { bar in
+            guard let callback = bar.callbackName, let size = bar.hitTrackSize,
+                  bar.placementSet, bar.placement.count >= 2,
+                  size.x > 0, size.y > 0,
+                  bar.resources.count == 3, let track = bar.resources[1],
+                  SoundmodeBarPointerCandidate.supports(callback: callback,
+                      trackSHA256: track.sourceSHA256, trackSize: size),
+                  bar.maximum > 0 else { return nil }
+            return .init(handle: bar.handle, callbackName: asciiLower(callback),
+                         origin: SIMD2(bar.placement[0], bar.placement[1]), trackSize: size, value: bar.value,
+                         maximum: bar.maximum, locked: bar.locked)
+        }
+    }
     package var unrenderedBarSnapshots: [UnrenderedBarSnapshot] {
         storage.bars.keys.sorted().compactMap { handle in
             guard let bar = storage.bars[handle], bar.enabled else { return nil }
             return .init(handle: handle, resources: bar.resources, resourceLoadMode: bar.resourceLoadMode,
                          childVolumeType: bar.childVolumeType, trackEnableMotion: bar.trackEnableMotion,
                          thumbEnableMotion: bar.thumbEnableMotion, progressEnableMotion: bar.progressEnableMotion,
+                         callbackName: bar.userStrings[0], hitTrackSize: bar.hitTrackSize,
                          placement: bar.placement, placementSet: bar.placementSet,
                          value: bar.value, maximum: bar.maximum, locked: bar.locked, lockStateChanged: bar.lockStateChanged,
                          transitionStart: bar.transitionStart,
@@ -553,6 +605,11 @@ public struct ScriptMachine: Sendable {
 
     /// Opt in only when the host provides the game's sound-manager settings.
     public mutating func configureHeadlessDirectSound(channelCount: Int32, lockMilliseconds: Int32) throws {
+        try configureDirectSoundHost(channelCount: channelCount, lockMilliseconds: lockMilliseconds)
+    }
+
+    /// Bounded host configuration adapter shared by the CLI observer and Mac player.
+    package mutating func configureDirectSoundHost(channelCount: Int32, lockMilliseconds: Int32) throws {
         guard executedSteps == 0, (1...16).contains(channelCount), (0...60_000).contains(lockMilliseconds) else {
             throw ResourceError.rejected("direct_sound_configuration_outside_profile")
         }
@@ -581,6 +638,7 @@ public struct ScriptMachine: Sendable {
         fileprivate var macSafetyBackupWithoutThumbnail = false
         fileprivate var temporary: Bool { temporaryMode != nil }
         package var needsThumbnail: Bool { memoryOptions == nil && !macSafetyBackupWithoutThumbnail }
+        package var isMacExceptionBackup: Bool { macSafetyBackupWithoutThumbnail }
         fileprivate let metadata: [String]
         fileprivate let resumeIndex: Int
     }
@@ -1603,6 +1661,8 @@ public struct ScriptMachine: Sendable {
         package var savedLayerTimeCandidate: [Int32]? = nil
         package var savedLayerAuxiliaryCandidate: [Int32]? = nil
         package var filterOverrides: [Int32: String] = [:]
+        package var imageColor: (multiply: Int32, add: Int32, duration: Int32)? = nil
+        package var imageBlendMode: Int32? = nil
     }
 
     /// State for the audited window animation's effect on separately drawn controls.
@@ -1742,6 +1802,20 @@ public struct ScriptMachine: Sendable {
         return offset
     }
 
+    package var researchButtonAvailabilitySnapshots: [ResearchButtonAvailabilitySnapshot] {
+        storage.buttons.sorted().map { handle in
+            ResearchButtonAvailabilitySnapshot(
+                handle: handle,
+                placement: storage.buttonPlacement[handle],
+                scriptTarget: storage.buttonScriptTargets[handle],
+                userIntegers: storage.buttonUserIntegers[handle] ?? [:],
+                knownLockByte: storage.unknownSavedButtonLocks.contains(handle)
+                    ? nil : storage.buttonLocks[handle, default: 0],
+                enabled: storage.enabledButtons.contains(handle),
+                actionSelectionUnknown: storage.buttonActionSelectionUnknown.contains(handle))
+        }
+    }
+
     public var staticImageLayers: [StaticImageLayer] {
         let sampleTitlePlacement = canStartFromTitle
         func hasUnappliedTransform(_ transform: ScriptStorage.ImageTransform?) -> Bool {
@@ -1804,7 +1878,11 @@ public struct ScriptMachine: Sendable {
                                         ? image.savedLayerTimeSnapshot?.times : nil,
                                     savedLayerAuxiliaryCandidate: executedSteps == 0 && image.savedLayerTimeSnapshot?.visualTick == storage.visualTicks
                                         ? image.savedLayerTimeSnapshot?.auxiliary : nil,
-                                    filterOverrides: image.filterOverrides)
+                                    filterOverrides: image.filterOverrides,
+                                    imageColor: (image.colorMultiply ?? 0x00ff_ffff, image.colorAdd ?? 0,
+                                                 image.colorTransitionActive && image.colorTransitionChangesRGB != false
+                                                    ? (image.colorRequest?.duration ?? -1) : 0),
+                                    imageBlendMode: image.blendMode)
         }
         let buttons: [StaticImageLayer] = storage.enabledButtons.compactMap { handle in
             let container = storage.buttonResources[handle]
@@ -2027,6 +2105,8 @@ public struct ScriptMachine: Sendable {
                     rubyColor = UInt32(bitPattern: color[0])
                 case .directive("c", let color) where color.count == 1:
                     colorARGB = UInt32(bitPattern: color[0])
+                case .directive("p", let position) where position == [0, 0]:
+                    break
                 case .directive(let name, _):
                     unhandledDirectives.insert(name)
                 }
@@ -2121,6 +2201,34 @@ public struct ScriptMachine: Sendable {
             if buttons[handle] == nil { buttons[handle] = index }
         }
         return buttons
+    }
+
+    /// Enabled, unlocked button objects reachable through current global arrays
+    /// while a stop callback is waiting. The host must keep the array identity
+    /// because callbacks such as album and memory menus index non-`Button`
+    /// arrays when resolving the selected object.
+    public var stopCallbackButtons: [UInt64: StopCallbackButton] {
+        guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, stopCallback != nil else { return [:] }
+        let hostManagedButtons = hostManagedWindowButtonHandles
+        var arrays = storage.system
+        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
+        if let locals = storage.frames.last?.locals {
+            arrays.merge(locals, uniquingKeysWith: { _, local in local })
+        }
+        var candidates: [UInt64: [StopCallbackButton]] = [:]
+        for (key, binding) in arrays {
+            guard let array = String(data: key, encoding: .utf8),
+                  array.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else { continue }
+            for (offset, value) in binding.elements.enumerated() {
+                guard let index = Int32(exactly: offset), case .object(let handle) = value,
+                      storage.buttons.contains(handle), storage.enabledButtons.contains(handle),
+                      storage.buttonIsKnownUnlocked(handle), !hostManagedButtons.contains(handle),
+                      stopCallbackTarget(handle) != nil else { continue }
+                candidates[handle, default: []].append(.init(array: array, index: index))
+            }
+        }
+        // Do not guess which array a callback expects when an object is aliased.
+        return candidates.compactMapValues { matches in matches.count == 1 ? matches[0] : nil }
     }
 
     public var loadMenuButtons: Set<UInt64> {
@@ -2442,6 +2550,22 @@ public struct ScriptMachine: Sendable {
 
     public func titleButtonTarget(_ handle: UInt64) -> String? {
         storage.buttonScriptTargets[handle].map(asciiLower)
+    }
+
+    /// General stop callbacks may store their handler in a nonzero `us` slot.
+    /// Keep the one-field title adapter authoritative; expose a multi-field
+    /// button only when its nonzero strings identify exactly one label.
+    private func stopCallbackTarget(_ handle: UInt64) -> String? {
+        if let target = storage.buttonScriptTargets[handle] { return target }
+        let targets = (storage.buttonUserStrings[handle] ?? [:])
+            .filter { $0.key > 0 && $0.value.hasPrefix("@@") }
+            .sorted { $0.key < $1.key }
+        guard targets.count == 1 else { return nil }
+        return targets[0].value
+    }
+
+    private var hostManagedWindowButtonHandles: Set<UInt64> {
+        Set([windowViewButton, windowSaveButton, windowLoadButton].compactMap { $0 })
     }
 
     public func buttonSound(_ handle: UInt64, slot: Int32) -> ScriptLocation? {
@@ -2767,15 +2891,17 @@ public struct ScriptMachine: Sendable {
         phase = .waitingForSystemTask
     }
 
-    public mutating func dispatchWindowViewButton(_ handle: UInt64) throws {
-        guard windowViewButton == handle, storage.frames.count < maximumFrames,
+    private mutating func dispatchWindowSystemButtonCallback(_ target: String) throws {
+        guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              stopCallback != nil, storage.frames.count < maximumFrames,
+              asciiLower(target).hasPrefix("@@!avg_onsysbutton_"),
               var repository else {
-            throw ResourceError.rejected("window_view_button_not_selectable")
+            throw ResourceError.rejected("window_system_button_callback_unavailable")
         }
         let callback = try repository.load("avg/avgsystem_custom.s")
-        let destination = try callback.label("@@!Avg_OnSysButton_View")
+        let destination = try callback.label(target)
         guard callback.ancestors[destination].isEmpty else {
-            throw ResourceError.rejected("button_target_inside_control_block")
+            throw ResourceError.rejected("window_system_button_target_inside_control_block")
         }
         self.repository = repository
         storage.frames.append(ScriptFrame(returnIndex: pc, returnProgram: program))
@@ -2785,21 +2911,56 @@ public struct ScriptMachine: Sendable {
         phase = .ready
     }
 
+    public mutating func dispatchWindowViewButton(_ handle: UInt64) throws {
+        guard windowViewButton == handle else {
+            throw ResourceError.rejected("window_view_button_not_selectable")
+        }
+        try dispatchWindowSystemButtonCallback("@@!Avg_OnSysButton_View")
+    }
+
     /// Dispatch one event cycle while the script is suspended at stop.
     public mutating func dispatchStopCallback(pointer: (x: Int32, y: Int32)? = nil, buttonIndex: Int32? = nil, buttonArray: String = "Button", click: Bool = false, elapsedTicks: Int32 = 0) throws {
         guard phase == .waitingForEvent, let callback = stopCallback,
               stopCallbackFrameDepth == nil, storage.frames.count < maximumFrames, elapsedTicks >= 0 else {
             throw ResourceError.rejected("pending_stop_callback_required")
         }
+        if click, buttonIndex == nil, let pointer {
+            // Soundmode's fixed SeekBar/VolumeBar are type-9 objects whose
+            // data8 `l2` layout supplies an empty thumb plus a resource-backed
+            // horizontal track. This bounded Mac candidate uses the pinned
+            // track extents and absolute mode-zero placement; it does not claim
+            // the original engine's transformed hit polygon or rounding mode.
+            for handle in storage.bars.keys.sorted() {
+                guard var bar = storage.bars[handle], bar.enabled, !bar.locked,
+                      bar.placementSet, let size = bar.hitTrackSize,
+                      bar.resources.count == 3, let track = bar.resources[1],
+                      let callbackName = bar.userStrings[0],
+                      let value = SoundmodeBarPointerCandidate.value(callback: callbackName,
+                          trackSHA256: track.sourceSHA256, trackSize: size,
+                          origin: SIMD2(bar.placement[0], bar.placement[1]), maximum: bar.maximum,
+                          pointer: SIMD2(pointer.x, pointer.y)),
+                    value != bar.value else { continue }
+                bar.movePointer(to: value, changeCycles: 4)
+                storage.bars[handle] = bar
+                break
+            }
+        }
         if let buttonIndex {
             guard !buttonArray.isEmpty, buttonArray.utf8.count <= 64,
                   buttonArray.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }),
                   case .object(let handle) = try storage.readIndexed(buttonArray,buttonIndex),
                   storage.enabledButtons.contains(handle), storage.buttonIsKnownUnlocked(handle),
-                  storage.buttonScriptTargets[handle] != nil else {
+                  !hostManagedWindowButtonHandles.contains(handle),
+                  stopCallbackTarget(handle) != nil else {
                 throw ResourceError.rejected("stop_button_not_selectable")
             }
             pendingButton = handle
+            if asciiLower(buttonArray) == "sysbutton",
+               let target = stopCallbackTarget(handle),
+               asciiLower(target).hasPrefix("@@!avg_onsysbutton_") {
+                try dispatchWindowSystemButtonCallback(target)
+                return
+            }
         }
         if let request = timedStopRequest {
             // The original stop update publishes +0x50 before invoking its callback.
@@ -2813,6 +2974,21 @@ public struct ScriptMachine: Sendable {
         stopCallbackFrameDepth = storage.frames.count
         pc = callback
         phase = .ready
+    }
+
+    package mutating func dispatchSoundmodeBarValueChange(handle: UInt64, value: Int32) throws {
+        guard phase == .waitingForEvent, stopCallback != nil, stopCallbackFrameDepth == nil,
+              storage.frames.count < maximumFrames,
+              let bar = storage.bars[handle], bar.enabled, !bar.locked, bar.placementSet,
+              value >= 0, value <= bar.maximum, value != bar.value,
+              let callback = bar.userStrings[0], let size = bar.hitTrackSize,
+              bar.resources.count == 3, let track = bar.resources[1],
+              SoundmodeBarPointerCandidate.supports(callback: callback,
+                  trackSHA256: track.sourceSHA256, trackSize: size) else {
+            throw ResourceError.rejected("soundmode_bar_value_change_outside_profile")
+        }
+        try dispatchStopCallback()
+        storage.bars[handle]?.movePointer(to: value, changeCycles: 4)
     }
 
     /// Supply the host's current pointer position before the first script step.
@@ -3207,6 +3383,23 @@ public struct ScriptMachine: Sendable {
                 restored.storage.soundChannels[handle]?.requestedSourceNameKnown = false
                 restored.storage.soundChannels[handle]?.filterRequestKnown = false
                 audio.stagedStreams += 1
+                if stream.rawMode == 1, let control = volumeDelays[index] {
+                    restored.storage.soundChannels[handle]?.stoppedStreamVolumeBaseline = stream.resumeVolume
+                    restored.storage.soundChannels[handle]?.stoppedStreamVolumeDelayFrames = stream.rawPlayerStateWords510To524[2]
+                    restored.storage.soundChannels[handle]?.volume = control.target
+                    restored.storage.soundChannels[handle]?.volumeDuration = control.duration
+                    restored.storage.soundChannels[handle]?.volumeDelay = control.delay
+                    restored.storage.soundChannels[handle]?.volumeLastDuration = stream.rawVolumeControlArgumentAt08
+                    restored.storage.soundChannels[handle]?.volumeChangePending = true
+                    if let pan = stream.savedPanDelay {
+                        restored.storage.soundChannels[handle]?.savedPanBaseline = stream.resumePan
+                        restored.storage.soundChannels[handle]?.savedPanDelayOperands = (pan.targetBits, pan.durationBits)
+                        restored.storage.soundChannels[handle]?.stoppedStreamPanDelayFrames = stream.rawPlayerStateWords510To524[5]
+                        restored.storage.soundChannels[handle]?.panRequest = (control.target, control.duration, pan.delay)
+                        restored.storage.soundChannels[handle]?.panLastDuration = stream.rawPanControlArgumentAt21
+                        restored.storage.soundChannels[handle]?.panChangePending = true
+                    }
+                }
                 if let repeats = stream.resumeRepeatCount {
                     if repeats >= -1 {
                         restored.storage.soundChannels[handle]?.loopRequest = repeats
@@ -3321,6 +3514,12 @@ public struct ScriptMachine: Sendable {
               !task.completedLinkedLogJump else {
             throw ResourceError.rejected("system_task_exit_required")
         }
+        storage.configDisplayOverrides = task.storage.configDisplayOverrides
+        storage.configDisplayNeedsHostUpdate = task.storage.configDisplayNeedsHostUpdate
+        storage.configDisplayRefreshRequested = task.storage.configDisplayRefreshRequested
+        storage.configDisplayRevision = task.storage.configDisplayRevision
+        storage.configDisplayHostApplied = task.storage.configDisplayHostApplied
+        storage.configDisplayHostAppliedKeys = task.storage.configDisplayHostAppliedKeys
         systemLoadRollback = nil
         systemTaskEntryLabel = nil
         if let resume = systemTaskResumeState {
@@ -3934,8 +4133,7 @@ public struct ScriptMachine: Sendable {
               pending.channel == request.channel, pending.source == request.source,
               pending.playbackStep == request.playbackStep, pending.milliseconds == request.milliseconds,
               let sound = storage.soundChannels[request.channel], sound.playing,
-              sound.resource == request.source, sound.playbackStartStep == request.playbackStep,
-              sound.seekRequest == request.milliseconds else {
+              sound.resource == request.source, sound.playbackStartStep == request.playbackStep else {
             throw ResourceError.rejected("sound_seek_identity_or_state_mismatch")
         }
         storage.soundChannels[request.channel]?.seekRequest = nil
@@ -4241,6 +4439,8 @@ public struct ScriptMachine: Sendable {
                                                 savedVolumeRampTarget: sound.savedVolumeRampTarget)
             sound.volumeChangePending = false
             sound.savedVolumeRampTarget = nil
+            sound.stoppedStreamVolumeBaseline = nil
+            sound.stoppedStreamVolumeDelayFrames = nil
             sound.volumeControlToken = token
             sound.volumeControlPlaybackStep = sound.playbackStartStep
             storage.soundChannels[channel] = sound
@@ -4254,9 +4454,17 @@ public struct ScriptMachine: Sendable {
             guard var sound = storage.soundChannels[channel], sound.panChangePending,
                   let pan = sound.panRequest else { continue }
             let token = UUID()
-            changes[channel] = SoundControlChange(target: pan.position, duration: pan.duration, delay: pan.delay, token: token)
+            // The native delayed pan callback reads the volume operands
+            // while the saved record retains the raw pan operands.
+            let coupled = sound.stoppedStreamPanDelayFrames != nil && (sound.volumeDelay ?? 0) > 0
+            changes[channel] = SoundControlChange(target: coupled ? sound.volume ?? pan.position : pan.position,
+                duration: coupled ? sound.volumeDuration ?? pan.duration : pan.duration, delay: pan.delay, token: token)
+            if coupled {
+                sound.panRequest = (sound.volume ?? pan.position, sound.volumeDuration ?? pan.duration, pan.delay)
+            }
             sound.panChangePending = false
             sound.savedPanBaseline = nil
+            sound.stoppedStreamPanDelayFrames = nil
             sound.panControlToken = token
             sound.panControlPlaybackStep = sound.playbackStartStep
             storage.soundChannels[channel] = sound
@@ -4309,8 +4517,9 @@ public struct ScriptMachine: Sendable {
     }
 
     package var soundPlaybackInitialVolume: Int32? {
-        guard phaseAfterSavedAudioStarts != nil, let channel = soundPlaybackChannel,
-              let sound = storage.soundChannels[channel],
+        guard let channel = soundPlaybackChannel, let sound = storage.soundChannels[channel] else { return nil }
+        if let baseline = sound.stoppedStreamVolumeBaseline { return baseline }
+        guard phaseAfterSavedAudioStarts != nil,
               sound.volumeDuration == 2000 || sound.savedVolumeRampTarget != nil else { return nil }
         return 0
     }
@@ -6084,6 +6293,9 @@ public struct ScriptMachine: Sendable {
         staged.configDisplayOverrides = overlay.displayValues ?? [:]
         staged.configDisplayNeedsHostUpdate = overlay.displayNeedsHostUpdate ?? false
         staged.configDisplayRefreshRequested = overlay.displayRefreshRequested ?? false
+        staged.configDisplayRevision &+= 1
+        staged.configDisplayHostApplied = false
+        staged.configDisplayHostAppliedKeys.removeAll()
         staged.actorVolumeOverrides = overlay.actorVolumes
         staged.actorMuteOverrides = overlay.actorMutes
         staged.researchExpectedActorAliasSHA256 = overlay.actorAliasSHA256
@@ -6936,7 +7148,9 @@ public struct ScriptMachine: Sendable {
         return ScriptMachineSummary(status: phase == .stopped ? .unsupported : .inferred,phase: phase,
             steps: executedSteps,currentLocation: pc < records.count ? records[pc].location : nil,
             stopReason: stopReason,saveWriteIssue: lastSaveWriteIssue,
-            displayConfigurationHostStatus: storage.configDisplayNeedsHostUpdate ? .unsupported : .notTested,
+            unboundScalarNameSHA256: unboundScalarNameSHA256,
+            displayConfigurationHostStatus: storage.configDisplayNeedsHostUpdate ? .unsupported :
+                (storage.configDisplayHostApplied ? .verified : .notTested),
             displayRefreshRequested: storage.configDisplayRefreshRequested,
             callDepth: storage.frames.count,
             variableCounts: ["system":storage.system.count,"global":storage.global.count,
@@ -6956,13 +7170,50 @@ public struct ScriptMachine: Sendable {
             })
     }
 
+    package var displayConfigurationHostRequest: DisplayConfigurationHostRequest? {
+        guard storage.configDisplayNeedsHostUpdate || storage.configDisplayRefreshRequested else { return nil }
+        return DisplayConfigurationHostRequest(revision: storage.configDisplayRevision,
+            fullScreen: storage.configDisplayOverrides["FullScreen"],
+            interlace: storage.configDisplayOverrides["Interlace"],
+            refreshRequested: storage.configDisplayRefreshRequested)
+    }
+
+    package mutating func acknowledgeMacDisplayConfigurationHost(revision: UInt64,
+        appliedFullScreenValue: Int32?, refreshed: Bool) throws {
+        guard let request = displayConfigurationHostRequest, request.revision == revision else {
+            throw ResourceError.rejected("display_configuration_host_ack_stale")
+        }
+        if let appliedFullScreenValue {
+            guard (0...1).contains(appliedFullScreenValue),
+                  request.fullScreen == appliedFullScreenValue else {
+                throw ResourceError.rejected("display_configuration_fullscreen_ack_mismatch")
+            }
+            storage.configDisplayHostAppliedKeys.insert("FullScreen")
+        }
+        if request.refreshRequested {
+            guard refreshed else { throw ResourceError.rejected("display_configuration_refresh_unconfirmed") }
+            storage.configDisplayRefreshRequested = false
+        }
+        let pendingKeys = storage.configDisplayOverrides.keys.contains {
+            !storage.configDisplayHostAppliedKeys.contains($0)
+        }
+        storage.configDisplayNeedsHostUpdate = pendingKeys || storage.configDisplayRefreshRequested
+        if !storage.configDisplayNeedsHostUpdate { storage.configDisplayHostApplied = true }
+    }
+
     public mutating func run(stepQuota: Int = 10_000) throws {
         guard (1...Self.maximumSupportedSteps).contains(stepQuota) else { throw ResourceError.rejected("invalid_step_quota") }
-        let clock = ContinuousClock(), deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        let clock = ContinuousClock(), started = ContinuousClock.now
+        let initialProviderWait = repository?.resourceProviderWait ?? .zero
         for _ in 0..<stepQuota {
             if phase != .ready { return }
             if Task.isCancelled { stopReason = "machine_cancelled"; phase = .stopped; return }
-            if clock.now >= deadline { stopReason = "machine_time_limit"; phase = .stopped; return }
+            let providerWait = max(.zero, (repository?.resourceProviderWait ?? .zero) - initialProviderWait)
+            // A caller can schedule another slice after bounded archive reads.
+            if providerWait >= .seconds(180) { return }
+            if started.duration(to: clock.now) - providerWait >= .seconds(30) {
+                stopReason = "machine_time_limit"; phase = .stopped; return
+            }
             _ = step()
         }
     }
@@ -7025,7 +7276,7 @@ public struct ScriptMachine: Sendable {
             phase = .stopped
             stopReason = continuation.saveCommitted
                 ? "mac_exception_backup_written: \(continuation.failureReason)"
-                : "mac_exception_backup_failed: \(continuation.saveIssue ?? "exception-save-script-returned-without-commit")"
+                : "mac_exception_backup_failed: failure=\(continuation.failureReason); save=\(continuation.saveIssue ?? "exception-save-script-returned-without-commit")"
             return nil
         }
         guard phase == .ready else { return nil }
@@ -7439,10 +7690,16 @@ public struct ScriptMachine: Sendable {
                         if var image = candidate.images[handle] {
                             image.colorRequest = (values[0], values[1], values[2], values[3], add)
                             if values[3] >= 0 {
+                                let previousMultiply = image.colorMultiply ?? 0x00ff_ffff
+                                let previousAdd = image.colorAdd ?? 0
+                                let rgbWasChanging = image.colorTransitionActive && image.colorTransitionChangesRGB != false
                                 if values[1] != -1 { image.colorMultiply = min(0x00ff_ffff, max(0, values[1])) }
                                 if add != -1 { image.colorAdd = min(0x00ff_ffff, max(0, add)) }
                                 if values[2] > -2 { image.colorRepeatCount = values[2] }
                                 image.colorTransitionActive = values[3] > 0
+                                image.colorTransitionChangesRGB = image.colorTransitionActive &&
+                                    (rgbWasChanging || previousMultiply != (image.colorMultiply ?? 0x00ff_ffff) ||
+                                     previousAdd != (image.colorAdd ?? 0))
                             }
                             candidate.images[handle] = image
                         }
@@ -8879,11 +9136,13 @@ public struct ScriptMachine: Sendable {
                 case "sc":
                     try arity(0)
                     guard candidate.frames.last!.tableScope == [ScriptStorage.inputHandle],
-                          stopCallbackFrameDepth != nil, pendingButton == nil || !pendingClick else {
+                          stopCallbackFrameDepth != nil else {
                         throw ResourceError.rejected("input_click_query_outside_profile")
                     }
                     // 0x6c9b4c scans type-8 events separately; a synthetic
-                    // button-only event does not imply such an event.
+                    // button-only event leaves pendingClick false. A real
+                    // pointer click may also carry a selected button; `sc`
+                    // reports that click before the following `gbc` consumes it.
                     candidate.clearResultBindings()
                     try candidate.resultInteger(pendingClick ? 1 : 0)
                     action = pendingClick ? "input_click_consumed_candidate" : "input_click_empty_cycle_candidate"
@@ -8955,7 +9214,7 @@ public struct ScriptMachine: Sendable {
                         throw ResourceError.rejected("button_event_scope_required")
                     }
                     let handle = pendingButton ?? ScriptStorage.nullHandle
-                    try candidate.setButtonResults(handle: handle,label: candidate.buttonScriptTargets[handle] ?? "")
+                    try candidate.setButtonResults(handle: handle,label: stopCallbackTarget(handle) ?? "")
                     if let values = candidate.buttonUserIntegers[handle] {
                         try candidate.setConfigResultArray((0..<4).map { .integer(values[$0] ?? 0) }, string: false)
                     }
@@ -8998,6 +9257,28 @@ public struct ScriptMachine: Sendable {
                     candidate.clearResultBindings()
                     try candidate.setConfigResultArray([.integer(pointerPosition.x),.integer(pointerPosition.y)],string: false)
                     action = "input_pointer_query_candidate"
+                case "?swp":
+                    try arity(1)
+                    guard candidate.frames.last!.tableScope == [ScriptStorage.inputHandle] else {
+                        throw ResourceError.rejected("input_window_position_query_outside_profile")
+                    }
+                    let operand = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
+                        write: { _,_ in throw ResourceError.rejected("mutating_input_window_operand") },
+                        readIndexed: { try candidate.readIndexed($0,$1) })
+                    guard operand.integer != nil else {
+                        throw ResourceError.rejected("input_window_position_query_requires_integer")
+                    }
+                    // FUN_006ca1b4 writes eight values through FUN_005a4f20.
+                    // The Mac player uses a fixed 1280x720 logical input canvas
+                    // and has no native pan subobject, so expose its zero-pan,
+                    // zero-origin baseline. Active native pan/motion state is
+                    // intentionally not projected into this candidate.
+                    candidate.clearResultBindings()
+                    try candidate.setConfigResultArray([
+                        .integer(0), .integer(0), .integer(0), .integer(-1),
+                        .integer(0), .integer(0), .integer(0), .integer(0)
+                    ], string: false)
+                    action = "input_window_position_fixed_canvas_candidate"
                 case "mm", "tf", "bm", "alg", "alg2":
                     if command == "tf", candidate.frames.last!.tableScope.count == 1,
                        let handle = candidate.frames.last!.tableScope.first, candidate.movies[handle] != nil {
@@ -9239,10 +9520,12 @@ public struct ScriptMachine: Sendable {
                           case .string(let second) = values[1], !second.isEmpty,
                           case .string(let third) = values[2], let mode = values[3].integer,
                           (mode == 0 && first.isEmpty && !third.isEmpty) ||
+                            (mode == 0 && !first.isEmpty && third.isEmpty) ||
                             (mode == 1 && !first.isEmpty && third.isEmpty) else {
                         throw ResourceError.rejected("bar_load_shape_outside_profile")
                     }
                     var references: [ScriptLocation?] = [nil, nil, nil]
+                    var hitTrackSize: SIMD2<Int32>?
                     for (index, path) in [first, second, third].enumerated() where !path.isEmpty {
                         let logical = try candidateRepository!.catalog.resourcePath(path, currentSourceFile: record.location.sourceFile)
                         let (reference, data) = try candidateRepository!.readResource(logical)
@@ -9250,10 +9533,15 @@ public struct ScriptMachine: Sendable {
                         guard (1...8192).contains(width), (1...8192).contains(height) else {
                             throw ResourceError.rejected("bar_resource_dimensions")
                         }
+                        if index == 1, let trackWidth = Int32(exactly: width), let trackHeight = Int32(exactly: height) {
+                            hitTrackSize = SIMD2(trackWidth, trackHeight)
+                        }
                         references[index] = ScriptLocation(sourceFile: reference.sourceFile, sourceSHA256: reference.sourceSHA256,
                             byteOffset: 0, byteLength: data.count, rangeSHA256: data.sha256Hex, lineNumber: 1)
                     }
-                    candidate.bars[handle] = .init(resources: references, resourceLoadMode: mode)
+                    var bar = ScriptStorage.BarObject(resources: references, resourceLoadMode: mode)
+                    bar.hitTrackSize = hitTrackSize
+                    candidate.bars[handle] = bar
                     action = "bar_resources_loaded_candidate"
                 case "e":
                     if allowTitleQuit, systemLoadTaskID != nil, Self.isTitleQuitCompletion(record.location),
@@ -9301,24 +9589,25 @@ public struct ScriptMachine: Sendable {
                        let handle = candidate.frames.last!.tableScope.first, var bar = candidate.bars[handle] {
                         let verticalLog = isLinkedLogTask && bar.resourceLoadMode == 1
                         let childSlot = verticalLog ? 0 : 2
-                        guard inspectUnrenderedBars || verticalLog, bar.resources.count == 3,
-                              let track = bar.resources[1], let child = bar.resources[childSlot] else {
-                            throw ResourceError.rejected("bar_rendering_and_input_unsupported")
+                        // The fixed type-9 handler calls VMT +0x24 on all three
+                        // TImageScrollBar child images. Its slot writes draw gates;
+                        // this script state does not depend on preview metadata.
+                        // Keep optional *Enable indices only for the CLI scene
+                        // preview, where they remain a rendering candidate.
+                        if bar.resources.count == 3,
+                           let track = bar.resources[1], let child = bar.resources[childSlot],
+                           let trackNames = imageMotionNames?(track), let childNames = imageMotionNames?(child) {
+                            let trackEnable = motionIndex("*Enable", in: trackNames)
+                            let childEnable = motionIndex("*Enable", in: childNames)
+                            if trackEnable >= 0, childEnable >= 0 {
+                                bar.trackEnableMotion = trackEnable
+                                if verticalLog { bar.thumbEnableMotion = childEnable }
+                                else { bar.progressEnableMotion = childEnable }
+                            }
                         }
-                        guard let trackNames = imageMotionNames?(track), let childNames = imageMotionNames?(child) else {
-                            throw ResourceError.rejected("bar_enable_motion_metadata_unavailable")
-                        }
-                        let trackEnable = motionIndex("*Enable", in: trackNames)
-                        let childEnable = motionIndex("*Enable", in: childNames)
-                        guard trackEnable >= 0, childEnable >= 0 else {
-                            throw ResourceError.rejected("bar_enable_motion_unavailable")
-                        }
-                        bar.trackEnableMotion = trackEnable
-                        if verticalLog { bar.thumbEnableMotion = childEnable }
-                        else { bar.progressEnableMotion = childEnable }
                         bar.enabled = true
                         candidate.bars[handle] = bar
-                        action = "bar_enable_motion_candidate"
+                        action = "bar_enable_child_draw_gates_candidate"
                         break
                     }
                     if candidate.frames.last!.tableScope.count == 1,
@@ -9692,12 +9981,25 @@ public struct ScriptMachine: Sendable {
                         } else {
                             // 0x5a0848 reapplies the selected type before setting the envelope.
                             let appliedType = candidate.soundChannels[stream!]?.volumeType ?? 0
+                            let previous = candidate.soundChannels[stream!]
                             candidate.soundChannels[stream!]?.appliedVolumeType = appliedType
                             candidate.soundChannels[stream!]?.volume = integer
                             candidate.soundChannels[stream!]?.volumeDuration = timing[0]
                             candidate.soundChannels[stream!]?.volumeLastDuration = timing[0]
                             candidate.soundChannels[stream!]?.volumeDelay = timing[1]
                             candidate.soundChannels[stream!]?.savedVolumeRampTarget = nil
+                            if let previous, !previous.playing, previous.resource != nil,
+                               timing[0] == 0, timing[1] > 0, (0...256).contains(integer),
+                               let frames = Int32(exactly: Double(timing[1]) * 44.1) {
+                                let stable = previous.volumeControlToken == nil &&
+                                    (previous.volumeDuration ?? 0) == 0 && (previous.volumeDelay ?? 0) == 0
+                                candidate.soundChannels[stream!]?.stoppedStreamVolumeBaseline =
+                                    previous.stoppedStreamVolumeBaseline ?? (stable ? previous.volume ?? 256 : nil)
+                                candidate.soundChannels[stream!]?.stoppedStreamVolumeDelayFrames = frames
+                            } else {
+                                candidate.soundChannels[stream!]?.stoppedStreamVolumeBaseline = nil
+                                candidate.soundChannels[stream!]?.stoppedStreamVolumeDelayFrames = nil
+                            }
                             candidate.soundChannels[stream!]?.volumeChangePending = true
                             candidate.soundChannels[stream!]?.volumeControlToken = nil
                         }
@@ -9743,12 +10045,16 @@ public struct ScriptMachine: Sendable {
                     if imageSpeed, var image = candidate.images[handle] {
                         // 0x6c58df reads only the first slot and calls the
                         // animation speed setter at 0x5ae608.
-                        if image.hasIndependentActionClock, image.restoredMotionThreshold == nil,
+                        let speed = min(3000, max(0, operands[0]))
+                        let independentClock = image.hasIndependentActionClock ||
+                            (image.hasExtendedContainerMetadata && !image.isTheoraResource && speed != 100)
+                        if independentClock, image.restoredMotionThreshold == nil,
                            let elapsed = image.motionElapsedHundredths(at: candidate.visualTicks) {
                             image.motionElapsedBeforeSpeedChange = elapsed
                             image.motionStartTick = candidate.visualTicks
                         }
-                        image.animationSpeed = min(3000, max(0, operands[0]))
+                        image.hasIndependentActionClock = independentClock
+                        image.animationSpeed = speed
                         candidate.images[handle] = image
                         action = "image_animation_speed_candidate"
                     } else if command == "sp" {
@@ -9980,7 +10286,8 @@ public struct ScriptMachine: Sendable {
                         let logLayoutPlacement = isLinkedLogTask && record.fields.count == 3 &&
                             record.location.sourceFile == "data8.pack/script/log/layout.s" && record.location.lineNumber == 53 &&
                             record.location.sourceSHA256 == "5a8d61c0ac918fb2e2dc6c09c3e0f70f7eac3c03a4d29385192de86036b9e844"
-                        guard record.fields.count >= 4 || logLayoutPlacement else {
+                        let omittedModePlacement = record.fields.count == 3 && !logLayoutPlacement
+                        guard record.fields.count >= 4 || logLayoutPlacement || omittedModePlacement else {
                             action = "bar_placement_missing_argument_handled_candidate"
                             break
                         }
@@ -9996,10 +10303,16 @@ public struct ScriptMachine: Sendable {
                             // Use the declared point for the Apple host's log track. The native handler above reads a fourth field.
                             bar.dialogueLogPlacement = values
                         } else {
+                            // The fixed handler's fourth field is FUN_0067eddc's
+                            // placement mode; mode zero writes these first three
+                            // operands as the absolute x/y/z position. The shipped
+                            // soundmode layout omits that mode, so default it to
+                            // zero for the Mac candidate and retain the divergence.
                             bar.setImmediatePlacement(Array(values.prefix(3)))
                         }
                         candidate.bars[handle] = bar
-                        action = logLayoutPlacement ? "dialogue_log_scrollbar_host_placement" : "bar_placement_candidate"
+                        action = logLayoutPlacement ? "dialogue_log_scrollbar_host_placement" :
+                            (omittedModePlacement ? "bar_placement_default_mode_zero_candidate" : "bar_placement_candidate")
                         break
                     }
                     if command == "p", candidate.frames.last!.tableScope == [ScriptStorage.systemHandle] {
@@ -11105,6 +11418,8 @@ public struct ScriptMachine: Sendable {
                     // associated object at 0x6934ec. The host effect is pending.
                     candidate.configDisplayRefreshRequested = true
                     candidate.configDisplayNeedsHostUpdate = true
+                    candidate.configDisplayRevision &+= 1
+                    candidate.configDisplayHostApplied = false
                     action = "config_display_refresh_host_unapplied_candidate"
                 case "fs", "il":
                     try arity(1)
@@ -11122,6 +11437,9 @@ public struct ScriptMachine: Sendable {
                     if previous != value {
                         candidate.configDisplayOverrides[key] = value
                         candidate.configDisplayNeedsHostUpdate = true
+                        candidate.configDisplayRevision &+= 1
+                        candidate.configDisplayHostApplied = false
+                        candidate.configDisplayHostAppliedKeys.remove(key)
                     }
                     action = "config_display_write_host_unapplied_candidate"
                 case "?fs", "?il":
@@ -11653,7 +11971,10 @@ public struct ScriptMachine: Sendable {
                             write: { _,_ in throw ResourceError.rejected("mutating_button_operand_outside_profile") },
                             readIndexed: { try candidate.readIndexed($0,$1) })
                     }
-                    guard let slot = try operand(0).integer, (0...(command == "li" ? 2 : 1)).contains(slot),
+                    // The configuration voice controls bind their icon at slot 4;
+                    // retain a small bounded extension beyond the common 0...2 range.
+                    guard let slot = try operand(0).integer,
+                          (0...(command == "li" ? 4 : 1)).contains(slot),
                           case .string(let path) = try operand(1) else {
                         throw ResourceError.rejected("button_image_binding_shape")
                     }
@@ -13329,6 +13650,11 @@ public struct ScriptMachine: Sendable {
                         }
                         if selected != nil { continue }
                         for operand in branch.fields {
+                            // FUN_006bb02c's native `of` loop checks each
+                            // fetched field pointer before parsing it. An
+                            // empty trailing alternative is therefore absent,
+                            // not an expression with value zero.
+                            if operand.raw.isEmpty { continue }
                             let match = try readCaseOperand(operand.raw)
                             switch (selector,match) {
                             case (.integer(let lhs),.integer(let rhs)):
@@ -13450,7 +13776,12 @@ public struct ScriptMachine: Sendable {
                     let titleQuit = allowTitleQuit && asciiLower(label) == "@@!quit" &&
                         Self.isTitleQuitRequest(record.location)
                     let log = asciiLower(label) == "@@!log" && candidate.linkedPrimaryPlayMode == nil
-                    guard value.integer == 1, titleQuit || log || ["@@!load", "@@!quickload"].contains(asciiLower(label)) else {
+                    // The fourth title's startup dispatcher has an explicit
+                    // @@!Config entry that opens Script\\Config\\main.s.
+                    // Keep this profile narrow: only requests with a known
+                    // host route may leave the primary script machine.
+                    let knownTask = ["@@!load", "@@!quickload", "@@!config"].contains(asciiLower(label))
+                    guard value.integer == 1, titleQuit || log || knownTask else {
                         throw ResourceError.rejected("system_task_request_outside_profile")
                     }
                     // 0x6b1002 queues mode 1. The host dispatches the label to SysStartUp.s.
@@ -13499,7 +13830,41 @@ public struct ScriptMachine: Sendable {
                         }
                     }
                     let label = try callLabel()
-                    let destination = try nextProgram.label(label)
+                    var destination: Int
+                    var activeCallerLabelResolved = false
+                    do {
+                        destination = try nextProgram.label(label)
+                    } catch ResourceError.rejected(let issue)
+                        where issue == "unresolved_same_file_target" && command == "sub" && record.fields.count == 1 {
+                        // Real helper scripts call labels in an active caller
+                        // module with one-operand `sub` (for example the
+                        // window-layout hide callback). Do not search the full
+                        // catalog: only an unambiguous active caller is eligible.
+                        var matches: [(program: ScriptProgram, index: Int)] = []
+                        var seen = Set<String>()
+                        for frame in candidate.frames.reversed() {
+                            guard let caller = frame.returnProgram else { continue }
+                            let identity = caller.document.source.relativePath + "\0" + caller.document.source.sha256
+                            guard seen.insert(identity).inserted else { continue }
+                            do {
+                                let index = try caller.label(label)
+                                matches.append((caller, index))
+                            } catch ResourceError.rejected(let callerIssue)
+                                where callerIssue == "unresolved_same_file_target" {
+                                continue
+                            } catch ResourceError.rejected(let callerIssue)
+                                where callerIssue == "ambiguous_same_file_target" {
+                                throw ResourceError.rejected("active_caller_label_ambiguous")
+                            }
+                        }
+                        guard matches.count == 1 else {
+                            throw ResourceError.rejected(matches.isEmpty
+                                ? "unresolved_same_file_target" : "active_caller_label_ambiguous")
+                        }
+                        nextProgram = matches[0].program
+                        destination = matches[0].index
+                        activeCallerLabelResolved = true
+                    }
                     if command != "jmp" {
                         guard nextProgram.ancestors[destination].isEmpty else { throw ResourceError.rejected("call_target_inside_control_block") }
                         guard candidate.frames.count < maximumFrames else { throw ResourceError.rejected("call_frame_limit") }
@@ -13551,7 +13916,9 @@ public struct ScriptMachine: Sendable {
                             }
                         }
                         candidate.frames.append(ScriptFrame(returnIndex: pc+1,returnProgram: program,entryLabel: label,parameterCount: Int32(arguments.count),integerParameters: parameters,objectParameterNames: objectNames,stringParameters: strings))
-                        action = Data(nextProgram.document.source.relativePath.utf8) == Data(program.document.source.relativePath.utf8) ? "local_call" : "module_call"
+                        action = activeCallerLabelResolved ? "ancestor_module_call_candidate" :
+                            (Data(nextProgram.document.source.relativePath.utf8) == Data(program.document.source.relativePath.utf8)
+                                ? "local_call" : "module_call")
                     } else {
                         let sameProgram = nextProgram.document.source.relativePath == program.document.source.relativePath
                         if sameProgram {
@@ -13575,6 +13942,53 @@ public struct ScriptMachine: Sendable {
                         }
                     }
                     next = destination
+                case "vget":
+                    try arity(2)
+                    let target = try field(0)
+                    let source = try candidate.read(field(1))
+                    // The fixed EXE's vget branch resolves both operand
+                    // types before copying into the current variable scope.
+                    try candidate.writeTransferredVariableCandidate(source, to: target)
+                    action = "variable_get_candidate"
+                case "vset":
+                    try arity(2)
+                    let target = try field(0)
+                    let value = try ScriptExpression.parse(field(1)).evaluate(
+                        read: { try candidate.read($0) },
+                        write: { _,_ in throw ResourceError.rejected("mutating_vset_operand") },
+                        readIndexed: { try candidate.readIndexed($0,$1) })
+                    // Preserve the declared destination type; only scalar,
+                    // list and table transfers have a bounded host mapping.
+                    try candidate.writeTransferredVariableCandidate(value, to: target)
+                    action = "variable_set_candidate"
+                case "dbrk":
+                    try arity(0)
+                    // Static FUN_006af4f8 compare/jump evidence dispatches
+                    // dbrk directly to the common completion block.
+                    action = "debug_break_noop_candidate"
+                case "ddlg":
+                    try arity(1)
+                    // Static FUN_006af4f8 has an empty ddlg arm; shipped
+                    // scripts carry one field, which that arm does not read.
+                    action = "debug_dialog_noop_candidate"
+                case "dthm":
+                    try arity(1)
+                    // Static FUN_006af4f8 dispatches dthm to common completion.
+                    action = "debug_theme_noop_candidate"
+                case "derr":
+                    try arity(1)
+                    let value = try ScriptExpression.parse(field(0)).evaluate(
+                        read: { try candidate.read($0) },
+                        write: { _,_ in throw ResourceError.rejected("mutating_error_message_operand") },
+                        readIndexed: { try candidate.readIndexed($0,$1) })
+                    guard case .string(let message) = value, message.utf8.count <= 8192 else {
+                        throw ResourceError.rejected("script_error_message_outside_profile")
+                    }
+                    // The fixed executable routes `derr` through its shared
+                    // error recorder/callback chain. The Mac candidate stops
+                    // through the existing script-failure path so the host
+                    // can display the message and use its recovery backup.
+                    throw ResourceError.rejected("script_error: \(message)")
                 case "ret":
                     try arity(0)
                     guard candidate.frames.count > 1, let destination = candidate.frames.last!.returnIndex else { throw ResourceError.rejected("root_return_outside_profile") }
@@ -13808,8 +14222,13 @@ public struct ScriptMachine: Sendable {
             let item = trace(.inferred,action,target: target,skipped: skip,resultType: result?.typeName,resource: resourceLocation)
             recordTrace(item); return item
         } catch {
+            if let resourceError = error as? ResourceError,
+               case .unboundScalarNameSHA256(let digest) = resourceError {
+                unboundScalarNameSHA256 = digest
+            }
             if let failure = error as? ScriptTableFailure { resourceLocation = failure.location }
             let failureReason = String(describing: error)
+            let failureTraceReason = failureReason.hasPrefix("script_error: ") ? "script_error" : failureReason
             if var continuation = macExceptionBackupContinuation {
                 continuation.saveIssue = "exception-save-script-error: \(failureReason)"
                 macExceptionBackupContinuation = continuation
@@ -13827,7 +14246,7 @@ public struct ScriptMachine: Sendable {
             if stopReason == "ambiguous_module_variants", let variants = candidateRepository?.pendingVariants, !variants.isEmpty {
                 pendingModuleCandidates = variants
             }
-            let item = trace(.unsupported,"stop",reason: stopReason,resource: resourceLocation)
+            let item = trace(.unsupported,"stop",reason: failureTraceReason,resource: resourceLocation)
             recordTrace(item); return item
         }
     }

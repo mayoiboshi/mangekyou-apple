@@ -5,7 +5,16 @@ import CoreText
 package func messageTextFont(name: String?, width: Int32, height: Int32) -> CTFont {
     let size = CGFloat(height)
     var matrix = CGAffineTransform(scaleX: CGFloat(width) / size, y: 1)
-    return CTFontCreateWithName((name ?? "Hiragino Sans") as CFString, size, &matrix)
+    let requested = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let normalized = requested.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? requested
+    let family: String
+    switch normalized {
+    case "": family = "Hiragino Sans"
+    case "MS 明朝", "ＭＳ 明朝": family = "HiraMinProN-W3"
+    case "MS ゴシック", "MS ｺﾞｼｯｸ", "ＭＳ ゴシック": family = "HiraKakuProN-W3"
+    default: family = requested
+    }
+    return CTFontCreateWithName(family as CFString, size, &matrix)
 }
 
 package struct FileLogPatternSnapshot: Encodable, Sendable {
@@ -187,6 +196,8 @@ struct ScriptStorage: Sendable {
         var volumeLastDuration: Int32 = 0
         var volumeDelay: Int32?
         var savedVolumeRampTarget: Int32?
+        var stoppedStreamVolumeBaseline: Int32?
+        var stoppedStreamVolumeDelayFrames: Int32?
         var volumeChangePending = false
         var panChangePending = false
         var volumeControlToken: UUID?
@@ -196,6 +207,7 @@ struct ScriptStorage: Sendable {
         var panRequest: (position: Int32, duration: Int32, delay: Int32)?
         var savedPanBaseline: Int32?
         var savedPanDelayOperands: (targetBits: Int32, durationBits: Int32)?
+        var stoppedStreamPanDelayFrames: Int32?
         var panLastDuration: Int32 = 0
         var panControlIsInvariant = false
         var panInvariantPlaybackStep: Int?
@@ -231,6 +243,13 @@ struct ScriptStorage: Sendable {
             (oldPan?.duration ?? 0) == 0 && (oldPan?.delay ?? 0) == 0
         let previousIsInvariant = sound.panControlIsInvariant && oldPan != nil &&
             sound.panInvariantPlaybackStep == sound.playbackStartStep && sound.playbackStartStep != nil
+        let stoppedDelayFrames = (!sound.playing && sound.resource != nil && duration == 0 && delay > 0)
+            ? Int32(exactly: Double(delay) * 44.1) : nil
+        // An immediate setter on a loaded, stopped stream does not need a
+        // playing host to establish the baseline for the next delayed setter.
+        let stoppedBaseline = sound.savedPanBaseline ??
+            (sound.panControlToken == nil && (oldPan?.duration ?? 0) == 0 &&
+             (oldPan?.delay ?? 0) == 0 ? oldPan?.position ?? 0 : nil)
         let diagnostic = "previous_position=\(oldPan?.position ?? 0):previous_duration=\(oldPan?.duration ?? 0):previous_delay=\(oldPan?.delay ?? 0):previous_pending=\(sound.panChangePending):previous_token=\(sound.panControlToken != nil):previous_invariant=\(sound.panControlIsInvariant):previous_step_matches=\(previousIsInvariant):playing=\(sound.playing):has_playback_step=\(sound.playbackStartStep != nil):has_resource=\(sound.resource != nil)"
         sound.panControlIsInvariant = sound.playing && sound.playbackStartStep != nil &&
             (previousIsStable || previousIsInvariant) && (oldPan?.position ?? 0) == position &&
@@ -238,8 +257,15 @@ struct ScriptStorage: Sendable {
         sound.panInvariantPlaybackStep = sound.panControlIsInvariant ? sound.playbackStartStep : nil
         sound.panInvariantDiagnostic = sound.panControlIsInvariant ? nil : diagnostic
         sound.panRequest = (position, duration, delay)
-        sound.savedPanBaseline = nil
-        sound.savedPanDelayOperands = nil
+        if let stoppedDelayFrames, let stoppedBaseline, (-256...256).contains(position) {
+            sound.savedPanBaseline = stoppedBaseline
+            sound.savedPanDelayOperands = (Int32(bitPattern: (Float(position) / 256).bitPattern), 0)
+            sound.stoppedStreamPanDelayFrames = stoppedDelayFrames
+        } else {
+            sound.savedPanBaseline = nil
+            sound.savedPanDelayOperands = nil
+            sound.stoppedStreamPanDelayFrames = nil
+        }
         sound.panLastDuration = duration
         sound.panChangePending = true
         sound.panControlToken = nil
@@ -593,6 +619,9 @@ struct ScriptStorage: Sendable {
     var configDisplayOverrides: [String: Int32] = [:]
     var configDisplayNeedsHostUpdate = false
     var configDisplayRefreshRequested = false
+    var configDisplayRevision: UInt64 = 0
+    var configDisplayHostApplied = false
+    var configDisplayHostAppliedKeys: Set<String> = []
     var configMessageAlphaNeedsRendering = false
     var actorVolumeOverrides: [Int32: Int32] = [:]
     var actorMuteOverrides: [Int32: Int32] = [:]
@@ -749,6 +778,7 @@ struct ScriptStorage: Sendable {
         var colorAdd: Int32?
         var colorRepeatCount: Int32?
         var colorTransitionActive = false
+        var colorTransitionChangesRGB: Bool? = nil
         var blendMode: Int32?
         var textureFilter: Int32?
         var drawChannel: Int32?
@@ -889,12 +919,14 @@ struct ScriptStorage: Sendable {
     // Preserve script-declared subtype for future save serialization.
     struct BarObject: Sendable {
         var resources: [ScriptLocation?] = [nil, nil, nil]
+        var hitTrackSize: SIMD2<Int32>?
         var resourceLoadMode: Int32 = 0
         var childVolumeType: Int32?
         var enabled = false
-        // Research preview state derived from the wrapper's enable dispatch.
-        // These are candidates until the native runtime's live child objects
-        // and rendered output are compared.
+        // Optional motion indices used only when constructing the research
+        // preview. The native bar `e` command calls each child TImageScrollBar's
+        // draw-gate method; it does not by itself prove `*Enable` is selected
+        // as the active motion.
         var trackEnableMotion: Int32?
         var thumbEnableMotion: Int32?
         var progressEnableMotion: Int32?
@@ -1027,6 +1059,12 @@ struct ScriptStorage: Sendable {
                 if fields.count == 2, fields.first == "n",
                    let advance = Int32(fields[1]), advance > 0 {
                     output.append(.directive(name: "n", operands: [advance]))
+                    remaining = remaining[remaining.index(after: end)...]
+                    continue
+                }
+                if fields == ["p", "0", "0"] {
+                    // The configuration font preview uses only the zero-offset form.
+                    output.append(.directive(name: "p", operands: [0, 0]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
@@ -1185,6 +1223,8 @@ struct ScriptStorage: Sendable {
                 case .directive("i", let offset):
                     // 0x679761 adds to the horizontal pen and clamps it at zero.
                     x = max(0, x + Int64(offset[0]))
+                case .directive("p", let position) where position == [0, 0]:
+                    break
                 case .text(let text):
                     for character in text {
                         if character.isNewline {
@@ -1498,7 +1538,7 @@ struct ScriptStorage: Sendable {
         if name == Self.temporaryDataName { return .object(Self.temporaryDataHandle) }
         if name == Self.saveDataName { return .object(Self.saveDataHandle) }
         guard let value = frames.last?.locals[name] ?? global[name] ?? system[name]
-        else { throw ResourceError.rejected("undefined_or_unbound_scalar") }
+        else { throw ResourceError.unboundScalarNameSHA256(name.sha256Hex) }
         return value.first
     }
     func readIndexed(_ raw: String, _ index: Int32) throws -> ScriptValue {
@@ -1521,7 +1561,7 @@ struct ScriptStorage: Sendable {
         }
         guard name != Self.configName && name != Self.saveDataName && name != Self.systemKeyName && name != Self.systemName else { throw ResourceError.rejected("object_index_outside_profile") }
         guard let binding = frames.last?.locals[name] ?? global[name] ?? system[name]
-        else { throw ResourceError.rejected("undefined_or_unbound_scalar") }
+        else { throw ResourceError.unboundScalarNameSHA256(name.sha256Hex) }
         if case .object(let handle) = binding.first, !globalObjectAliases.contains(name), !((frames.last?.objectAliases.contains(name)) ?? false), name != Data("resultobj".utf8), !buttons.contains(handle), messages[handle] == nil, tables[handle] == nil, images[handle] == nil, bars[handle] == nil,
            lists[handle] == nil || (binding.elements.count == 1 && !binding.explicitArray) {
             throw ResourceError.rejected("object_index_outside_profile")
@@ -1692,6 +1732,24 @@ struct ScriptStorage: Sendable {
 
     mutating func write(_ raw: String, _ value: ScriptValue) throws {
         try writeElement(raw,index: 0,value: value)
+    }
+    mutating func writeTransferredVariableCandidate(_ value: ScriptValue, to raw: String) throws {
+        let target = try read(raw)
+        guard target.typeName == value.typeName else {
+            throw ResourceError.rejected("variable_transfer_type_mismatch")
+        }
+        if case .object(let targetHandle) = target, case .object(let sourceHandle) = value {
+            if let source = lists[sourceHandle], lists[targetHandle] != nil {
+                lists[targetHandle] = source
+                return
+            }
+            if let source = tables[sourceHandle], tables[targetHandle] != nil {
+                tables[targetHandle] = source
+                return
+            }
+            throw ResourceError.rejected("variable_transfer_object_type_outside_profile")
+        }
+        try write(raw, value)
     }
     private mutating func writeElement(_ raw: String, index: Int, value source: ScriptValue) throws {
         var value = source
@@ -2915,14 +2973,23 @@ struct ScriptStorage: Sendable {
                 // clear and uses +0x898, +0x810 and +0x814 for its three values.
                 let nativeMotion = resource?.hasExtendedContainerMetadata == true &&
                     resource?.isTheoraResource == false && payload.rawActionElapsed == 0 &&
-                    payload.nativeLayerRemainder == 0 && (0...3000).contains(payload.nativeAnimationSpeed) &&
+                    payload.nativeLayerRemainder >= 0 && Float(exactly: payload.nativeLayerRemainder) != nil &&
+                    (0...3000).contains(payload.nativeAnimationSpeed) &&
                     (payload.nativeActionElapsed > 0 ||
-                     (payload.nativeActionElapsed == 0 && payload.nativeAnimationSpeed == 100))
+                     (payload.nativeActionElapsed == 0 && payload.nativeAnimationSpeed == 100 &&
+                      payload.nativeLayerRemainder == 0))
                 let nativeClock = nativeVideo || nativeMotion
                 let actionElapsed = nativeClock ? payload.nativeActionElapsed : payload.rawActionElapsed
                 let layerRemainder = nativeClock ? payload.nativeLayerRemainder : payload.rawActionClockRemainder
                 let animationSpeed = nativeClock ? payload.nativeAnimationSpeed : payload.rawAnimationSpeed
-                staged.images[handle]?.hasIndependentActionClock = nativeMotion
+                let legacyMotionAtOrigin = !nativeClock && resource?.hasExtendedContainerMetadata == true &&
+                    resource?.isTheoraResource == false && payload.rawActionElapsed == 0 &&
+                    payload.rawActionClockRemainder == 0 && (1...3000).contains(payload.rawAnimationSpeed) &&
+                    payload.rawAnimationSpeed != 100
+                staged.images[handle]?.hasIndependentActionClock = nativeMotion || legacyMotionAtOrigin
+                if nativeMotion {
+                    staged.images[handle]?.layerClockRemainder = Float(layerRemainder)
+                }
                 staged.images[handle]?.animationSpeed = min(3000, max(0, animationSpeed))
                 staged.images[handle]?.playbackSpeed = min(3000, max(0, payload.rawActionSpeed))
                 guard payload.userIntegerWords.count == 8 else {
@@ -2990,10 +3057,11 @@ struct ScriptStorage: Sendable {
                             staged.images[handle]?.motionStartTick = staged.visualTicks
                             staged.images[handle]?.motionElapsedBeforeSpeedChange = Int64(actionElapsed) * 100
                             staged.images[handle]?.playbackSpeed = min(3000, max(0, payload.rawActionSpeed))
-                            if !nativeVideo, let threshold = resource.motionUpdateThreshold, threshold > 0,
+                            if !nativeVideo, !legacyMotionAtOrigin,
+                               let threshold = resource.motionUpdateThreshold, threshold > 0,
                                layerRemainder >= 0 {
                                 staged.images[handle]?.restoredMotionThreshold = Int64(threshold) * 100
-                                staged.images[handle]?.restoredMotionRemainder = Int64(layerRemainder) * 100
+                                staged.images[handle]?.restoredMotionRemainder = nativeMotion ? 0 : Int64(layerRemainder) * 100
                             }
                         }
                     }

@@ -52,6 +52,42 @@ def legacy_transform_value(value: int) -> int:
     return value
 
 
+def describe_type20_key(data, offset, key):
+    """Read supported type-20 fields from the native 440-byte key layout."""
+    blend = data[offset+8]
+    if (blend in (0, 7)
+        and all(data[offset+f] == 0 for f in (12, 0x10, 0x14, 0x1c, 0x7c, 0xb4))):
+        additive, multiplier = struct.unpack_from('<2I', data, offset+0xbc)
+        if (struct.unpack_from('<I', data, offset+0x18)[0] == 0
+            and additive == 0 and multiplier <= 0x00ffffff
+            and (blend == 7 or multiplier == 0x00ffffff)
+            and data[offset+0x48] in (0, 1) and data[offset+0x2c] in (0, 1)):
+            key['first_texture_input'] = dict(mode=0, number=struct.unpack_from('<i', data, offset+0x24)[0])
+            key['draw_mode_inputs'] = dict(blend=blend, sampling=data[offset+12])
+            if multiplier != 0x00ffffff:
+                # 0x587287 passes the evaluated RGB multiplier to the particle draw.
+                key['nested_color_curve'] = dict(mode=0, strength=0, additive=0, multiplier=multiplier)
+            # 0x586b3b–0x586c5f uses the seed and two evaluated areas.
+            # 0x586f7f–0x586fba uses the separately evaluated clock endpoints.
+            key['type20_input'] = dict(
+                first_area=struct.unpack_from('<4i', data, offset+0x50),
+                second_area=struct.unpack_from('<4i', data, offset+0x60),
+                first_area_interpolates=bool(data[offset+0x48] and data[offset+0x178] & 2),
+                second_area_interpolates=bool(data[offset+0x48] and data[offset+0x178] & 4),
+                volume=struct.unpack_from('<3i', data, offset+0x90),
+                seed=struct.unpack_from('<I', data, offset+0xcc)[0],
+                clock_interpolates=bool(data[offset+0x2c]),
+                clock_range=struct.unpack_from('<2i', data, offset+0x34))
+            key['geometry_inputs'] = dict(
+                anchor_ratio_inputs=list(struct.unpack_from('<2i', data, offset+0x70)),
+                transform_fields={hex(field): struct.unpack_from('<i', data, offset+field)[0]
+                                  for field in range(0x84, 0xac, 4)})
+    if 'type20_input' in key and blend == 7 and data[offset+0x2c] == 0 and (
+            struct.unpack_from('<2i', data, offset+0xac) == (100, 0)):
+        # 0x58d86d supplies rotation order; 0x58486c dispatches order zero as X, Y, Z.
+        key['particle_raster_mode'] = dict(mode=0, flags=data[offset+0x17c], rotation_order=0)
+
+
 def wide_motion_layers(data, header_end, end):
     """Describe the observed ablayer22 layout without assigning draw semantics."""
     if header_end + 9 > end or data[header_end:header_end+8] != bytes(8):
@@ -138,34 +174,8 @@ def wide_motion_layers(data, header_end, end):
                                                    value=struct.unpack_from('<i', data, offset+0x34)[0])
                 else:
                     key['second_texture_number'] = key['raw_words']['0x28']
-            blend = data[offset+8]
-            if (raw_type == 20 and blend in (0, 7)
-                and all(data[offset+f] == 0 for f in (12, 0x10, 0x14, 0x1c, 0x7c, 0xb4))):
-                additive, multiplier = struct.unpack_from('<2I', data, offset+0xbc)
-                if (struct.unpack_from('<I', data, offset+0x18)[0] == 0
-                    and additive == 0 and multiplier <= 0x00ffffff
-                    and (blend == 7 or multiplier == 0x00ffffff)
-                    and data[offset+0x48] in (0, 1) and data[offset+0x2c] in (0, 1)):
-                    key['first_texture_input'] = dict(mode=0, number=key['raw_words']['0x24'])
-                    key['draw_mode_inputs'] = dict(blend=blend, sampling=data[offset+12])
-                    if multiplier != 0x00ffffff:
-                        # 0x587287 passes the evaluated RGB multiplier to the particle draw.
-                        key['nested_color_curve'] = dict(mode=0, strength=0, additive=0, multiplier=multiplier)
-                    # 0x586b3b–0x586c5f uses the seed and two evaluated areas.
-                    # 0x586f7f–0x586fba uses the separately evaluated clock endpoints.
-                    key['type20_input'] = dict(
-                        first_area=struct.unpack_from('<4i', data, offset+0x50),
-                        second_area=struct.unpack_from('<4i', data, offset+0x60),
-                        first_area_interpolates=bool(data[offset+0x48] and data[offset+0x178] & 2),
-                        second_area_interpolates=bool(data[offset+0x48] and data[offset+0x178] & 4),
-                        volume=struct.unpack_from('<3i', data, offset+0x90),
-                        seed=struct.unpack_from('<I', data, offset+0xcc)[0],
-                        clock_interpolates=bool(data[offset+0x2c]),
-                        clock_range=struct.unpack_from('<2i', data, offset+0x34))
-                    key['geometry_inputs'] = dict(
-                        anchor_ratio_inputs=list(struct.unpack_from('<2i', data, offset+0x70)),
-                        transform_fields={hex(field): struct.unpack_from('<i', data, offset+field)[0]
-                                          for field in range(0x84, 0xac, 4)})
+            if raw_type == 20:
+                describe_type20_key(data, offset, key)
             if (raw_type in (4, 20)
                 and all(data[offset+f] == 0 for f in (8, 12, 0x10, 0x14, 0x1c, 0xb0, 0xb4))
                 and struct.unpack_from('<I', data, offset+0x18)[0] == 0
@@ -177,11 +187,6 @@ def wide_motion_layers(data, header_end, end):
                 and data[offset+0x7c] in (0, 1)):
                 # 0x58c61b gates Z-angle interpolation; 0x58c662 converts to turns.
                 key['particle_raster_mode'] = dict(mode=data[offset+0x7c], flags=data[offset+0x17c])
-            elif (raw_type == 20 and 'type20_input' in key and blend == 7
-                  and data[offset+0x2c] == 0
-                  and struct.unpack_from('<2i', data, offset+0xac) == (100, 0)):
-                # 0x58d86d supplies rotation order; 0x58486c dispatches order zero as X, Y, Z.
-                key['particle_raster_mode'] = dict(mode=0, flags=data[offset+0x17c], rotation_order=0)
             # 0x58c2c3 gates the mode and 0x58c2de reads the next key's value.
             key['opacity_input'] = dict(mode=data[offset+0xb4] if data[offset+0x180] & 1 else 0,
                                         raw_value=key['raw_words']['0xc4'])
@@ -484,6 +489,46 @@ def inspect_container(data, upstream, budget=None, chain=None, depth=0, include_
                                                 image_fields['anchor_ratio_inputs'] = list(struct.unpack_from(
                                                     '<2i' if version == 'ablayer21' else '<2h',
                                                     decoded, key + (0x70 if version == 'ablayer21' else 0x85)))
+                                                if version == 'ablayer21' and image_fields['type'] == 20:
+                                                    describe_type20_key(decoded, key, image_fields)
+                                                if (
+                                                    version == 'ablayer18'
+                                                    and result['container_sha256'] == '03128957ebe27935b7189549f42e8300e4184c8bb72ee38b0bf948b5c80c3bbc'
+                                                    and image_fields['type'] == 20
+                                                    and key == 916
+                                                    and decoded[key+0x2d] == decoded[key+0x3c] == 0
+                                                ):
+                                                    # 0x591e73–0x591f20 widens these clock and area inputs;
+                                                    # 0x592058 transfers the seed byte into the wide key.
+                                                    transform = image_fields['converted_transform_fields']
+                                                    image_fields['type20_input'] = dict(
+                                                        first_area=image_fields['source_areas'][0],
+                                                        second_area=image_fields['source_areas'][1],
+                                                        first_area_interpolates=False,
+                                                        second_area_interpolates=False,
+                                                        volume=[transform[field] for field in ('0x90', '0x94', '0x98')],
+                                                        seed=decoded[key+0x3a],
+                                                        clock_interpolates=False,
+                                                        clock_range=struct.unpack_from('<2i', decoded, key+0x10),
+                                                    )
+                                                    image_fields['particle_raster_mode'] = dict(mode=0, flags=0x3e)
+                                                if (version == 'ablayer18'
+                                                    and result['container_sha256'] == '72a5a31367f6dc79502788d5137b9910f0b17dbdd4d47411b2d9f0090f5b102b'
+                                                    and image_fields['type'] == 4 and image_fields['numbers'][0] == 0
+                                                    and decoded[key+0x30] in (0, 1)):
+                                                    # 0x592312 initializes the widened legacy transform flags.
+                                                    image_fields['particle_raster_mode'] = dict(mode=decoded[key+0x30], flags=0x3e)
+                                                if (version == 'ablayer21'
+                                                    and result['container_sha256'] == 'e06429d83f0dd72c7c1d1df3d1b928cae2ef6b9a83020a77f9f69b1d60a54616'
+                                                    and image_fields['type'] == 4 and image_fields['blend'] == 2
+                                                    and image_fields['sampling'] == 0
+                                                    and image_fields['numbers'][0] == 0
+                                                    and image_fields['source_areas'] == [[0, 0, 0, 0]] * 2
+                                                    and decoded[key+0x7c] in (0, 1)):
+                                                    # The paired type-20 emitter supplies a nonzero
+                                                    # outer blend in 0x58728f -> 0x587d66.
+                                                    image_fields['particle_raster_mode'] = dict(
+                                                        mode=decoded[key+0x7c], flags=decoded[key+0x17c])
                                                 image_keys.append(image_fields)
                                             record['key_image_fields'] = image_keys
 
@@ -566,11 +611,23 @@ def inspect_container(data, upstream, budget=None, chain=None, depth=0, include_
     for item,decoded in decoded_members:
         if upstream.is_abmp(decoded):
             # A direct embedded child can reuse the bounded wide-motion audit.
-            direct_child = (include_extended_values and not item['compressed']
-                            and item.get('image_anchor_offset_inputs', {}).get('nested_surface_flag') == 0)
+            anchor_fields = item.get('image_anchor_offset_inputs', {})
+            direct_child = anchor_fields.get('nested_surface_flag') == 0
+            # These legacy particle pairs lack the later nested-surface flag.
+            # Admit extended metadata only for their audited byte identities.
+            legacy_particle_child = (
+                item.get('image_slot') == 0 and anchor_fields.get('original_type_code') == 6
+                and (result['container_sha256'], item['decoded_sha256']) in {
+                    ('a5f0fb4e66b1f91d0c59d19e3117a7b174dd2a51fdcd690038425b544e38367b',
+                     'e06429d83f0dd72c7c1d1df3d1b928cae2ef6b9a83020a77f9f69b1d60a54616'),
+                    ('03128957ebe27935b7189549f42e8300e4184c8bb72ee38b0bf948b5c80c3bbc',
+                     '72a5a31367f6dc79502788d5137b9910f0b17dbdd4d47411b2d9f0090f5b102b'),
+                }
+            )
             item['nested']=inspect_container(decoded,upstream,budget,chain+[dict(name=item['name'],
                 decoded_parent_sha256=item['decoded_sha256'],parent_raw_reference=item['raw_bytes_reference'])],depth+1,
-                include_extended_values=direct_child)
+                include_extended_values=include_extended_values and not item['compressed']
+                and (direct_child or legacy_particle_child))
             if item['nested']['status']!='verified':result['status']='unsupported'
         elif decoded.startswith(b'IMOAVI'):
             item['imoavi_status']='not_tested'

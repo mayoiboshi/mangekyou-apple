@@ -64,6 +64,7 @@ struct LoadThumbnailPass: Encodable {
     let staticRasterLayers: [StaticRasterLayer]
     let fractionalScalePreviewCount: Int
     let embeddedAlignmentCandidateCount: Int
+    let tinyAnchorOffsetButtonCandidateCount: Int
     let dynamicMessageSurfaceCount: Int
     let sampling2CandidateCount: Int
     let inactiveMessageSurfaceCount: Int
@@ -124,7 +125,7 @@ struct LoadThumbnailPass: Encodable {
     let captureDrawChangedPixels: Int?
     let omittedLayers: [OmittedLayer]
     var isIncomplete: Bool {
-        barPreviewCandidate || sceneOutputMaskCandidate || sceneDepthOrderCandidate != nil || !omittedLayers.isEmpty || !textPreviewIssues.isEmpty || interfaceBackgroundPreviewCount > 0 || filteredRasterCount > 0 || fractionalScalePreviewCount > 0 || embeddedAlignmentCandidateCount > 0 || dynamicMessageSurfaceCount > 0 || sampling2CandidateCount > 0 || inactiveMessageSurfaceCount > 0 || dualTextureCandidateCount > 0 || cutinFrameCandidateCount > 0 || !sceneVideoCandidateTicks.isEmpty || savedLayerTimeCandidateCount > 0
+        barPreviewCandidate || sceneOutputMaskCandidate || sceneDepthOrderCandidate != nil || !omittedLayers.isEmpty || !textPreviewIssues.isEmpty || interfaceBackgroundPreviewCount > 0 || filteredRasterCount > 0 || fractionalScalePreviewCount > 0 || embeddedAlignmentCandidateCount > 0 || tinyAnchorOffsetButtonCandidateCount > 0 || dynamicMessageSurfaceCount > 0 || sampling2CandidateCount > 0 || inactiveMessageSurfaceCount > 0 || dualTextureCandidateCount > 0 || cutinFrameCandidateCount > 0 || !sceneVideoCandidateTicks.isEmpty || savedLayerTimeCandidateCount > 0
     }
     let changedPixels: Int
     let canvasSHA256: String
@@ -248,6 +249,7 @@ struct LoadThumbnailPass: Encodable {
         var drawnStaticRasters: [StaticRasterLayer] = []
         var fractionalScalePreviews = 0
         var embeddedAlignmentCandidates = 0
+        var tinyAnchorOffsetButtonCandidates = 0
         var savedLayerTimeCandidates = 0
         var savedLayerSamples: [ScriptMachine.SavedDisplayDraw.SavedLayerTimeSample] = []
         let titleButtonSHA256 = "0f49b2d5f24def184da0c66b5facc9c4ee743e284fb4ef616d2fee6083ebdc77"
@@ -828,13 +830,25 @@ struct LoadThumbnailPass: Encodable {
                             "fbdc9326ec004de7c81fe0e38724ab16ec1564349a01543444d8773bddd35e7a",
                             "63215beb5843f6cf52577c8202e350e80baaa8fc6b808255e093e125084383fa",
                             "fb2b39825a60370717f447cba91a1c08289c94f2d395cdf04f76020d552e3352",
+                            // Fixed data7 album/memory button resources. Their type-6
+                            // key is the hit-region record, while the raster layers
+                            // are the preceding type-4 keys.
+                            "b5589cbe4ac3b1d21fa5e1ae94cdd3f8e94c3ed85080bdb7fec456ec81b492d6",
+                            "c2aefb35556c243767e41d161ae1e610bcef639d0b1f15f5d343e08029fbd61e",
+                            "030ca1235e047865d56449e19f1a2e84f9927494c328eee1a5e9ef6a6ea7549d",
+                            "6e3acebd1c0b2e1bb28c4c0d95c385de30fc7575bd464ebe46c34156ba96983b",
+                            // The soundmode loop button has a type-4 raster key
+                            // followed by a type-6 hit-region record.
+                            "c623b8529af2cffe0476d24c645b8036004c0f725e3f65925d2a4aff900d3016",
+                            "3d855062c122e29e105cedcc2a69320b8da35bfed7bc60fc4225d4b830f74909",
                             titleButtonSHA256
                         ]
                         let activeTypes = keys.filter { $0.type != 0 }.map(\.type).sorted()
                         let isSelectionButton = layer.resource.rangeSHA256 ==
                             "7cbf1ca856c1e8718daed56cebd044adf3e3b132b440130a638462565510d401"
                         // Type 6 registers a hit polygon (0x584dd0 -> 0x59ac54).
-                        let hasButtonHitRegion = (buttonHashes.contains(layer.resource.sourceSHA256) && activeTypes == [4, 6]) ||
+                        let hasButtonHitRegion = (buttonHashes.contains(layer.resource.sourceSHA256) &&
+                                                  (activeTypes == [4, 6] || activeTypes == [4, 4, 6])) ||
                             (isSelectionButton && activeTypes == [4, 4, 6])
                         let renderKeys = hasButtonHitRegion ? keys.filter { $0.type != 6 } : keys
                         let draws = renderKeys.filter { $0.type != 0 }
@@ -857,6 +871,8 @@ struct LoadThumbnailPass: Encodable {
                                 : nil
                             let scale = SIMD2(Double(scaleX) / 100, Double(scaleY) / 100)
                             let referencedSlots = Set(scoped.compactMap { $0.texture.texture_numbers?.first })
+                            let tinyAnchorOffsetButtonCandidate = buttonHashes.contains(layer.resource.sourceSHA256) &&
+                                referencedSlots.contains { recipe.hasTinyAnchorOffsetCandidate(layer.resource, slot: $0) }
                             var boundTextures = try layer.boundTextureLocations.filter { referencedSlots.contains($0.key) }
                                 .mapValues(read)
                             var usedMessageSurface = false
@@ -888,8 +904,10 @@ struct LoadThumbnailPass: Encodable {
                             let covered = try recipe.drawScopedTexturePreview(scoped, container: payload,
                                 boundTextures: boundTextures, origin: origin,
                                 hostScale: scale, anchorOverride: anchor, layerOpacity: layer.opacity,
-                                sampling2CandidateSlot: sampling2Slot, canvas: &canvas)
+                                sampling2CandidateSlot: sampling2Slot,
+                                allowTinyAnchorCandidate: tinyAnchorOffsetButtonCandidate, canvas: &canvas)
                             if embeddedAlignmentCandidate { embeddedAlignmentCandidates += 1 }
+                            if tinyAnchorOffsetButtonCandidate { tinyAnchorOffsetButtonCandidates += 1 }
                             if !covered {
                                 nonDrawing["texture_no_coverage", default: 0] += 1
                                 uncovered.append(.init(resource: layer.resource, member: member,
@@ -968,7 +986,11 @@ struct LoadThumbnailPass: Encodable {
                             }
                             let alpha = Int(flash.alpha)
                             func overWhite(_ value: UInt8) -> UInt8 {
-                                UInt8((Int(value) * (255 - alpha) + 255 * alpha + 127) / 255)
+                                if flash.additive {
+                                    let contribution = (255 * (alpha + (alpha >> 7))) >> 8
+                                    return UInt8(clamping: Int(value) + contribution)
+                                }
+                                return UInt8((Int(value) * (255 - alpha) + 255 * alpha + 127) / 255)
                             }
                             for y in top..<bottom {
                                 for x in left..<right {
@@ -1233,6 +1255,7 @@ struct LoadThumbnailPass: Encodable {
         staticRasterLayers = drawnStaticRasters
         fractionalScalePreviewCount = fractionalScalePreviews
         embeddedAlignmentCandidateCount = embeddedAlignmentCandidates
+        tinyAnchorOffsetButtonCandidateCount = tinyAnchorOffsetButtonCandidates
         dynamicMessageSurfaceCount = boundMessageSurfaceIDs.count
         sampling2CandidateCount = sampling2Candidates
         inactiveMessageSurfaceCount = inactiveMessageSurfaceIDs.count

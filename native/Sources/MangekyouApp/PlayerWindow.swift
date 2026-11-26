@@ -237,6 +237,12 @@ private struct PlayerLayer: Sendable, Identifiable {
     let isWindowControl: Bool
     var isDialogBlack = false
     var isWhiteFlash = false
+    var isAdditiveFlash = false
+    var isAdditiveParticleOverlay = false
+    var isScreenParticleOverlay = false
+    var noiseMovieFrameIndex: Int? = nil
+    var noiseMovieTicks: Int32? = nil
+    var portraitTransfer: UInt8? = nil
     var dialogueFrameTextures: [DialogueFrameTexture]? = nil
 
     var bounds: CGRect {
@@ -297,6 +303,7 @@ private struct PlayerState: Sendable {
     let isWaitingForTitleQuitConfirmation: Bool
     let titleQuitCompleted: Bool
     let titleQuitCleanupIssue: String?
+    let displayConfigurationHostRequest: DisplayConfigurationHostRequest?
     let isWaitingForSaveDeletionConfirmation: Bool
     let visibleSaveThumbnails: Int
     let loadMenuButtons: Set<UInt64>
@@ -314,6 +321,8 @@ private struct PlayerState: Sendable {
     let loadPageButtonPoints: [UInt64: CGPoint]
     let checkedLoadPageButtons: Set<UInt64>
     let titleButtons: [UInt64: Int32]
+    let stopCallbackButtons: [UInt64: ScriptMachine.StopCallbackButton]
+    let soundmodeBarControls: [ScriptMachine.SoundmodeBarControl]
     let titleButtonLabels: [UInt64: String]
     let titleStartButton: UInt64?
     let waitingForClick: Bool
@@ -323,9 +332,11 @@ private struct PlayerState: Sendable {
     }
     var canStartFromTitle: Bool { titleStartButton != nil }
     var fullTextAlphas: [UInt64: UInt8]
+    var centerTextMasks: [UInt64: CGImage]
     let messageLayers: [ScriptMachine.MessageTextLayer]
     var messages: [String] { messageLayers.map(\.text) }
     var layers: [PlayerLayer]
+    let layerDiagnostics: [String]
     var pendingOpacityImages: Set<UInt64>
     var unavailableLayers: [String]
     let unavailableLayerFailures: [UInt64: String]
@@ -337,6 +348,7 @@ private struct PlayerState: Sendable {
     let systemTaskRequest: ScriptMachine.SystemTaskRequest?
     let primarySavePriority: Int32?
     let primarySaveNeedsThumbnail: Bool
+    let primarySaveIsMemoryCheckpoint: Bool
     let canDispatchQuickLoad: Bool
     let soundChannel: UInt64?
     let soundSource: ScriptLocation?
@@ -389,19 +401,46 @@ private struct PlaybackCache<Key: Hashable, Value> {
     }
 }
 
+private func writeDisplayConfigurationTrace(_ message: String) {
+    guard ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" else { return }
+    let data = Data((message + "\n").utf8)
+    FileHandle.standardError.write(data)
+    guard let path = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION_FILE"],
+          path.hasPrefix("/"), !path.utf8.contains(0) else { return }
+    let url = URL(fileURLWithPath: path)
+    if !FileManager.default.fileExists(atPath: path),
+       !FileManager.default.createFile(atPath: path, contents: nil) { return }
+    guard (try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]))?.isRegularFile == true,
+          (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink != true,
+          let handle = try? FileHandle(forWritingTo: url) else { return }
+    do {
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        try handle.close()
+    } catch {
+        try? handle.close()
+    }
+}
+
 private actor PlayerSession {
     static let dialogueLogKey: Int32 = 0x10009
+
+    private func traceTitleButtonRouting(_ message: String) {
+        writeDisplayConfigurationTrace(message)
+    }
 
     enum WindowTask: Sendable { case save, load }
 
     enum Input: Sendable {
-        case soundStarted
+        case soundStarted(durationMilliseconds: Int32?)
         case movieFinished(Int32)
         case start
         case titlePointer(x: Int32, y: Int32)
         case click
         case timerTick
         case canvasClick(x: Int32, y: Int32, titleButton: Int32?)
+        case scriptButtonClick(x: Int32, y: Int32, array: String, index: Int32)
+        case scriptBarValueChange(handle: UInt64, value: Int32)
         case loadMenuButton(UInt64, x: Int32, y: Int32)
         case loadConfirmation(Bool)
         case loadMenuEscape
@@ -418,6 +457,7 @@ private actor PlayerSession {
     }
     private var machine: ScriptMachine
     private var lastSafeMacExceptionBackupMachine: ScriptMachine?
+    private var lastSafeMacExceptionBackupSample: (identity: UUID, steps: Int, sample: PrimarySaveSample)?
     private var tracedComposedSaveThumbnail = false
     private var playbackIdentity = UUID()
     private var hostedAudioIDs: [UInt64: UUID] = [:]
@@ -470,10 +510,14 @@ private actor PlayerSession {
         let selectedMember: Int32?
         let choiceHover: Bool?
         let blur: String?
+        var motionTime: Int32? = nil
+        var objectID: UInt64? = nil
+        var buttonTextIdentity: String? = nil
     }
     private struct Raster {
         let image: CGImage
         let isInterfaceBackgroundPreview: Bool
+        var originOffset: SIMD2<Int32> = .zero
     }
     private struct SceneVideo: Sendable {
         let movie: PlayerMovie
@@ -512,7 +556,18 @@ private actor PlayerSession {
     }
 
     private var rasterCache = PlaybackCache<RasterKey, Result<Raster, Error>>(byteLimit: 64 * 1024 * 1024, entryLimit: 1024)
+    private var portraitTransitionPixels: (first: Data, second: Data)?
+    private struct ScreenParticleState: Equatable {
+        let origin: SIMD2<Int32>
+        let scale: SIMD2<Int32>
+        let alignment: SIMD2<Int32>
+        let opacity: UInt8
+    }
+    private var cachedScreenParticle: (state: ScreenParticleState, image: CGImage)?
+    private var tracedButtonTextSurfaceIdentities: Set<String> = []
+    private var tracedTitleButtonDiagnosticHandles: Set<UInt64> = []
     private var audioCacheHits = 0
+    private var loggedCenterTextMaskSamples: Set<SIMD2<Int32>> = []
     private var audioConversions = 0
     private static let maximumCachedAudioBytes = 8 * 1024 * 1024
     private var audioCache = PlaybackCache<ScriptLocation, Data>(byteLimit: 32 * 1024 * 1024, entryLimit: 256)
@@ -526,12 +581,19 @@ private actor PlayerSession {
 
         struct Attempt: Decodable { let attempt: Int }
 
+        struct DerivedHostSelection: Decodable {
+            let strategy: String
+            let selected_conflict_count: Int
+            let scope: String
+        }
+
         let attempts: [Attempt]
         let story_choices: [Int32]
         let corpus_report_sha256: String
         struct Selection: Decodable { let source_file: String; let sha256: String }
 
         let selected_sources: [Selection]
+        let derived_host_selection: DerivedHostSelection?
         let configuration_source: Configuration?
         let image_resources: [ScriptModuleReference]?
         let audio_resources: [ScriptModuleReference]?
@@ -540,7 +602,7 @@ private actor PlayerSession {
 
     init(assets: SafeDirectory, replayDirectory: URL, gameDirectory: URL, ffmpeg: URL, saveURL: URL?, accelerated: Bool,
          skipAudioForChoiceProbe: Bool, allowSaveAdoption: Bool, allowLabelHistoryCandidate: Bool = false,
-         recoverAutosaveSlot: String? = nil) throws {
+         recoverAutosaveSlot: String? = nil, resourceProvider: URL? = nil) throws {
         self.assets = assets
         saveDirectory = try saveURL.map { try SafeDirectory($0) }
         self.ffmpeg = ffmpeg
@@ -599,6 +661,13 @@ private actor PlayerSession {
         let configuration = try ScriptTable(data: configurationData, relativePath: configurationPath)
         try Task.checkCancellation()
         var catalog = try ScriptModuleCatalog(entries: file.items, indexedResourceNames: file.indexedResourceNames)
+        if let host = selection.derived_host_selection {
+            guard host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
+                  host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" else {
+                throw ResourceError.rejected("player_derived_host_selection_unsupported")
+            }
+            try catalog.selectData8CandidatesForResearchReplay(expectedConflictCount: host.selected_conflict_count)
+        }
         for entry in selection.selected_sources {
             try Task.checkCancellation()
             guard catalog.reference(forPhysical: entry.source_file)?.sourceSHA256 == entry.sha256 else {
@@ -606,9 +675,42 @@ private actor PlayerSession {
             }
             try catalog.select(sourceFile: entry.source_file)
         }
+        let directSoundSettings: (channelCount: Int32, lockMilliseconds: Int32)? = {
+            guard let variants = try? catalog.variants(for: "system/etc/game.txt"), !variants.isEmpty else {
+                return nil
+            }
+            let selectedReference: ScriptModuleReference?
+            if variants.count == 1 {
+                selectedReference = variants[0]
+            } else if let explicit = selection.selected_sources.first(where: { selected in
+                variants.contains(where: { $0.sourceFile == selected.source_file && $0.sourceSHA256 == selected.sha256 })
+            }), let reference = catalog.reference(forPhysical: explicit.source_file) {
+                selectedReference = reference
+            } else if let host = selection.derived_host_selection,
+                      host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
+                      host.selected_conflict_count > 0,
+                      host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" {
+                let data8 = variants.filter { $0.sourceFile.lowercased().hasPrefix("data8.pack/") }
+                selectedReference = data8.count == 1 ? data8[0] : nil
+            } else {
+                selectedReference = nil
+            }
+            guard let reference = selectedReference,
+                  let data = try? assets.read(reference.sourceFile, limit: 1024 * 1024),
+                  data.sha256Hex == reference.sourceSHA256,
+                  let table = try? ScriptTable(data: data, relativePath: reference.sourceFile),
+                  let channelText = try? table.value(for: "DirectSoundChannel") ?? nil,
+                  let lockText = try? table.value(for: "DirectSoundLockTime") ?? nil,
+                  let channelCount = Int32(channelText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  let lockMilliseconds = Int32(lockText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (1...16).contains(channelCount), (0...60_000).contains(lockMilliseconds) else {
+                return nil
+            }
+            return (channelCount, lockMilliseconds)
+        }()
         try Task.checkCancellation()
         let imageRecipe = try decodeReplay(ScriptImageRecipe.self,
-            data: readReplay("image-recipe.json", limit: 1024 * 1024), name: "image-recipe.json")
+            data: readReplay("image-recipe.json", limit: 4 * 1024 * 1024), name: "image-recipe.json")
         recipe = imageRecipe
         cutinSource = file.items.first { $0.sourceSHA256 == PlayerCutinSource.sha256 }.flatMap { reference in
             let resource = reference.wholeFileLocation(byteLength: 22_228_430)
@@ -616,15 +718,38 @@ private actor PlayerSession {
                 PlayerCutinSource(resource: resource, range: $0)
             }
         }
-        let repository = try ScriptRepository(directory: assets, catalog: catalog) { logical in
+        let provider = resourceProvider.map {
+            let environment = ProcessInfo.processInfo.environment.merging([
+                "MANGEKYOU_ASSETS_DIR": assets.root.path,
+                "MANGEKYOU_REPLAY_DIR": replay.root.path,
+                "MANGEKYOU_GAME_DIR": game.root.path,
+            ]) { _, configured in configured }
+            return LocalResourceProvider(executable: $0, environment: environment)
+        }
+        let repository = try ScriptRepository(directory: assets, catalog: catalog,
+                                              materializePinnedResource: { reference in
+            try provider?.materialize(reference, in: assets)
+        }) { logical in
             guard let entry = receipts[try ScriptModuleCatalog.key(logical)] else {
                 throw ResourceError.rejected("player_resource_copy_not_in_replay: \(logical)")
+            }
+            if let provider, (try? assets.withFile(entry.sourceFile) { _, _ in true }) != true,
+               try provider.load(logical) != entry {
+                throw ResourceError.rejected("player_resource_provider_receipt_mismatch")
             }
             return entry
         }
         let path = "data0.pack/startup.s"
         try Task.checkCancellation()
-        let document = try ScriptDocument(data: assets.read(path), relativePath: path)
+        guard let startupReference = catalog.reference(forPhysical: path) else {
+            throw ResourceError.rejected("player_startup_reference_required")
+        }
+        try provider?.materialize(startupReference, in: assets)
+        let startupData = try assets.read(path)
+        guard startupData.sha256Hex == startupReference.sourceSHA256 else {
+            throw ResourceError.rejected("player_startup_identity_mismatch")
+        }
+        let document = try ScriptDocument(data: startupData, relativePath: path)
         try Task.checkCancellation()
         machine = try ScriptMachine(program: ScriptProgram(document), allowExperimental: true,
             maximumSteps: ScriptMachine.maximumSupportedSteps, repository: repository, configuration: configuration,
@@ -638,7 +763,15 @@ private actor PlayerSession {
             },
             saveTextureJPEGEncoder: ResourceImage.jpegRepresentation,
             retainFullTrace: false)
+        if let directSoundSettings {
+            try machine.configureDirectSoundHost(channelCount: directSoundSettings.channelCount,
+                                                 lockMilliseconds: directSoundSettings.lockMilliseconds)
+            FileHandle.standardError.write(Data("player_direct_sound_configured=1 channels=\(directSoundSettings.channelCount) lock_ms=\(directSoundSettings.lockMilliseconds)\n".utf8))
+        } else {
+            FileHandle.standardError.write(Data("player_direct_sound_configured=0 reason=selected_game_settings_unavailable\n".utf8))
+        }
         machine.savedMotionUpdateThreshold = recipe.motionUpdateThreshold
+        machine.allowLiveSoundPositionQuery = true
         machine.allowLiveSoundSwapHandoff = !skipAudioForChoiceProbe
         machine.allowTitleQuit = true
         machine.inspectSaveRestoreBoundary = allowSaveAdoption
@@ -835,7 +968,8 @@ private actor PlayerSession {
                 throw ResourceError.rejected(status.reason ?? "system_task_bootstrap_waiting")
             }
             return frame
-        case .soundStarted: try machine.acknowledgeSoundPlayback()
+        case .soundStarted(let durationMilliseconds):
+            try machine.acknowledgeSoundPlayback(durationMilliseconds: durationMilliseconds)
         case .movieFinished(let duration):
             try machine.acknowledgeMoviePlayback(durationTicks: duration)
             try machine.advancePlacementClock(ticks: duration)
@@ -843,6 +977,8 @@ private actor PlayerSession {
             try machine.dispatchStopCallback(pointer: (1100, 360), buttonIndex: 0)
         case .titlePointer(let x, let y):
             try machine.dispatchStopCallback(pointer: (x, y))
+        case .scriptBarValueChange(let handle, let value):
+            try machine.dispatchSoundmodeBarValueChange(handle: handle, value: value)
         case .click:
             if machine.isDialogueWindowHidden {
                 machine.restoreDialogueWindow()
@@ -861,6 +997,20 @@ private actor PlayerSession {
             if machine.phase == .waiting { try machine.completeIndefiniteClickWait() }
             else { try machine.dispatchStopCallback(click: true) }
         case .canvasClick(let x, let y, let titleButton):
+            if var task = systemLoadTask {
+                guard titleButton == nil, task.phase == .waitingForEvent else {
+                    throw ResourceError.rejected("system_task_canvas_click_not_waiting")
+                }
+                try task.dispatchStopCallback(pointer: (x, y), click: true)
+                let initial = try advanceSystemLoadTask(task)
+                let status = try await runSystemLoadWaits(initial,
+                    presentTimedFrame: presentTimedFrame, captureScene: captureScene)
+                if try await finishCompletedSystemLoadTask() { break }
+                guard let frame = systemLoadFrame() else {
+                    throw ResourceError.rejected(status.reason ?? "system_task_frame_unavailable")
+                }
+                return frame
+            }
             if machine.isDialogueWindowHidden {
                 machine.restoreDialogueWindow()
                 break
@@ -869,8 +1019,54 @@ private actor PlayerSession {
             if machine.phase == .waiting {
                 try machine.completeIndefiniteClickWait()
             } else {
+                if let titleButton,
+                   ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                    let selectedHandle = machine.titleButtons.first { $0.value == titleButton }?.key
+                    traceTitleButtonRouting(
+                        "player_title_button_core_dispatch=index:\(titleButton) handle:\(selectedHandle.map(String.init) ?? "none") target:\(selectedHandle.flatMap(machine.titleButtonTarget) ?? "none") pointer:\(x),\(y) phase:\(machine.phase.rawValue)")
+                }
                 try machine.dispatchStopCallback(pointer: (x, y),
                                                  buttonIndex: titleButton, click: true)
+            }
+        case .scriptButtonClick(let x, let y, let array, let index):
+            let traceDisplayConfiguration = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1"
+            if traceDisplayConfiguration {
+                FileHandle.standardError.write(Data(
+                    "player_script_button_input=array:\(array) index=\(index) pointer=\(x),\(y)\n".utf8))
+            }
+            if var task = systemLoadTask {
+                guard task.phase == .waitingForEvent,
+                      task.stopCallbackButtons.values.contains(where: {
+                          $0.index == index && $0.array.caseInsensitiveCompare(array) == .orderedSame
+                      }) else {
+                    throw ResourceError.rejected("system_task_script_button_not_selectable")
+                }
+                try task.dispatchStopCallback(pointer: (x, y), buttonIndex: index,
+                                              buttonArray: array, click: true)
+                let initial = try advanceSystemLoadTask(task)
+                let status = try await runSystemLoadWaits(initial,
+                    presentTimedFrame: presentTimedFrame, captureScene: captureScene)
+                if try await finishCompletedSystemLoadTask() { break }
+                guard let frame = systemLoadFrame() else {
+                    throw ResourceError.rejected(status.reason ?? "system_task_frame_unavailable")
+                }
+                return frame
+            }
+            if machine.isDialogueWindowHidden {
+                machine.restoreDialogueWindow()
+                break
+            }
+            if machine.isWaitingForStoryChoice { break }
+            if machine.phase == .waiting {
+                try machine.completeIndefiniteClickWait()
+            } else {
+                try machine.dispatchStopCallback(pointer: (x, y), buttonIndex: index,
+                                                 buttonArray: array, click: false)
+            }
+            if traceDisplayConfiguration {
+                let request = machine.displayConfigurationHostRequest
+                FileHandle.standardError.write(Data(
+                    "player_display_configuration_after_button=\(request.map { "revision=\($0.revision) fullscreen=\($0.fullScreen.map(String.init) ?? "nil") interlace=\($0.interlace.map(String.init) ?? "nil") refresh=\($0.refreshRequested)" } ?? "none") location=\(machine.playbackStatus.currentLocation?.sourceFile ?? "nil"):\(machine.playbackStatus.currentLocation?.lineNumber ?? 0)\n".utf8))
             }
         case .choice(let index): try machine.dispatchStoryChoice(index)
         case .windowViewButton(let handle): try machine.dispatchWindowViewButton(handle)
@@ -1029,6 +1225,15 @@ private actor PlayerSession {
                 throw CancellationError()
             }
             let frame = await playbackSnapshot(movie: movie)
+            if case .canvasClick(let x, let y, let titleButton) = input,
+               ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                let recent = machine.traces.suffix(16).map {
+                    "\($0.action)@\($0.location.sourceFile):\($0.location.lineNumber)"
+                }.joined(separator: ",")
+                let request = machine.systemTaskRequest?.entryLabel ?? "none"
+                traceTitleButtonRouting(
+                    "player_title_button_core_result=index:\(titleButton.map(String.init) ?? "nil") pointer:\(x),\(y) phase:\(machine.phase.rawValue) steps:\(machine.playbackStatus.steps) location:\(machine.playbackStatus.currentLocation?.sourceFile ?? "nil"):\(machine.playbackStatus.currentLocation?.lineNumber ?? 0) task:\(request) recent:\(recent)")
+            }
             if machine.phase == .waitingForEvent, systemLoadTask == nil,
                machine.systemTaskRequest == nil, !machine.isWaitingForStartupBackupConfirmation,
                !machine.researchStopCallbackRunning, machine.primarySaveRequest == nil {
@@ -1146,10 +1351,15 @@ private actor PlayerSession {
     private static let whitePixel = solidPixel(gray: 1)
 
     private static func solidPixel(gray: CGFloat) -> CGImage? {
-        guard let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
-            bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+        solidPixel(red: gray, green: gray, blue: gray)
+    }
+
+    private static func solidPixel(red: CGFloat, green: CGFloat, blue: CGFloat) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+            bytesPerRow: 4, space: space,
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        context.setFillColor(CGColor(gray: gray, alpha: 1))
+        context.setFillColor(red: red, green: green, blue: blue, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
         return context.makeImage()
     }
@@ -1196,6 +1406,28 @@ private actor PlayerSession {
             }
         }
         return snapshot(movie: movie, sceneFrames: frames, sceneIssues: issues)
+    }
+
+    func acknowledgeDisplayConfigurationHost(revision: UInt64, fullScreenValue: Int32?, refreshed: Bool) async throws -> PlayerState {
+        if var task = systemLoadTask,
+           task.displayConfigurationHostRequest?.revision == revision {
+            try task.acknowledgeMacDisplayConfigurationHost(revision: revision,
+                appliedFullScreenValue: fullScreenValue, refreshed: refreshed)
+            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                FileHandle.standardError.write(Data(
+                    "player_display_configuration_ack=revision:\(revision) status:\(task.summary.displayConfigurationHostStatus.rawValue) pending:\(task.displayConfigurationHostRequest != nil)\n".utf8))
+            }
+            systemLoadTask = task
+            if let frame = systemLoadFrame() { return frame }
+            return await playbackSnapshot()
+        }
+        try machine.acknowledgeMacDisplayConfigurationHost(revision: revision,
+            appliedFullScreenValue: fullScreenValue, refreshed: refreshed)
+        if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+            FileHandle.standardError.write(Data(
+                "player_display_configuration_ack=revision:\(revision) status:\(machine.summary.displayConfigurationHostStatus.rawValue) pending:\(machine.displayConfigurationHostRequest != nil)\n".utf8))
+        }
+        return await playbackSnapshot()
     }
 
     private func prepareSceneVideo(_ source: ScriptLocation) async throws -> SceneVideo {
@@ -1457,6 +1689,7 @@ private actor PlayerSession {
         var cutin: PlayerCutin?
         var visibleSaveThumbnails = 0
         let fullTextAlphas = sampledFullTextAlphas(layers)
+        let centerTextMasks = sampledCenterTextMasks(layers, messages: messages)
         var rendered: [PlayerLayer] = []
         func resolveLayer(_ layer: ScriptMachine.StaticImageLayer) -> PlayerLayer? {
             if portraitExitIsFinished(layer) { return nil }
@@ -1574,10 +1807,77 @@ private actor PlayerSession {
                 cutin = videoLayer
                 return nil
             }
-            let unboundFlash = layer.resource.sourceSHA256 ==
-                Self.whiteFlashDigest &&
+            if layer.resource.sourceSHA256 == ScriptImageRecipe.noiseMovieDigest {
+                do {
+                    return try noiseMovieLayer(layer)
+                } catch {
+                    let state = "混合 \(layer.imageBlendMode ?? 0) · 采样 \(layer.textureFilter ?? 0) · 颜色 \(String(describing: layer.imageColor)) · 变换 \(layer.unappliedTransform) · 绑定数 \(layer.boundTextureLocations.count) · 滤镜数 \(layer.filterOverrides.count)"
+                    let detail = layerIssue(layer.resource, "\(error) · \(state)")
+                    unavailableLayers.append(detail)
+                    unavailableLayerFailures[layer.id] = detail
+                    unimplementedAnimationCount += 1
+                    return nil
+                }
+            }
+            if layer.resource.sourceSHA256 == Self.portraitTransitionDigest {
+                do {
+                    return try portraitTransitionLayer(layer)
+                } catch {
+                    let detail = layerIssue(layer.resource, String(describing: error))
+                    unavailableLayers.append(detail)
+                    unavailableLayerFailures[layer.id] = detail
+                    unimplementedAnimationCount += 1
+                    return nil
+                }
+            }
+            if layer.resource.sourceSHA256 == ScriptImageRecipe.screenParticleDigest,
+               recipe.hasDirectNestedMotion(layer.resource) {
+                do {
+                    return try screenParticleLayer(layer)
+                } catch {
+                    let detail = layerIssue(layer.resource, String(describing: error))
+                    unavailableLayers.append(detail)
+                    unavailableLayerFailures[layer.id] = detail
+                    unimplementedAnimationCount += 1
+                    return nil
+                }
+            }
+            if recipe.hasAdditiveParticleOverlay(layer) {
+                do {
+                    guard let image = try recipe.particleOverlay(layer, data: rasterPayload(layer.resource),
+                        screen: false, particleTable: machine.particleRandomTable) else { return nil }
+                    return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: 0, y: 0,
+                        priority: layer.priority, opacity: 255, scaleXPercent: 100, scaleYPercent: 100,
+                        alignmentXPercent: 0, alignmentYPercent: 0, textureFilter: 1,
+                        usesVolumeButtonOffsets: false, isWindowControl: false, isAdditiveParticleOverlay: true)
+                } catch {
+                    let detail = layerIssue(layer.resource, String(describing: error))
+                    unavailableLayers.append(detail)
+                    unavailableLayerFailures[layer.id] = detail
+                    unimplementedAnimationCount += 1
+                    return nil
+                }
+            }
+            if let flash = sampleBoundImageFlash(layer) {
+                guard flash.alpha > 0 else { return nil }
+                do {
+                    let raster = try staticRaster(flash.source, selectedMember: nil)
+                    return PlayerLayer(id: layer.id, image: raster.image, hoverImage: nil,
+                        x: layer.x, y: layer.y, priority: layer.priority, opacity: flash.alpha,
+                        scaleXPercent: 100, scaleYPercent: 100, alignmentXPercent: layer.alignmentXPercent,
+                        alignmentYPercent: layer.alignmentYPercent, textureFilter: 0,
+                        usesVolumeButtonOffsets: false, isWindowControl: false)
+                } catch {
+                    let detail = layerIssue(flash.source, String(describing: error))
+                    unavailableLayers.append(detail)
+                    unavailableLayerFailures[layer.id] = detail
+                    return nil
+                }
+            }
+            let unboundFlash = [Self.whiteFlashDigest, Self.layeredFlashDigest, Self.additiveFlashDigest, Self.imageFlashDigest].contains(layer.resource.sourceSHA256) &&
                 layer.selectedMember == 0 && layer.boundRasterPreview == nil
-            if let flash = sampleWhiteFlash(layer), let pixel = Self.whitePixel {
+            if let flash = sampleWhiteFlash(layer), let pixel = flashPixel(flash.rgb) {
+                let usesImageAlignment = layer.resource.sourceSHA256 == Self.imageFlashDigest
                 if flash.hasUnboundTexture {
                     unavailableLayers.append(layerIssue(layer.resource, "已绘制白光，槽 0 纹理指令尚未核对"))
                     unimplementedAnimationCount += 1
@@ -1585,11 +1885,13 @@ private actor PlayerSession {
                 return PlayerLayer(id: layer.id, image: pixel, hoverImage: nil, x: layer.x, y: layer.y,
                     priority: layer.priority, opacity: flash.alpha,
                     scaleXPercent: Int32(flash.size.x * 100), scaleYPercent: Int32(flash.size.y * 100),
-                    alignmentXPercent: 50, alignmentYPercent: 50, textureFilter: nil,
-                    usesVolumeButtonOffsets: false, isWindowControl: false, isWhiteFlash: true)
+                    alignmentXPercent: usesImageAlignment ? layer.alignmentXPercent : 50,
+                    alignmentYPercent: usesImageAlignment ? layer.alignmentYPercent : 50, textureFilter: nil,
+                    usesVolumeButtonOffsets: false, isWindowControl: false, isWhiteFlash: true,
+                    isAdditiveFlash: flash.additive)
             }
             if unboundFlash, let time = layer.motionElapsedTicks {
-                guard let keys = recipe.motionKeys(layer.resource, selectedMember: 0, time: time) else {
+                guard let keys = flashMotionKeys(layer.resource, time: time) else {
                     unavailableLayers.append(layerIssue(layer.resource, "当前时钟 \(time) 缺少动作采样，原版时间控制尚未复现"))
                     unimplementedAnimationCount += 1
                     return nil
@@ -1598,11 +1900,12 @@ private actor PlayerSession {
                     return nil
                 }
             }
-            if layer.resource.sourceSHA256 == "97bb05fa8aaaff094f9ef12978d6fca0c7af6bd3081a01bbedd7ae5c02902a68",
-               let action = layer.selectedMember, (0...4).contains(action),
+            if layer.resource.sourceSHA256 == Self.centerTextDigest,
+               let action = layer.selectedMember, (0...5).contains(action),
                let bounds = messages.first(where: { $0.id == layer.id })?.canvasBounds {
-                // The texture slot is replaced by the live text surface.
-                unavailableLayers.append(layerIssue(layer.resource, "实时文字区域 \(bounds)，双纹理过渡尚未实现"))
+                if fullTextAlphas[layer.id] == nil && centerTextMasks[layer.id] == nil {
+                    unavailableLayers.append(layerIssue(layer.resource, "实时文字区域 \(bounds)，双纹理过渡或当前动作无法采样"))
+                }
                 return nil
             }
             if layer.resource.sourceSHA256 == Self.fullTextDigest,
@@ -1612,6 +1915,12 @@ private actor PlayerSession {
                 if fullTextAlphas[layer.id] == nil {
                     unavailableLayers.append(layerIssue(layer.resource, "全屏文字区域 \(bounds)，消息动作无法采样"))
                 }
+                return nil
+            }
+            if Self.messageSurfaceOnlyLayerDigests.contains(layer.resource.sourceSHA256),
+               recipe.hasNamedMessageSurface(layer.resource),
+               messages.contains(where: { $0.id == layer.id && $0.isVisible && $0.canvasBounds != nil }) {
+                // These hash-bound containers have only *MesSurface; sceneCanvas renders the matching live message layer.
                 return nil
             }
             do {
@@ -1677,24 +1986,60 @@ private actor PlayerSession {
                 } else {
                     blur = nil
                 }
+                let titleButtonHasBoundImages = machine.titleButtons[layer.id] != nil &&
+                    !layer.boundTextureLocations.isEmpty &&
+                    Self.composedButtonRasterHashes.contains(layer.resource.sourceSHA256)
+                let preferredTitleButtonRaster: Raster?
+                if titleButtonHasBoundImages {
+                    do {
+                        preferredTitleButtonRaster = try composedButtonRasterCandidate(layer, timeOverride: 500)
+                    } catch {
+                        preferredTitleButtonRaster = nil
+                        if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_BUTTONS"] == "1" {
+                            FileHandle.standardError.write(Data(
+                                "player_title_button_raster_failed=1 handle=\(layer.id) reason=\(error)\n".utf8))
+                        }
+                    }
+                } else {
+                    preferredTitleButtonRaster = nil
+                }
                 do {
-                    raster = try staticRaster(layer.resource, selectedMember: layer.selectedMember,
-                                              choiceHover: isChoiceRaster ? false : nil, blur: blur)
+                    if let preferredTitleButtonRaster {
+                        raster = preferredTitleButtonRaster
+                        boundMotion = boundMotionSample(layer)
+                        if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_BUTTONS"] == "1" {
+                            FileHandle.standardError.write(Data(
+                                "player_title_button_raster_composed=1 handle=\(layer.id) slots=\(layer.boundTextureLocations.keys.sorted())\n".utf8))
+                        }
+                    } else {
+                        raster = try staticRaster(layer.resource, selectedMember: layer.selectedMember,
+                                                  choiceHover: isChoiceRaster ? false : nil, blur: blur)
+                    }
                 } catch ResourceError.rejected(let reason) where [
                     "abmp_raster_requires_motion", "abmp_raster_requires_composition", "abmp_raster_recipe_missing"
                 ].contains(reason) && !isChoiceRaster {
-                    guard let preview = layer.boundRasterPreview else { throw ResourceError.rejected(reason) }
-                    do {
-                        raster = try staticRaster(preview, selectedMember: nil)
+                    if let configButton = configButtonBaseRasterSource(layer) {
+                        raster = try staticRaster(configButton, selectedMember: nil)
                         usesBoundRaster = true
-                    } catch {
-                        let detail = layerIssue(preview, "绑定图片无法绘制 · \(error)")
-                        unavailableLayerFailures[layer.id] = detail
-                        unavailableLayers.append(detail)
-                        return nil
+                    } else if let buttonRaster = try composedButtonRasterCandidate(layer) {
+                        raster = buttonRaster
+                    } else if let embedded = embeddedPortraitRaster(layer) {
+                        raster = try staticRaster(embedded.source, selectedMember: nil)
+                        boundMotion = embedded.motion
+                    } else {
+                        guard let preview = layer.boundRasterPreview else { throw ResourceError.rejected(reason) }
+                        do {
+                            raster = try staticRaster(preview, selectedMember: nil)
+                            usesBoundRaster = true
+                        } catch {
+                            let detail = layerIssue(preview, "绑定图片无法绘制 · \(error)")
+                            unavailableLayerFailures[layer.id] = detail
+                            unavailableLayers.append(detail)
+                            return nil
+                        }
                     }
-                    boundMotion = boundMotionSample(layer)
-                    if boundMotion?.sampling == nil {
+                    if boundMotion == nil { boundMotion = boundMotionSample(layer) }
+                    if usesBoundRaster && boundMotion?.sampling == nil {
                         if ["abmp_raster_requires_motion", "abmp_raster_requires_composition", "theora_image_layer_playback_unsupported"].contains(reason) {
                             unimplementedAnimationCount += 1
                         }
@@ -1807,7 +2152,9 @@ private actor PlayerSession {
                     motionOffset.y += windowAnimation.y
                     opacity = UInt8(Int(opacity) * Int(windowAnimation.alpha) / 255)
                 }
-                let renderedLayer = PlayerLayer(id: layer.id, image: raster.image, hoverImage: hoverImage, x: layer.x, y: layer.y, priority: layer.priority, opacity: opacity,
+                let rasterX = Int32(clamping: Int64(layer.x) + Int64(raster.originOffset.x))
+                let rasterY = Int32(clamping: Int64(layer.y) + Int64(raster.originOffset.y))
+                let renderedLayer = PlayerLayer(id: layer.id, image: raster.image, hoverImage: hoverImage, x: rasterX, y: rasterY, priority: layer.priority, opacity: opacity,
                                    scaleXPercent: layer.scaleXPercent, scaleYPercent: layer.scaleYPercent,
                                    motionOffset: motionOffset,
                                    alignmentXPercent: alignmentX, alignmentYPercent: alignmentY,
@@ -1835,6 +2182,9 @@ private actor PlayerSession {
                 if unboundFlash {
                     let location = machine.imageLoadLocation(layer.id).map { "\($0.sourceFile):\($0.lineNumber)" } ?? "未记录"
                     reason += " · 闪光载入 \(location) · 动作时钟 \(layer.motionElapsedTicks ?? -1) · 槽 0 已绑定 \(layer.boundRasterPreview != nil)"
+                    if layer.resource.sourceSHA256 == Self.imageFlashDigest {
+                        reason += " · 位置 \(layer.x),\(layer.y) · 锚点 \(layer.alignmentXPercent),\(layer.alignmentYPercent) · 缩放 \(layer.scaleXPercent),\(layer.scaleYPercent) · 透明度 \(layer.opacity) · 颜色 \(String(describing: layer.imageColor)) · 其他变换 \(layer.unappliedTransform)"
+                    }
                 }
                 if layer.resource.sourceSHA256 == "97bb05fa8aaaff094f9ef12978d6fca0c7af6bd3081a01bbedd7ae5c02902a68" {
                     let text = messages.first { $0.id == layer.id }
@@ -1852,6 +2202,27 @@ private actor PlayerSession {
         for layer in layers {
             if let resolved = resolveLayer(layer) { rendered.append(resolved) }
         }
+        let layerDiagnostics: [String] = ProcessInfo.processInfo.environment["MANGEKYOU_PLAYER_LAYER_TRACE"] == "1"
+            ? layers.map { layer in
+                let visual = rendered.first { $0.id == layer.id }
+                let bounds = visual?.bounds ?? .zero
+                let raster = visual.map { "\($0.image.width)x\($0.image.height)" } ?? "not_rendered"
+                let member = layer.selectedMember.map(String.init) ?? "none"
+                let motionTicks = layer.motionElapsedTicks.map(String.init) ?? "none"
+                let loadLocation = machine.imageLoadLocation(layer.id).map { "\($0.sourceFile):\($0.lineNumber):\($0.byteOffset)" } ?? "none"
+                let sampledKeys = layer.selectedMember.flatMap { member in
+                    layer.motionElapsedTicks.flatMap { recipe.motionKeys(layer.resource, selectedMember: member, time: $0) }
+                }
+                let sampledTypes = sampledKeys?.map { String($0.type) }.joined(separator: ",") ?? "unknown"
+                let noActiveDraw = layer.selectedMember.flatMap { member in
+                    layer.motionElapsedTicks.map { recipe.hasNoActiveDrawKey(layer.resource, selectedMember: member, time: $0) }
+                }.map(String.init) ?? "unknown"
+                let boundRaster = layer.boundRasterPreview.map { $0.sourceFile } ?? "none"
+                let messageAlpha = layer.resource.sourceSHA256 == Self.centerTextDigest
+                    ? " centerTextMask=\(centerTextMasks[layer.id] != nil) messageSurfaceAlpha=\(fullTextAlphas[layer.id].map(String.init) ?? (centerTextMasks[layer.id] == nil ? "unsupported" : "masked"))" : ""
+                return "id=\(layer.id) resource=\(layer.resource.sourceFile)#\(layer.resource.sourceSHA256) offset=\(layer.resource.byteOffset) length=\(layer.resource.byteLength) load=\(loadLocation) member=\(member) origin=\(layer.x),\(layer.y) priority=\(layer.priority) opacity=\(layer.opacity) scale=\(layer.scaleXPercent),\(layer.scaleYPercent) alignment=\(layer.alignmentXPercent),\(layer.alignmentYPercent) motionTicks=\(motionTicks) sampledTypes=\(sampledTypes) noActiveDraw=\(noActiveDraw) motionAdvancing=\(layer.motionIsAdvancing) unapplied=\(layer.unappliedTransform) raster=\(raster) bounds=\(bounds.origin.x),\(bounds.origin.y),\(bounds.width),\(bounds.height) boundRaster=\(boundRaster)\(messageAlpha)"
+            }
+            : []
         var scrollbar: ScriptMachine.DialogueLogScrollbar?
         if isSystemLoadFrame, let bar = machine.dialogueLogScrollbar {
             do {
@@ -1916,9 +2287,31 @@ private actor PlayerSession {
             default: break
             }
         }
+        if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_BUTTONS"] == "1" {
+            for handle in titleButtons.keys.sorted() where tracedTitleButtonDiagnosticHandles.insert(handle).inserted {
+                guard let layer = machine.staticImageLayers.first(where: { $0.id == handle }) else { continue }
+                let bound = layer.boundTextureLocations.keys.sorted().compactMap { slot -> String? in
+                    guard let location = layer.boundTextureLocations[slot] else { return nil }
+                    return "\(slot)=\(location.sourceFile)#\(location.sourceSHA256)"
+                }.joined(separator: ",")
+                let preview = layer.boundRasterPreview.map { "\($0.sourceFile)#\($0.sourceSHA256)" } ?? "none"
+                let textHash = machine.researchButtonTextLayer(handle).map {
+                    Data($0.layer.text.utf8).sha256Hex
+                } ?? "none"
+                let target = machine.titleButtonTarget(handle) ?? "none"
+                let motionTime = layer.motionElapsedTicks.map(String.init) ?? "none"
+                let fractionalScale = layer.fractionalScalePercent.map { "\($0.x),\($0.y)" } ?? "none"
+                let alignment = layer.hasExplicitAlignment
+                    ? "\(layer.alignmentXPercent),\(layer.alignmentYPercent)" : "implicit"
+                FileHandle.standardError.write(Data(
+                    "player_title_button handle=\(handle) target=\(target) label=\(titleButtonLabels[handle] ?? "none") resource=\(layer.resource.sourceFile)#\(layer.resource.sourceSHA256) member=\(layer.selectedMember.map(String.init) ?? "none") time=\(motionTime) preview=\(preview) bound=[\(bound)] text_sha256=\(textHash) unapplied=\(layer.unappliedTransform) fractional=\(fractionalScale) alignment=\(alignment)\n".utf8))
+            }
+        }
         var buttonSounds: [UInt64: [Int32: ScriptLocation]] = [:]
         let hoverableLayers = rendered.filter { $0.hoverImage != nil }.map(\.id)
-        for handle in Set(choiceButtons.keys).union(titleButtons.keys).union(systemTaskMenuButtons).union(machine.loadConfirmationButtons.keys).union(hoverableLayers) {
+        let stopCallbackButtons = machine.stopCallbackButtons
+        for handle in Set(choiceButtons.keys).union(titleButtons.keys).union(stopCallbackButtons.keys)
+            .union(systemTaskMenuButtons).union(machine.loadConfirmationButtons.keys).union(hoverableLayers) {
             let sounds = [Int32(0), 1].reduce(into: [Int32: ScriptLocation]()) { sounds, slot in
                 sounds[slot] = machine.buttonSound(handle, slot: slot)
             }
@@ -1949,6 +2342,7 @@ private actor PlayerSession {
                                 machine.isWaitingForLoadConfirmation,
                            titleQuitCompleted: titleQuitCompleted,
                            titleQuitCleanupIssue: titleQuitCleanupIssue,
+                           displayConfigurationHostRequest: machine.displayConfigurationHostRequest,
                            isWaitingForSaveDeletionConfirmation: isSystemLoadFrame && machine.isWaitingForSaveDeletionConfirmation,
                            visibleSaveThumbnails: visibleSaveThumbnails, loadMenuButtons: loadMenuButtons, saveMenuButtons: machine.saveMenuButtons,
                            dialogueLogButtons: machine.dialogueLogButtons, isDialogueLogFrame: machine.isWaitingInDialogueLog,
@@ -1960,10 +2354,14 @@ private actor PlayerSession {
                            loadPageIndices: loadMenuButtons.reduce(into: [:]) { $0[$1] = machine.loadPageIndex($1) },
                            loadPageButtonPoints: loadPageButtonPoints,
                            checkedLoadPageButtons: Set(loadMenuButtons.filter(machine.isLoadPageChecked)),
-                           titleButtons: titleButtons, titleButtonLabels: titleButtonLabels, titleStartButton: machine.titleStartButton,
+                           titleButtons: titleButtons, stopCallbackButtons: stopCallbackButtons,
+                           soundmodeBarControls: machine.soundmodeBarControls,
+                           titleButtonLabels: titleButtonLabels, titleStartButton: machine.titleStartButton,
                            waitingForClick: machine.phase == .waiting && machine.clickWaitRemaining == -1,
                            timedWaitRemaining: machine.phase == .waiting ? machine.clickWaitRemaining : nil,
-                           fullTextAlphas: fullTextAlphas, messageLayers: messages, layers: rendered,
+                           fullTextAlphas: fullTextAlphas, centerTextMasks: centerTextMasks,
+                           messageLayers: messages, layers: rendered,
+                           layerDiagnostics: layerDiagnostics,
                            pendingOpacityImages: machine.pendingOpacityImages,
                            unavailableLayers: unavailableLayers, unavailableLayerFailures: unavailableLayerFailures,
                            unimplementedAnimationCount: unimplementedAnimationCount,
@@ -1971,6 +2369,9 @@ private actor PlayerSession {
                            systemTaskRequest: machine.systemTaskRequest,
                            primarySavePriority: machine.primarySaveRequest?.priority,
                            primarySaveNeedsThumbnail: machine.primarySaveRequest?.needsThumbnail ?? false,
+                           primarySaveIsMemoryCheckpoint: machine.primarySaveRequest.map {
+                               !$0.needsThumbnail && !$0.isMacExceptionBackup
+                           } ?? false,
                            canDispatchQuickLoad: machine.canDispatchQuickLoad,
                            soundChannel: machine.soundPlaybackChannel,
                            soundSource: machine.soundPlaybackRequest,
@@ -2026,7 +2427,9 @@ private actor PlayerSession {
               !layer.hasExplicitAlignment || (layer.alignmentXPercent == 50 && layer.alignmentYPercent == 100),
               let time = layer.motionElapsedTicks else { return nil }
         let sampleTime: Int32
-        if action == 26 {
+        if action == 17 || action == 26 {
+            // Action 17 has a literal loop on each track. Its two drawable
+            // keys share the same transform, opacity and texture binding.
             sampleTime = time
         } else if action == 4 || action == 16 {
             // The second track loops back to its first key at tick 500.
@@ -2067,6 +2470,20 @@ private actor PlayerSession {
                         y: position.y * Double(layer.scaleYPercent) / 100), nil)
     }
 
+    private func embeddedPortraitRaster(_ layer: ScriptMachine.StaticImageLayer)
+        -> (source: ScriptLocation, motion: (offset: CGPoint, sampling: Int32?))? {
+        guard layer.resource.rangeSHA256 == Self.portraitMotionDigest, layer.selectedMember == 0,
+              layer.hasExplicitAlignment, layer.boundRasterPreview == nil, layer.boundTextureLocations.isEmpty,
+              layer.filterOverrides.isEmpty, let time = layer.motionElapsedTicks,
+              let keys = recipe.motionKeys(layer.resource, selectedMember: 0, time: time),
+              keys.count == 2, keys[0].type == 0, keys[1].type == 4, keys[1].offset == 2133,
+              let motion = auditedPortraitSample(layer),
+              let texture = recipe.embeddedTexture(layer.resource, slot: 0), texture.hasZeroAnchorOffset else {
+            return nil
+        }
+        return (texture.location, (motion.offset, motion.sampling))
+    }
+
     private var windowControlState: (y: CGFloat, alpha: UInt8)? {
         machine.dialogueWindowMotion.map {
             ScriptImageRecipe.sampleDialogueWindow(closing: $0.closing, ticks: $0.ticks)
@@ -2089,8 +2506,19 @@ private actor PlayerSession {
             // disable action needs idle samples to reach its non-drawing key.
             if layer.motionIsAdvancing, layer.selectedMember == 1,
                sampleFullText(layer)?.drawing == true { return true }
+            if layer.resource.sourceSHA256 == Self.centerTextDigest, layer.motionIsAdvancing,
+               let action = layer.selectedMember, (0...4).contains(action),
+               let ticks = layer.motionElapsedTicks, ticks < 8000 - action * 1000 { return true }
             if layer.motionIsAdvancing, sampleWhiteFlash(layer) != nil || activeSceneVideos[layer.id] == layer.resource && sceneVideos[layer.resource] != nil && sceneVideoFailures[layer.resource] == nil { return true }
+            if layer.motionIsAdvancing, let flash = sampleBoundImageFlash(layer), flash.alpha > 0 { return true }
             if layer.motionIsAdvancing, let time = textEffectTime(layer), time < 1000 { return true }
+            if layer.motionIsAdvancing, layer.selectedMember == 0,
+               layer.resource.sourceSHA256 == ScriptImageRecipe.noiseMovieDigest { return true }
+            if layer.motionIsAdvancing, layer.selectedMember == 0,
+               layer.resource.sourceSHA256 == Self.portraitTransitionDigest,
+               let time = layer.motionElapsedTicks, time < 4000 { return true }
+            if layer.motionIsAdvancing, layer.selectedMember == 0, layer.resource.sourceSHA256 == Self.portraitTransitionDigest,
+               let ticks = layer.motionElapsedTicks, ticks < 4000 { return true }
             guard layer.motionIsAdvancing, let member = layer.selectedMember,
                   let endpoint = Self.portraitStationaryTicks[member] ?? otherEndpoints[member],
                   let time = layer.motionElapsedTicks, time < endpoint else { return false }
@@ -2105,11 +2533,69 @@ private actor PlayerSession {
     }
 
     private static let fullTextDigest = "4b8c83118bbeee2e040b2c7ffab4d4704d134a373faa28e936b930207020a5c8"
+    fileprivate static let centerTextDigest = "97bb05fa8aaaff094f9ef12978d6fca0c7af6bd3081a01bbedd7ae5c02902a68"
+    private static let messageSurfaceOnlyLayerDigests: Set<String> = [
+        "6bc736bafc4cd9201c690042ce31aab147a59d052a920212d6f043a4c673efc9", // soundmode/ViewText.b
+        "9ef439c55412a293de3c3651dec55077eafa6eebc6b268c6701d898aaa707800"  // albummode/ViewText.b
+    ]
 
     private func sampledFullTextAlphas(_ layers: [ScriptMachine.StaticImageLayer]) -> [UInt64: UInt8] {
         Dictionary(uniqueKeysWithValues: layers.compactMap { layer in
-            sampleFullText(layer).map { (layer.id, $0.alpha) }
+            (sampleFullText(layer)?.alpha ?? sampleCenterTextAlpha(layer)).map { (layer.id, $0) }
         })
+    }
+
+    private func sampleCenterTextAlpha(_ layer: ScriptMachine.StaticImageLayer) -> UInt8? {
+        guard layer.resource.sourceSHA256 == Self.centerTextDigest,
+              let action = layer.selectedMember, (0...5).contains(action),
+              let ticks = layer.motionElapsedTicks,
+              let keys = recipe.motionKeys(layer.resource, selectedMember: action, time: ticks),
+              !keys.isEmpty else { return nil }
+        if keys.allSatisfy({ $0.type == 0 }) { return 0 }
+        guard keys.count == 2, keys[0].type == 0, let key = keys.last,
+              key.type == 4, key.texture_numbers?.first == 0,
+              key.source_areas == [[0, 0, 0, 0], [0, 0, 0, 0]],
+              let modes = recipe.composedRasterModes(texture: key, states: []),
+              modes.blend == 1, modes.sampling == 2,
+              let anchor = key.literalAnchorRatio, anchor.x == 0.5, anchor.y == 0.5,
+              let transform = recipe.axisAlignedState([key]), transform.x == 0, transform.y == 0,
+              transform.scaleX == 1, transform.scaleY == 1,
+              let opacity = recipe.composedOpacity(texture: key, states: []) else { return nil }
+        return UInt8(Int(opacity) * Int(layer.opacity) / 255)
+    }
+
+    private func sampledCenterTextMasks(_ layers: [ScriptMachine.StaticImageLayer],
+                                        messages: [ScriptMachine.MessageTextLayer]) -> [UInt64: CGImage] {
+        var masks: [UInt64: CGImage] = [:]
+        for layer in layers where layer.resource.sourceSHA256 == Self.centerTextDigest {
+            guard let action = layer.selectedMember, (0...4).contains(action),
+                  let time = layer.motionElapsedTicks, !layer.unappliedTransform,
+                  layer.opacity == 255, layer.scaleXPercent == 100, layer.scaleYPercent == 100,
+                  layer.boundTextureLocations.isEmpty,
+                  let keys = recipe.motionKeys(layer.resource, selectedMember: action, time: time),
+                  keys.count == 2, keys[0].type == 0, keys[1].type == 10,
+                  let message = messages.first(where: { $0.id == layer.id && $0.isVisible }),
+                  let bounds = message.canvasBounds, bounds.count == 4,
+                  message.surfaceMargins.count == 2,
+                  message.surfaceMargins.allSatisfy({ (0...256).contains($0) }) else { continue }
+            let width = Int(bounds[2]) - Int(bounds[0]), height = Int(bounds[3]) - Int(bounds[1])
+            guard width > 0, height > 0,
+                  Int(bounds[0]) + width / 2 == Int(layer.x),
+                  Int(bounds[1]) + height / 2 == Int(layer.y),
+                  let data = try? rasterPayload(layer.resource),
+                  let mask = try? recipe.centerTextTransitionMaskCandidate(keys[1], container: data,
+                      width: max(4, width) + 2 * Int(message.surfaceMargins[0]),
+                      height: max(4, height) + 2 * Int(message.surfaceMargins[1])) else { continue }
+            masks[layer.id] = mask
+            if ProcessInfo.processInfo.environment["MANGEKYOU_PLAYER_LAYER_TRACE"] == "1",
+               loggedCenterTextMaskSamples.insert(SIMD2(action, time / 250)).inserted,
+               let bytes = mask.dataProvider?.data {
+                let samples = bytes as Data
+                FileHandle.standardError.write(Data(
+                    "player_center_text_mask action=\(action) ticks=\(time) width=\(mask.width) height=\(mask.height) min=\(samples.min() ?? 0) max=\(samples.max() ?? 0)\n".utf8))
+            }
+        }
+        return masks
     }
 
     private func sampleFullText(_ layer: ScriptMachine.StaticImageLayer) -> (alpha: UInt8, drawing: Bool)? {
@@ -2130,19 +2616,67 @@ private actor PlayerSession {
     private static let regularFlashDigest = "fec9d49e9c5fe248bb6ec76d6c60b87f93c87ed70533a9c829c6e8621d811370"
 
     private static let layeredFlashDigest = "1ac81465631f953bcd762639ea41a940a5c9ae1bc42ce438fdf776a88f4ab497"
+    private static let additiveFlashDigest = "7f71b227e46a73da8b74bb720dafc1875ff971eaf85e1dc10a12a5a9a51e69c1"
 
-    private func sampleWhiteFlash(_ layer: ScriptMachine.StaticImageLayer) -> (size: SIMD2<Int>, alpha: UInt8, hasUnboundTexture: Bool)? {
-        guard [Self.whiteFlashDigest, Self.regularFlashDigest, Self.layeredFlashDigest].contains(layer.resource.sourceSHA256),
+    private static let imageFlashDigest = "a677eaa00faf27dabf3b442d26f25200f03684cfe3772e53ba68e5d79dfe307d"
+
+    private func flashMotionKeys(_ source: ScriptLocation, time: Int32) -> [ScriptImageRecipe.MotionKey]? {
+        if source.sourceSHA256 == Self.imageFlashDigest {
+            return recipe.samplePartialMotion(source, selectedMember: 0, time: time)
+        }
+        return recipe.motionKeys(source, selectedMember: 0, time: time)
+    }
+
+    private func flashPixel(_ rgb: Int32) -> CGImage? {
+        if rgb == 0x00ff_ffff { return Self.whitePixel }
+        return Self.solidPixel(red: CGFloat((rgb >> 16) & 255) / 255,
+                               green: CGFloat((rgb >> 8) & 255) / 255,
+                               blue: CGFloat(rgb & 255) / 255)
+    }
+
+    private func sampleBoundImageFlash(_ layer: ScriptMachine.StaticImageLayer)
+        -> (source: ScriptLocation, alpha: UInt8)? {
+        guard layer.resource.sourceSHA256 == Self.imageFlashDigest, layer.selectedMember == 0,
+              layer.boundTextureLocations.count == 1, let source = layer.boundTextureLocations[0],
+              layer.filterOverrides.isEmpty, (layer.textureFilter ?? 0) == 0,
+              (layer.imageBlendMode ?? 0) == 0, !layer.unappliedTransform,
+              layer.scaleXPercent == 100, layer.scaleYPercent == 100, layer.fractionalScalePercent == nil,
+              let color = layer.imageColor, color.multiply == 0x00ff_ffff, color.add == 0, color.duration == 0,
+              let time = layer.motionElapsedTicks, let keys = flashMotionKeys(layer.resource, time: time) else {
+            return nil
+        }
+        let draws = keys.filter { $0.type != 0 }
+        if draws.isEmpty { return (source, 0) }
+        guard draws.count == 1, let key = draws.first, key.type == 4, key.offset == 14230,
+              key.texture_numbers == [0], let alpha = recipe.composedOpacity(texture: key, states: []) else {
+            return nil
+        }
+        return (source, UInt8(Int(alpha) * Int(layer.opacity) / 255))
+    }
+
+    private func sampleWhiteFlash(_ layer: ScriptMachine.StaticImageLayer)
+        -> (size: SIMD2<Int>, alpha: UInt8, hasUnboundTexture: Bool, additive: Bool, rgb: Int32)? {
+        guard [Self.whiteFlashDigest, Self.regularFlashDigest, Self.layeredFlashDigest, Self.additiveFlashDigest, Self.imageFlashDigest]
+                .contains(layer.resource.sourceSHA256),
               layer.selectedMember == 0, layer.boundRasterPreview == nil, !layer.unappliedTransform,
-              layer.scaleXPercent == 100, layer.scaleYPercent == 100, layer.opacity == 255,
-              layer.alignmentXPercent == 50, layer.alignmentYPercent == 50,
+              layer.scaleXPercent == 100, layer.scaleYPercent == 100,
+              layer.fractionalScalePercent == nil,
               let time = layer.motionElapsedTicks,
-              let keys = recipe.motionKeys(layer.resource, selectedMember: 0, time: time) else { return nil }
+              let keys = flashMotionKeys(layer.resource, time: time) else { return nil }
         let draws = keys.filter { $0.type != 0 && !recipe.isEmptyFlashTexture($0, layer: layer) }
+        if layer.resource.sourceSHA256 == Self.imageFlashDigest {
+            guard draws.count == 1, let key = draws.first, key.type == 4,
+                  key.texture_numbers == [0], layer.boundTextureLocations.isEmpty,
+                  layer.filterOverrides.isEmpty, let color = layer.imageColor, color.add == 0, color.duration == 0,
+                  let alpha = recipe.composedOpacity(texture: key, states: []) else { return nil }
+            // Slot 0 has a verified uniform white 1280 × 720 raster.
+            return (SIMD2(1280, 720), UInt8(Int(alpha) * Int(layer.opacity) / 255), false, false, color.multiply)
+        }
+        guard layer.opacity == 255, layer.alignmentXPercent == 50, layer.alignmentYPercent == 50 else { return nil }
         guard let key = draws.last, let flash = recipe.whiteFlashPreview(key, container: layer.resource) else { return nil }
-        if draws.count == 1 { return (flash.size, flash.alpha, false) }
+        if draws.count == 1 { return (flash.size, flash.alpha, false, flash.additive, 0x00ff_ffff) }
         guard draws.count == 2, draws[0].type == 4, draws[0].texture_numbers?.first == 0 else { return nil }
-        return (flash.size, flash.alpha, true)
+        return (flash.size, flash.alpha, true, flash.additive, 0x00ff_ffff)
     }
 
     private func dialogBlackOpacity(_ layer: ScriptMachine.StaticImageLayer) -> UInt8? {
@@ -2165,7 +2699,151 @@ private actor PlayerSession {
                            bounds: CGRect(x: x, y: y, width: 1280, height: 720), opacity: layer.opacity)
     }
 
-    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, timerDue: Bool)? {
+    private static let portraitTransitionDigest = "314b88ba61c071017ab1fc3494dc5e8eb4bfbbff03e040c6e8ab93b18465e1c5"
+
+    private func screenParticleLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        guard layer.selectedMember == 0, !layer.unappliedTransform, layer.fractionalScalePercent == nil,
+              layer.boundTextureLocations.isEmpty, layer.filterOverrides.isEmpty, (layer.textureFilter ?? 0) == 0,
+              (layer.imageBlendMode ?? 0) == 0,
+              let color = layer.imageColor, color.multiply == 0x00ff_ffff, color.add == 0, color.duration == 0 else {
+            throw ResourceError.rejected("screen_particle_outside_profile")
+        }
+        guard layer.opacity > 0 else { return nil }
+        let state = ScreenParticleState(origin: SIMD2(layer.x, layer.y),
+            scale: SIMD2(layer.scaleXPercent, layer.scaleYPercent),
+            alignment: SIMD2(layer.alignmentXPercent, layer.alignmentYPercent), opacity: layer.opacity)
+        let image: CGImage
+        if let cached = cachedScreenParticle, cached.state == state {
+            image = cached.image
+        } else {
+            // The audited parent and its particle clocks are constant between
+            // the identical loop endpoints.
+            guard let raster = try recipe.particleOverlay(layer, data: rasterPayload(layer.resource),
+                screen: true, particleTable: machine.particleRandomTable) else { return nil }
+            image = raster
+            cachedScreenParticle = (state, image)
+        }
+        return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: 0, y: 0,
+            priority: layer.priority, opacity: 255, scaleXPercent: 100, scaleYPercent: 100,
+            alignmentXPercent: 0, alignmentYPercent: 0, textureFilter: 1,
+            usesVolumeButtonOffsets: false, isWindowControl: false, isScreenParticleOverlay: true)
+    }
+
+    private func portraitTransitionLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        guard layer.selectedMember == 0, let ticks = layer.motionElapsedTicks, ticks >= 0,
+              let first = layer.boundTextureLocations[0], let second = layer.boundTextureLocations[1],
+              first.rangeSHA256 == "2e5b97ef0fe283d0cd0838fe6768e92d64c4b3b4442e6f418bd8e801072cbe90",
+              second.rangeSHA256 == "1bb4b688c5e453a7a6d74f81906995df607b305ef030160d5373269f4610cda6",
+              !layer.unappliedTransform, layer.fractionalScalePercent == nil,
+              layer.filterOverrides.isEmpty, [0, 1].contains(layer.imageBlendMode ?? 0),
+              let color = layer.imageColor, color.multiply == 0x00ff_ffff, color.add == 0, color.duration == 0 else {
+            throw ResourceError.rejected("portrait_transition_outside_profile")
+        }
+        guard ticks < 4000 else { return nil }
+        let transfer = UInt8(clamping: (ticks - 1000) * 255 / 2000)
+        let key = RasterKey(source: layer.resource, selectedMember: 0, choiceHover: nil, blur: nil, motionTime: Int32(transfer >> 1))
+        let image: CGImage
+        if transfer == 0 || ticks >= 3000 {
+            image = try staticRaster(ticks >= 3000 ? second : first, selectedMember: nil).image
+        } else if let cached = rasterCache.value(for: key) {
+            image = try cached.get().image
+        } else {
+            let width = 2900, height = 1800
+            if portraitTransitionPixels == nil {
+                let a = try ResourceImage.straightDPNGBytes(rasterPayload(first), pixelLimit: width * height)
+                let b = try ResourceImage.straightDPNGBytes(rasterPayload(second), pixelLimit: width * height)
+                guard a.width == width, a.height == height, b.width == width, b.height == height else {
+                    throw ResourceError.rejected("portrait_transition_dimensions")
+                }
+                portraitTransitionPixels = (a.bgra, b.bgra)
+            }
+            guard let pair = portraitTransitionPixels else { throw ResourceError.rejected("portrait_transition_missing_pixels") }
+            var output = Data(count: width * height * 4)
+            let weight = Int32(transfer >> 1)
+            output.withUnsafeMutableBytes { result in
+                pair.first.withUnsafeBytes { a in
+                    pair.second.withUnsafeBytes { b in
+                        let left = a.bindMemory(to: UInt8.self)
+                        let right = b.bindMemory(to: UInt8.self)
+                        let target = result.bindMemory(to: UInt8.self)
+                        for i in target.indices {
+                            let source = Int32(left[i])
+                            let delta = (Int32(right[i]) - source) * weight
+                            target[i] = UInt8(clamping: source + (delta >> 7))
+                        }
+                    }
+                }
+            }
+            guard let provider = CGDataProvider(data: output as CFData),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let raster = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: width * 4, space: space,
+                    bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)],
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+                throw ResourceError.rejected("portrait_transition_raster")
+            }
+            image = raster
+            rasterCache.insert(.success(Raster(image: image, isInterfaceBackgroundPreview: false)),
+                               for: key, cost: output.count)
+        }
+        if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_PORTRAIT_TRANSFER"] == String(transfer) {
+            FileHandle.standardError.write(Data("player_portrait_transfer=\(transfer) ticks=\(ticks)\n".utf8))
+            if transfer > 0, ticks < 3000, let pixels = image.dataProvider?.data,
+               CFDataGetLength(pixels) == image.width * image.height * 4, let bytes = CFDataGetBytePtr(pixels) {
+                var sampled = Data()
+                sampled.reserveCapacity(17 * 13 * 4)
+                for y in 0..<13 {
+                    for x in 0..<17 {
+                        let offset = ((y * image.height / 13) * image.width + x * image.width / 17) * 4
+                        sampled.append(contentsOf: [bytes[offset + 2], bytes[offset + 1], bytes[offset], bytes[offset + 3]])
+                    }
+                }
+                FileHandle.standardError.write(Data("player_portrait_pixel_sample=\(sampled.sha256Hex) ticks=\(ticks)\n".utf8))
+            }
+        }
+        return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: layer.x, y: layer.y,
+            priority: layer.priority, opacity: layer.opacity, scaleXPercent: layer.scaleXPercent,
+            scaleYPercent: layer.scaleYPercent, alignmentXPercent: layer.alignmentXPercent,
+            alignmentYPercent: layer.alignmentYPercent, textureFilter: layer.textureFilter,
+            usesVolumeButtonOffsets: false, isWindowControl: false, portraitTransfer: transfer)
+    }
+
+    private func noiseMovieLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        guard layer.selectedMember == 0, let ticks = layer.motionElapsedTicks else {
+            throw ResourceError.rejected("imoavi_noise_motion_outside_profile")
+        }
+        let blend = layer.imageBlendMode ?? 0
+        guard [0, 1, 7].contains(blend), !layer.unappliedTransform, layer.fractionalScalePercent == nil,
+              layer.boundTextureLocations.isEmpty, layer.filterOverrides.isEmpty,
+              [0, 2].contains(layer.textureFilter ?? 0),
+              let color = layer.imageColor, color.multiply == 0x00ff_ffff, color.add == 0, color.duration == 0 else {
+            throw ResourceError.rejected("imoavi_noise_composition_outside_profile")
+        }
+        guard !recipe.hasNoActiveDrawKey(layer.resource, selectedMember: 0, time: ticks) else { return nil }
+        let frameIndex = try recipe.noiseMovieFrameIndex(layer.resource, time: ticks)
+        let key = RasterKey(source: layer.resource, selectedMember: 0, choiceHover: nil, blur: nil, motionTime: Int32(frameIndex))
+        let image: CGImage
+        if let cached = rasterCache.value(for: key) {
+            image = try cached.get().image
+        } else {
+            let jpeg = try recipe.noiseMovieFrame(layer.resource, data: rasterPayload(layer.resource), index: frameIndex)
+            image = try ResourceImage.decode(jpeg).image
+            guard image.width == 400, image.height == 300 else {
+                throw ResourceError.rejected("imoavi_noise_frame_dimensions")
+            }
+            rasterCache.insert(.success(Raster(image: image, isInterfaceBackgroundPreview: false)),
+                               for: key, cost: image.bytesPerRow * image.height)
+        }
+        return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: layer.x, y: layer.y,
+            priority: layer.priority, opacity: UInt8(Int(layer.opacity) * 153 / 255),
+            scaleXPercent: Int32(clamping: Int64(layer.scaleXPercent) * 16 / 5),
+            scaleYPercent: Int32(clamping: Int64(layer.scaleYPercent) * 12 / 5),
+            alignmentXPercent: layer.alignmentXPercent, alignmentYPercent: layer.alignmentYPercent,
+            textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false, isWindowControl: false,
+            isAdditiveFlash: blend != 1, noiseMovieFrameIndex: frameIndex, noiseMovieTicks: ticks)
+    }
+
+    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, timerDue: Bool, timedImageLayers: [PlayerLayer])? {
         // The load screen is rendered by a separate machine with its own layer IDs.
         guard !Task.isCancelled, !accelerated, systemLoadTask == nil, machine.moviePlaybackRequest == nil,
               machine.phase == .waitingForEvent || (machine.phase == .waiting && machine.clickWaitRemaining == -1),
@@ -2180,6 +2858,29 @@ private actor PlayerSession {
         let dialogBlackAlphas = layers.compactMap { layer in dialogBlackOpacity(layer).map { (layer.id, $0) } }
         var sceneFrames: [UInt64: CGImage] = [:]
         var sceneIssues: [String] = []
+        var timedImageLayers: [PlayerLayer] = []
+        for layer in layers where layer.resource.sourceSHA256 == ScriptImageRecipe.noiseMovieDigest {
+            do {
+                if let frame = try noiseMovieLayer(layer) { timedImageLayers.append(frame) }
+            } catch {
+                sceneIssues.append("IMOAVI 图层无法绘制 · \(layer.resource.sourceFile) · \(error)")
+            }
+        }
+        for layer in layers where layer.resource.sourceSHA256 == Self.portraitTransitionDigest {
+            do {
+                if let frame = try portraitTransitionLayer(layer) { timedImageLayers.append(frame) }
+            } catch {
+                sceneIssues.append("表情过渡图层无法绘制 · \(layer.resource.sourceFile) · \(error)")
+            }
+        }
+        for layer in layers where layer.resource.sourceSHA256 == ScriptImageRecipe.screenParticleDigest &&
+            recipe.hasDirectNestedMotion(layer.resource) {
+            do {
+                if let frame = try screenParticleLayer(layer) { timedImageLayers.append(frame) }
+            } catch {
+                sceneIssues.append("粒子图层无法绘制 · \(layer.resource.sourceFile) · \(error)")
+            }
+        }
         for layer in layers where layer.motionIsAdvancing && activeSceneVideos[layer.id] == layer.resource &&
             sceneVideos[layer.resource] != nil &&
             sceneVideoFailures[layer.resource] == nil {
@@ -2207,12 +2908,14 @@ private actor PlayerSession {
             }
         }
         return (sceneFrames, sceneIssues, dialogueFrames, Dictionary(uniqueKeysWithValues: layers.map { ($0.id, $0) }),
-                Dictionary(uniqueKeysWithValues: motions), Dictionary(uniqueKeysWithValues: dialogBlackAlphas), sampledFullTextAlphas(layers), Dictionary(uniqueKeysWithValues: layers.compactMap { layer in
+                Dictionary(uniqueKeysWithValues: motions), Dictionary(uniqueKeysWithValues: dialogBlackAlphas),
+                sampledFullTextAlphas(layers), sampledCenterTextMasks(layers, messages: machine.messageTextLayers),
+                Dictionary(uniqueKeysWithValues: layers.compactMap { layer in
                     sampleWhiteFlash(layer).map { (layer.id, $0.alpha) }
                 }), windowControlState, machine.pendingOpacityImages,
                 Set(layers.filter { (textEffectTime($0) ?? 0) >= 1000 }.map(\.id)),
                 cutinID.flatMap { id in layers.first { $0.id == id }.flatMap(cutinLayer) },
-                machine.savedCaptureFade?.opacity, machine.ticksUntilTimer == 0)
+                machine.savedCaptureFade?.opacity, machine.ticksUntilTimer == 0, timedImageLayers)
     }
 
     func reachChoiceTimerDeadline() throws -> Int32 {
@@ -2362,11 +3065,23 @@ private actor PlayerSession {
     private func advanceSystemLoadTask(_ initial: ScriptMachine) throws
         -> SystemLoadStatus {
         var task = initial
-        try machine.runSystemLoadTask(&task, streamPositions: streamPositionsForSave,
-                                     streamPans: streamPansForSave,
-                                     streamVolumes: streamVolumesForSave,
-                                     streamRepeats: streamRepeatsForSave,
-                                     thumbnail: systemCaptureThumbnail)
+        do {
+            try machine.runSystemLoadTask(&task, streamPositions: streamPositionsForSave,
+                                          streamPans: streamPansForSave,
+                                          streamVolumes: streamVolumesForSave,
+                                          streamRepeats: streamRepeatsForSave,
+                                          thumbnail: systemCaptureThumbnail)
+        } catch {
+            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                let candidates = task.pendingModuleCandidates.map {
+                    "\($0.logicalPath)=\($0.sourceFile)#\($0.sourceSHA256)"
+                }.joined(separator: ",")
+                let location = task.playbackStatus.currentLocation
+                writeDisplayConfigurationTrace(
+                    "player_system_task_failed entry:\(systemLoadTaskEntryLabel ?? "nil") error:\(String(describing: error)) location:\(location?.sourceFile ?? "nil"):\(location?.lineNumber ?? 0) candidates:[\(candidates)]")
+            }
+            throw error
+        }
         if let warning = task.summary.saveWriteIssue,
            warning.hasPrefix("save_committed_directory_sync_unconfirmed_errno_") ||
             warning.hasPrefix("save_committed_transaction_cleanup_unconfirmed") {
@@ -2524,6 +3239,13 @@ private actor PlayerSession {
             swap(&machine, &task)
             systemLoadTask = task
         }
+        if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+            let controls = task.stopCallbackButtons.values
+                .sorted { ($0.array, $0.index) < ($1.array, $1.index) }
+                .map { "\($0.array)[\($0.index)]" }.joined(separator: ",")
+            writeDisplayConfigurationTrace(
+                "player_system_task_frame entry:\(systemLoadTaskEntryLabel ?? "nil") phase:\(task.phase.rawValue) stop_callback_buttons:\(task.stopCallbackButtons.count) controls:[\(controls)] title_buttons:\(task.titleButtons.count)")
+        }
         return snapshot(isSystemLoadFrame: true,
                         isSystemSaveTask: systemLoadTaskEntryLabel == "@@!Save")
     }
@@ -2546,6 +3268,13 @@ private actor PlayerSession {
         let streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]
     }
 
+    func recordMacExceptionBackupSample(identity: UUID, steps: Int, sample: PrimarySaveSample) {
+        guard identity == playbackIdentity, machine.phase == .waitingForEvent,
+              machine.playbackStatus.steps == steps,
+              lastSafeMacExceptionBackupMachine?.playbackStatus.steps == steps else { return }
+        lastSafeMacExceptionBackupSample = (identity, steps, sample)
+    }
+
     func completePrimarySave(identity: UUID, steps: Int,
                              capture: Result<PrimarySaveSample, ResourceError>) throws -> String? {
         try Task.checkCancellation()
@@ -2554,7 +3283,15 @@ private actor PlayerSession {
             throw ResourceError.rejected("player_primary_save_request_changed")
         }
         do {
-            let sample = try capture.get()
+            let sample: PrimarySaveSample
+            if request.isMacExceptionBackup, case .failure = capture,
+               let checkpoint = lastSafeMacExceptionBackupSample,
+               checkpoint.identity == identity, checkpoint.steps == steps {
+                sample = checkpoint.sample
+                FileHandle.standardError.write(Data("player_mac_exception_backup_checkpoint_audio=1 steps=\(steps)\n".utf8))
+            } else {
+                sample = try capture.get()
+            }
             try machine.publishPrimarySave(streamPositions: sample.streamPositions, streamPans: sample.streamPans,
                                            streamVolumes: sample.streamVolumes, streamRepeats: sample.streamRepeats,
                                            thumbnail: sample.thumbnail)
@@ -2584,6 +3321,23 @@ private actor PlayerSession {
             throw ResourceError.rejected("player_audio_registration_mismatch")
         }
         hostedAudioIDs[channel] = id
+    }
+
+    func pendingSoundPositionRequest() -> ScriptMachine.SoundPositionRequest? {
+        machine.soundPositionRequest
+    }
+
+    func acknowledgeSoundPosition(_ position: Int32,
+                                  for request: ScriptMachine.SoundPositionRequest) throws {
+        try machine.acknowledgeSoundPosition(position, for: request)
+    }
+
+    func pendingSoundSeekRequest() -> ScriptMachine.SoundSeekRequest? {
+        machine.soundSeekRequest
+    }
+
+    func acknowledgeSoundSeek(_ request: ScriptMachine.SoundSeekRequest) throws {
+        try machine.acknowledgeSoundSeek(request)
     }
 
     func soundCompleted(_ id: UUID, playbackStartStep: Int, identity: UUID) {
@@ -2682,6 +3436,233 @@ private actor PlayerSession {
         return try result.get()
     }
 
+    private static let composedButtonRasterHashes: Set<String> = [
+        "0f49b2d5f24def184da0c66b5facc9c4ee743e284fb4ef616d2fee6083ebdc77",
+        "b5589cbe4ac3b1d21fa5e1ae94cdd3f8e94c3ed85080bdb7fec456ec81b492d6",
+        "c2aefb35556c243767e41d161ae1e610bcef639d0b1f15f5d343e08029fbd61e",
+        "030ca1235e047865d56449e19f1a2e84f9927494c328eee1a5e9ef6a6ea7549d",
+        "6e3acebd1c0b2e1bb28c4c0d95c385de30fc7575bd464ebe46c34156ba96983b",
+        "3d855062c122e29e105cedcc2a69320b8da35bfed7bc60fc4225d4b830f74909",
+        "508b32bd4d6b346e428f85fbfe86c04a034dc7ec2670db8f687b2e8b984b085e",
+        "9d5621a370cbb918d0d42c4a6cf1b7a178e3b5d2ec8ea6a89f3e6610e8481585",
+        "75a550383a3f792015e602207c4be8a347124024a86230379cc5386e830d72bb",
+        "36530ca22c42966814cb1c41a567f6c69fd86021ed7194023e80fcd0dfade34a",
+        "c623b8529af2cffe0476d24c645b8036004c0f725e3f65925d2a4aff900d3016",
+        // Config menu's fixed Button_l.b container binds its displayed states
+        // through \\li; compose only the audited motion over those bound PNGs.
+        "400cb4180e929809d3597d64f3264e1b12cf3dfa234683634115e7d027b9152e"
+    ]
+
+    private func buttonTextRasterIdentity(
+        _ candidate: (layer: ScriptMachine.MessageTextLayer, leadingVerticalOffset: Int32)
+    ) -> String {
+        let runs = candidate.layer.runs.map { run -> [String: Any] in
+            var row: [String: Any] = [
+                "text": run.text,
+                "width": run.width,
+                "height": run.height,
+                "colorARGB": run.colorARGB,
+                "fontName": run.fontName ?? "",
+                "estimatedTracking": run.estimatedTracking,
+                "horizontalAdvance": run.horizontalAdvance ?? -1
+            ]
+            if let ruby = run.ruby {
+                row["ruby"] = [
+                    "text": ruby.text,
+                    "fontName": ruby.fontName ?? "",
+                    "width": ruby.width ?? -1,
+                    "height": ruby.height ?? -1,
+                    "colorARGB": ruby.colorARGB ?? 0
+                ]
+            }
+            return row
+        }
+        let identity: [String: Any] = [
+            "bounds": candidate.layer.canvasBounds ?? [],
+            "margins": candidate.layer.surfaceMargins,
+            "leadingVerticalOffset": candidate.leadingVerticalOffset,
+            "runs": runs
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]) else {
+            return Data((candidate.layer.text + ":" + String(candidate.leadingVerticalOffset)).utf8).sha256Hex
+        }
+        return data.sha256Hex
+    }
+
+    private func buttonTextSurfacePNG(
+        _ candidate: (layer: ScriptMachine.MessageTextLayer, leadingVerticalOffset: Int32),
+        textWidthLimit: Int? = nil
+    ) throws -> (data: Data, notes: [String]) {
+        guard let bounds = candidate.layer.canvasBounds, bounds.count == 4,
+              candidate.layer.surfaceMargins.count == 2,
+              candidate.layer.surfaceMargins.allSatisfy({ (0...256).contains($0) }),
+              let width = Int(exactly: bounds[2] - bounds[0]),
+              let height = Int(exactly: bounds[3] - bounds[1]),
+              (1...4096).contains(width), (1...4096).contains(height),
+              candidate.leadingVerticalOffset >= 0, candidate.leadingVerticalOffset < height else {
+            throw ResourceError.rejected("player_button_text_surface_bounds")
+        }
+        let marginX = Int(candidate.layer.surfaceMargins[0])
+        let marginY = Int(candidate.layer.surfaceMargins[1])
+        let textWidth = min(width, max(1, textWidthLimit ?? width))
+        let surfaceWidth = max(4, width) + 2 * marginX
+        let surfaceHeight = max(4, height) + 2 * marginY
+        guard surfaceWidth <= 4096, surfaceHeight <= 4096,
+              let context = CGContext(data: nil, width: surfaceWidth, height: surfaceHeight,
+                bitsPerComponent: 8, bytesPerRow: surfaceWidth * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw ResourceError.rejected("player_button_text_surface_allocation")
+        }
+        // Rasterize at the script surface's full width to retain the complete label, then
+        // scale it into the fitted soundmode face without changing the bound texture size.
+        let text = try ResourceImage.textPreview(candidate.layer.unscaledSurface, width: width, height: height)
+        context.clear(CGRect(x: 0, y: 0, width: surfaceWidth, height: surfaceHeight))
+        context.draw(text.image, in: CGRect(x: marginX,
+            y: surfaceHeight - marginY - height - Int(candidate.leadingVerticalOffset),
+            width: textWidth, height: height))
+        guard let image = context.makeImage(),
+              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw ResourceError.rejected("player_button_text_surface_png")
+        }
+        return (png, text.notes)
+    }
+
+    /// Host raster candidate for the fixed album, memory, and title ABMP button layouts.
+    /// Type-6 hit records are excluded; tiny anchor offsets and script text surfaces remain inferred host candidates.
+    private func composedButtonRasterCandidate(_ layer: ScriptMachine.StaticImageLayer,
+                                                timeOverride: Int32? = nil) throws -> Raster? {
+        let motionTime = timeOverride ?? layer.motionElapsedTicks
+        guard Self.composedButtonRasterHashes.contains(layer.resource.sourceSHA256),
+              let member = layer.selectedMember, let time = motionTime,
+              layer.boundRasterPreview == nil, !layer.unappliedTransform,
+              layer.fractionalScalePercent == nil,
+              !layer.hasExplicitAlignment || (layer.alignmentXPercent == 0 && layer.alignmentYPercent == 0) else {
+            return nil
+        }
+        let titleButtonHasBoundImages = machine.titleButtons[layer.id] != nil &&
+            !layer.boundTextureLocations.isEmpty
+        // Title selection buttons load route-specific CG/Memory/Sound/Back
+        // sprites with `li`; the shared button container's default message
+        // surface can otherwise replace every label with the Memory sprite.
+        let buttonText = titleButtonHasBoundImages ? nil : machine.researchButtonTextLayer(layer.id)
+        let textIdentity = buttonText.map(buttonTextRasterIdentity)
+        let key = RasterKey(source: layer.resource, selectedMember: member,
+                            choiceHover: nil, blur: nil, motionTime: time, objectID: layer.id,
+                            buttonTextIdentity: textIdentity)
+        if let cached = rasterCache.value(for: key) { return try cached.get() }
+        let result = Result {
+            let payload = try rasterPayload(layer.resource)
+            let fullTimeline = recipe.motionKeys(layer.resource, selectedMember: member, time: time)
+            let titleButtonPartialTimeline = titleButtonHasBoundImages
+                ? recipe.samplePartialMotion(layer.resource, selectedMember: member, time: time) : nil
+            guard let keys = fullTimeline ?? titleButtonPartialTimeline else {
+                throw ResourceError.rejected("button_motion_timeline_unavailable")
+            }
+            let activeTypes = keys.filter { $0.type != 0 }.map(\.type).sorted()
+            guard activeTypes == [4, 6] || activeTypes == [4, 4, 6] else {
+                throw ResourceError.rejected("button_motion_key_shape_unsupported")
+            }
+            let renderKeys = keys.filter { $0.type != 6 }
+            guard let scoped = recipe.scopedTextureKeys(renderKeys), !scoped.isEmpty,
+                  scoped.allSatisfy({ $0.states.isEmpty && $0.texture.type == 4 }) else {
+                throw ResourceError.rejected("button_texture_scope_unsupported")
+            }
+            let textSlots = Set(scoped.compactMap { entry -> Int32? in
+                guard let slot = entry.texture.texture_numbers?.first,
+                      layer.boundTextureLocations[slot] == nil,
+                      recipe.embeddedTexture(layer.resource, slot: slot)?.name.lowercased().hasPrefix("*messurface") == true else {
+                    return nil
+                }
+                return slot
+            })
+            let background = scoped.filter { entry in
+                guard let slot = entry.texture.texture_numbers?.first else { return false }
+                return !textSlots.contains(slot)
+            }
+            guard !background.isEmpty else {
+                throw ResourceError.rejected("button_texture_composition_no_background")
+            }
+            let referencedSlots = Set(scoped.compactMap { $0.texture.texture_numbers?.first })
+            var boundTextures = try layer.boundTextureLocations.filter { referencedSlots.contains($0.key) && !textSlots.contains($0.key) }
+                .mapValues(rasterPayload)
+            var drawable = scoped
+            if textSlots.count == 1, let slot = textSlots.first, let buttonText {
+                // These fixed soundmode button resources carry a wider text surface than the
+                // measured track face. Fit the complete label into the button without wrapping.
+                let isSoundModeTrackButton = [
+                    "030ca1235e047865d56449e19f1a2e84f9927494c328eee1a5e9ef6a6ea7549d", // button_l.b
+                    "508b32bd4d6b346e428f85fbfe86c04a034dc7ec2670db8f687b2e8b984b085e"  // soundbutton.b
+                ].contains(layer.resource.sourceSHA256)
+                let textWidthLimit = isSoundModeTrackButton ? 220 : nil
+                let textRaster = try buttonTextSurfacePNG(buttonText, textWidthLimit: textWidthLimit)
+                boundTextures[slot] = textRaster.data
+                let traceIdentity = "\(layer.id):\(textIdentity ?? "")"
+                if tracedButtonTextSurfaceIdentities.insert(traceIdentity).inserted {
+                    FileHandle.standardError.write(Data(
+                        "player_button_text_surface_composed=1 layer=\(layer.id) source_sha256=\(layer.resource.sourceSHA256) surface_sha256=\(textRaster.data.sha256Hex) fitted_width=\(textWidthLimit.map(String.init) ?? "script") horizontal_fit=\(isSoundModeTrackButton) text_notes=\(textRaster.notes.joined(separator: ",")) leading_n_y=\(buttonText.leadingVerticalOffset)\n".utf8))
+                }
+            } else {
+                drawable = textSlots.isEmpty ? scoped : background
+            }
+            let tinyAnchorCandidate = drawable.contains { entry in
+                guard let slot = entry.texture.texture_numbers?.first, boundTextures[slot] == nil else { return false }
+                return recipe.hasTinyAnchorOffsetCandidate(layer.resource, slot: slot)
+            }
+            let canvasWidth = 1024, canvasHeight = 576
+            let origin = SIMD2(canvasWidth / 2, canvasHeight / 2)
+            var canvas = Array(repeating: Array(repeating: SIMD4<UInt8>.zero, count: canvasWidth),
+                               count: canvasHeight)
+            guard try recipe.drawScopedTexturePreview(drawable, container: payload,
+                boundTextures: boundTextures, origin: origin,
+                hostScale: SIMD2(1, 1), anchorOverride: nil, layerOpacity: 255,
+                allowTinyAnchorCandidate: tinyAnchorCandidate, canvas: &canvas) else {
+                throw ResourceError.rejected("button_texture_composition_no_coverage")
+            }
+            var minX = canvasWidth, minY = canvasHeight, maxX = -1, maxY = -1
+            for y in 0..<canvasHeight {
+                for x in 0..<canvasWidth where canvas[y][x].w > 0 {
+                    minX = min(minX, x); minY = min(minY, y)
+                    maxX = max(maxX, x); maxY = max(maxY, y)
+                }
+            }
+            guard minX > 0, minY > 0, maxX < canvasWidth - 1, maxY < canvasHeight - 1,
+                  minX <= maxX, minY <= maxY else {
+                throw ResourceError.rejected("button_texture_composition_bounds_unsupported")
+            }
+            let width = maxX - minX + 1, height = maxY - minY + 1
+            let rgba = Data(canvas[minY...maxY].flatMap { row in
+                row[minX...maxX].flatMap { [$0.x, $0.y, $0.z, $0.w] }
+            })
+            guard let provider = CGDataProvider(data: rgba as CFData),
+                  let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)],
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+                throw ResourceError.rejected("button_texture_composition_image")
+            }
+            let dx = Int32(minX - origin.x), dy = Int32(minY - origin.y)
+            return Raster(image: image, isInterfaceBackgroundPreview: false,
+                          originOffset: SIMD2(dx, dy))
+        }
+        let cost: Int
+        switch result {
+        case .success(let raster): cost = raster.image.bytesPerRow * raster.image.height
+        case .failure: cost = 0
+        }
+        rasterCache.insert(result, for: key, cost: cost)
+        return try result.get()
+    }
+
+    private func configButtonBaseRasterSource(_ layer: ScriptMachine.StaticImageLayer) -> ScriptLocation? {
+        guard layer.resource.sourceSHA256 == "400cb4180e929809d3597d64f3264e1b12cf3dfa234683634115e7d027b9152e",
+              layer.resource.sourceFile.lowercased().hasSuffix("/script/config/button_l.b"),
+              layer.selectedMember == 0,
+              let source = layer.boundTextureLocations[0],
+              source.sourceFile.lowercased().hasSuffix("_off.png") else { return nil }
+        return source
+    }
+
     private func decodeRaster(_ payload: Data, sourceFile: String, selectedMember: Int32?, choiceHover: Bool?) throws -> Raster {
         if let choiceHover {
             let bytes = try recipe.choiceButtonPayload(payload, hovered: choiceHover)
@@ -2705,7 +3686,8 @@ private actor PlayerSession {
         let pendingOpacity = cutinSource == nil ? [] : machine.pendingOpacityImages
         guard !pendingOpacity.isEmpty || machine.hasAdvancingImage(sourceSHA256: Self.whiteFlashDigest) ||
             machine.hasAdvancingImage(sourceSHA256: Self.regularFlashDigest) ||
-            machine.hasAdvancingImage(sourceSHA256: Self.layeredFlashDigest) else { return false }
+            machine.hasAdvancingImage(sourceSHA256: Self.layeredFlashDigest) ||
+            machine.hasAdvancingImage(sourceSHA256: Self.additiveFlashDigest) else { return false }
         return machine.staticImageLayers.contains { layer in
             (layer.motionIsAdvancing && sampleWhiteFlash(layer) != nil) ||
                 (cutinSource != nil && pendingOpacity.contains(layer.id) &&
@@ -2742,6 +3724,7 @@ struct PlayerLaunch: Sendable {
     let game: URL
     let ffmpeg: URL
     let saveURL: URL?
+    let resourceProvider: URL?
     let startAtTitle: Bool
     let advanceToDialogue: Bool
     let checkWindowView: Bool
@@ -3004,8 +3987,14 @@ struct PlayerLaunch: Sendable {
         replayRoute = realtimeRoute || arguments.last == "--replay-route"
         let startAtTitleOption = replayRoute || advanceToChoice || advanceToDialogue || advanceToOpacity ||
             checkAudioResume || checkDialogueLoad || checkMacExceptionBackup || arguments.last == "--start-at-title"
-        guard recoverAutosaveSlot == nil || (!startAtTitleOption && !openLoadMenu &&
-              checkStartupBackupResponse == nil && checkTitleQuitResponse == nil) else { return nil }
+        if recoverAutosaveSlot != nil {
+            if replayRoute {
+                guard checkAutosaveRecoveryResponse == true, continueAfterSaveAdoptionClicks == 0 else { return nil }
+            } else {
+                guard !startAtTitleOption, !openLoadMenu, checkStartupBackupResponse == nil,
+                      checkTitleQuitResponse == nil else { return nil }
+            }
+        }
         startAtTitle = startAtTitleOption || recoverAutosaveSlot != nil
         let pathArguments = arguments.filter {
             $0 != "--continue-after-save-adoption" && !$0.hasPrefix(continueClicksPrefix) &&
@@ -3015,8 +4004,8 @@ struct PlayerLaunch: Sendable {
                 !$0.hasPrefix(applicationQuitPrefix)
         }
         let pathPairs = startAtTitleOption || openLoadMenu ? Array(pathArguments.dropLast()) : pathArguments
-        guard (6...10).contains(pathPairs.count), pathPairs.count.isMultiple(of: 2) else { return nil }
-        let supportedPaths = Set(["--assets-dir", "--replay-dir", "--game-dir", "--ffmpeg", "--save-dir"])
+        guard (6...12).contains(pathPairs.count), pathPairs.count.isMultiple(of: 2) else { return nil }
+        let supportedPaths = Set(["--assets-dir", "--replay-dir", "--game-dir", "--ffmpeg", "--save-dir", "--resource-provider"])
         var paths: [String: URL] = [:]
         for index in stride(from: 0, to: pathPairs.count, by: 2) {
             guard supportedPaths.contains(pathPairs[index]), pathPairs[index + 1].hasPrefix("/"),
@@ -3033,6 +4022,8 @@ struct PlayerLaunch: Sendable {
         self.game = game
         self.ffmpeg = ffmpeg
         saveURL = paths["--save-dir"]
+        resourceProvider = paths["--resource-provider"]
+        if let resourceProvider, !FileManager.default.isExecutableFile(atPath: resourceProvider.path) { return nil }
     }
 }
 
@@ -3061,6 +4052,7 @@ struct PlayerWindow: View {
     @AppStorage("player.lastLaunchPaths") private var lastLaunchPaths: Data = Data()
     @State private var launched = false
     @State private var startedFromLaunch = false
+    @State private var namedAutosaveRouteAdopted = false
     @State private var requestedLaunchAutosave = false
     @State private var reportedRouteReturn = false
     @State private var startedDialogueLoadProbe = false
@@ -3071,6 +4063,8 @@ struct PlayerWindow: View {
     @State private var launchClicks = 0
     @State private var observedOpacity = false
     @State private var loggedLayerIssues: Set<String> = []
+    @State private var loggedLayerTraceSteps: Set<Int> = []
+    @State private var loggedCenterTextAlphas: Set<UInt8> = []
     @State private var choiceCursor = 0
     @State private var session: PlayerSession?
     @State private var history: [ScriptMachine.DialogueHistoryLine] = []
@@ -3080,6 +4074,7 @@ struct PlayerWindow: View {
     @State private var workID: UUID?
     @State private var runningIdleTimer = false
     @State private var choiceDuringTimer: (handle: UInt64, index: Int32)?
+    @State private var inputDuringIdleTimer: PlayerSession.Input?
     @State private var acceptsTimedWindowControl = false
     @State private var pendingWindowControlDuringTimedWait: PlayerSession.Input?
     @State private var timedWaitSaveProbeTriggered = false
@@ -3088,6 +4083,7 @@ struct PlayerWindow: View {
     @State private var issue: String?
     @State private var hoveredButton: UInt64?
     @State private var canvasPointer: CGPoint?
+    @State private var soundBarSliderDrafts: [UInt64: Double] = [:]
     @FocusState private var loadMenuFocused: Bool
     @State private var buttonAudioTask: Task<Void, Never>?
     @State private var buttonAudioPlayer: AVAudioPlayer?
@@ -3126,17 +4122,19 @@ struct PlayerWindow: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            Text("万華鏡").font(.largeTitle)
-            Text("原生试玩 · 开发中").foregroundStyle(.secondary)
-            if launch == nil, !lastLaunchPaths.isEmpty {
-                Button("打开上次试玩配置", action: reopenLastReplay)
-                    .disabled(work != nil)
+            if session == nil {
+                Text("万華鏡").font(.largeTitle)
+                Text("原生试玩 · 开发中").foregroundStyle(.secondary)
+                if launch == nil, !lastLaunchPaths.isEmpty {
+                    Button("打开上次试玩配置", action: reopenLastReplay)
+                        .disabled(work != nil)
+                }
+                Menu("载入本地回放配置") {
+                    Button("选择回放配置…") { chooseReplay() }
+                    Button("选择回放配置及存档读写目录…") { chooseReplay(includeSaves: true) }
+                }
+                .disabled(work != nil)
             }
-            Menu("载入本地回放配置") {
-                Button("选择回放配置…") { chooseReplay() }
-                Button("选择回放配置及存档读写目录…") { chooseReplay(includeSaves: true) }
-            }
-            .disabled(work != nil)
             HStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.small)
@@ -3185,11 +4183,20 @@ struct PlayerWindow: View {
                     let movieOrder: (Int32, UInt64)? = video != nil
                         ? state.movieRequest?.placement.last.map { ($0, 0) }
                         : (cutinVideo == nil ? nil : state.cutin.map { ($0.priority, $0.id) })
-                    sceneCanvas(state) { priority, id in
-                        movieOrder.map { (priority, id) < $0 } ?? true
+                    GeometryReader { canvasGeometry in
+                        let aspect = PlayerViewport.width / PlayerViewport.height
+                        let displayHeight = min(nativeCanvasDisplaySize.height,
+                            canvasGeometry.size.height, canvasGeometry.size.width / aspect)
+                        let displayWidth = displayHeight * aspect
+                        sceneCanvas(state) { priority, id in
+                            movieOrder.map { (priority, id) < $0 } ?? true
+                        }
+                        .aspectRatio(aspect, contentMode: .fit)
+                        .frame(width: displayWidth, height: displayHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .aspectRatio(PlayerViewport.width / PlayerViewport.height, contentMode: .fit)
-                    .frame(width: nativeCanvasDisplaySize.width, height: nativeCanvasDisplaySize.height)
+                    .frame(maxWidth: nativeCanvasDisplaySize.width)
+                    .frame(maxHeight: .infinity)
                     .layoutPriority(1)
                     .background(.black)
                     .background {
@@ -3226,7 +4233,8 @@ struct PlayerWindow: View {
                     .clipped()
                     .overlay {
                         if result.phase == .waitingForEvent || state.waitingForClick,
-                           work == nil || (runningIdleTimer && state.waitingForChoice) {
+                           work == nil || state.isSystemLoadFrame ||
+                                (runningIdleTimer && (state.waitingForChoice || result.phase == .waitingForEvent)) {
                             GeometryReader { geometry in
                                 Color.clear.contentShape(Rectangle())
                                     .accessibilityRepresentation {
@@ -3256,6 +4264,69 @@ struct PlayerWindow: View {
                                                         .accessibilityLabel(Text(label))
                                                         .accessibilityIdentifier("player.systemTaskMenuButton.\(handle)")
                                                         .frame(width: bounds.width, height: bounds.height)
+                                                        .position(x: bounds.midX, y: bounds.midY)
+                                                    }
+                                                }
+                                                ForEach(state.soundmodeBarControls) { bar in
+                                                    let label = bar.callbackName == "@@!seek" ? "音乐进度" : "音乐音量"
+                                                    let bounds = PlayerViewport(accessibilityGeometry.size).displayRect(CGRect(
+                                                        x: CGFloat(bar.origin.x), y: CGFloat(bar.origin.y),
+                                                        width: CGFloat(bar.trackSize.x), height: CGFloat(bar.trackSize.y)))
+                                                    Slider(value: soundBarSliderBinding(bar), in: 0...Double(bar.maximum),
+                                                           onEditingChanged: { editing in
+                                                        if !editing { commitSoundBarSlider(bar) }
+                                                    }) {
+                                                        Text(label)
+                                                    }
+                                                    .accessibilityLabel(Text(label))
+                                                    .accessibilityIdentifier("player.soundmodeBar.\(bar.handle)")
+                                                    .disabled(work != nil || bar.locked || bar.maximum <= 0)
+                                                    .frame(width: max(1, bounds.width), height: max(24, bounds.height))
+                                                    .position(x: bounds.midX, y: bounds.midY)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .overlay {
+                                        GeometryReader { hitGeometry in
+                                            let canvasBounds = CGRect(x: 0, y: 0,
+                                                width: PlayerViewport.width, height: PlayerViewport.height)
+                                            ForEach(state.stopCallbackButtons.keys.sorted(), id: \.self) { handle in
+                                                if let target = state.stopCallbackButtons[handle],
+                                                   let layer = state.layers.last(where: { $0.id == handle }),
+                                                   layer.opacity > 0 {
+                                                    let hitBounds = layer.bounds.intersection(canvasBounds)
+                                                    if !hitBounds.isNull, !hitBounds.isEmpty {
+                                                        let bounds = PlayerViewport(hitGeometry.size).displayRect(hitBounds)
+                                                        let label: String = {
+                                                            if let title = state.titleButtonLabels[handle] { return title }
+                                                            switch target.array {
+                                                            case "screenbutton": return target.index == 1 ? "全屏模式" : "窗口模式"
+                                                            case "qualitybutton": return target.index == 1 ? "高画质" : "低画质"
+                                                            case "thumbutton": return "CG 缩略图 \(target.index + 1)"
+                                                            case "viewbutton": return "查看器按钮 \(target.index + 1)"
+                                                            case "pagebutton": return "CG 页面按钮 \(target.index + 1)"
+                                                            default: return "界面按钮 \(target.index + 1)"
+                                                            }
+                                                        }()
+                                                        Button {
+                                                            let x = Int32(clamping: Int(hitBounds.midX.rounded()))
+                                                            let y = Int32(clamping: Int(hitBounds.midY.rounded()))
+                                                            guard layer.containsInteractivePoint(CGPoint(x: CGFloat(x), y: CGFloat(y))) else { return }
+                                                            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                                                                FileHandle.standardError.write(Data(
+                                                                    "player_script_button_control_action=array:\(target.array) index:\(target.index) pointer:\(x),\(y)\n".utf8))
+                                                            }
+                                                            playButtonAudio(state.buttonSounds[handle]?[1])
+                                                            send(.scriptButtonClick(x: x, y: y,
+                                                                array: target.array, index: target.index))
+                                                        } label: {
+                                                            Color.clear.contentShape(Rectangle())
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                        .accessibilityLabel(Text(label))
+                                                        .accessibilityIdentifier("player.scriptStopButton.\(target.array).\(target.index)")
+                                                        .frame(width: max(1, bounds.width), height: max(1, bounds.height))
                                                         .position(x: bounds.midX, y: bounds.midY)
                                                     }
                                                 }
@@ -3351,9 +4422,24 @@ struct PlayerWindow: View {
                                             state.titleButtons[$0.id] != nil && $0.containsInteractivePoint(point)
                                         }
                                         let index = button.flatMap { state.titleButtons[$0.id] }
-                                        guard state.titleButtons.isEmpty || index != nil else { return }
-                                        if let button { playButtonAudio(state.buttonSounds[button.id]?[1]) }
-                                        send(.canvasClick(x: Int32(point.x), y: Int32(point.y), titleButton: index))
+                                        if let button, let index {
+                                            playButtonAudio(state.buttonSounds[button.id]?[1])
+                                            send(.canvasClick(x: Int32(point.x), y: Int32(point.y), titleButton: index))
+                                            return
+                                        }
+                                        if state.layers.contains(where: {
+                                            state.stopCallbackButtons[$0.id] != nil && $0.containsInteractivePoint(point)
+                                        }) {
+                                            // A real transparent SwiftUI button sits over each callback hit region.
+                                            // Do not also dispatch the canvas fallback for the same tap.
+                                            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                                                FileHandle.standardError.write(Data(
+                                                    "player_canvas_tap_hit_script_button=1 pointer:\(Int32(point.x)),\(Int32(point.y))\n".utf8))
+                                            }
+                                            return
+                                        }
+                                        guard state.titleButtons.isEmpty else { return }
+                                        send(.canvasClick(x: Int32(point.x), y: Int32(point.y), titleButton: nil))
                                     })
                             }
                         }
@@ -3447,7 +4533,7 @@ struct PlayerWindow: View {
                             .keyboardShortcut(KeyEquivalent(Character(String(choice + 1))), modifiers: [])
                         }
                     }.disabled(work != nil)
-                } else if !state.waitingForChoice && state.titleButtons.isEmpty &&
+                } else if !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
                             (result.phase == .waitingForEvent || state.waitingForClick) {
                     Button(state.dialogueWindowHidden ? "恢复对话窗口" : "继续") { send(.click) }
                         .keyboardShortcut(.space, modifiers: [])
@@ -3462,13 +4548,21 @@ struct PlayerWindow: View {
                                     let bounds = state.layers.first { $0.id == handle }?.bounds
                                     let x = Int32(clamping: Int((bounds?.midX ?? 0).rounded()))
                                     let y = Int32(clamping: Int((bounds?.midY ?? 0).rounded()))
+                                    if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                                        traceDisplayConfigurationEvent(
+                                            "player_title_menu_selection=\(label) index:\(index) pointer:\(x),\(y)")
+                                    }
                                     playButtonAudio(state.buttonSounds[handle]?[1])
                                     send(.canvasClick(x: x, y: y, titleButton: index))
                                 }
+                                .accessibilityLabel(label)
+                                .accessibilityIdentifier("player.titleMenu.item.\(index)")
                             }
                         }
                     }
-                    .disabled(work != nil)
+                    .accessibilityLabel("标题菜单")
+                    .accessibilityIdentifier("player.titleMenu")
+                    .disabled(work != nil && !runningIdleTimer)
                 }
                 if let reason = result.stopReason { Text(Self.playbackMessage(reason)).foregroundStyle(.orange) }
                 if let location = result.currentLocation {
@@ -3541,7 +4635,20 @@ struct PlayerWindow: View {
                                   managedSaveRoot: currentReplay?.saveURL?.resolvingSymlinksInPath().standardizedFileURL.path.lowercased(),
                                   probeClose: shouldProbeExit(launch?.checkWindowClose),
                                   probeApplicationQuit: shouldProbeExit(launch?.checkApplicationQuit),
-                                  prepareClose: prepareWindowClose)
+                                  prepareClose: prepareWindowClose,
+                                  displayConfigurationRequest: state?.displayConfigurationHostRequest,
+                                  displayConfigurationApplied: { revision, fullScreenValue, refreshed in
+                                      guard let session else { return }
+                                      Task { @MainActor in
+                                          do {
+                                              state = try await session.acknowledgeDisplayConfigurationHost(
+                                                  revision: revision, fullScreenValue: fullScreenValue,
+                                                  refreshed: refreshed)
+                                          } catch {
+                                              issue = "显示配置宿主应用失败 · \(Self.playbackMessage(String(describing: error)))"
+                                          }
+                                      }
+                                  })
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
@@ -3649,9 +4756,53 @@ struct PlayerWindow: View {
         send(frame.windowTaskInput(task, handle: handle))
     }
 
+    private func soundBarSliderBinding(_ bar: ScriptMachine.SoundmodeBarControl) -> Binding<Double> {
+        Binding(get: { soundBarSliderDrafts[bar.handle] ?? Double(bar.value) },
+                set: { soundBarSliderDrafts[bar.handle] = $0 })
+    }
+
+    private func traceDisplayConfigurationEvent(_ message: String) {
+        writeDisplayConfigurationTrace(message)
+    }
+
+    private func commitSoundBarSlider(_ bar: ScriptMachine.SoundmodeBarControl) {
+        let raw = soundBarSliderDrafts.removeValue(forKey: bar.handle) ?? Double(bar.value)
+        guard raw.isFinite, let value = Int32(exactly: raw.rounded(.toNearestOrEven)), value != bar.value else { return }
+        send(.scriptBarValueChange(handle: bar.handle, value: value))
+    }
+
     private func send(_ input: PlayerSession.Input) {
+        let traceDisplayConfiguration = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1"
+        if traceDisplayConfiguration, case .scriptButtonClick(let x, let y, let array, let index) = input {
+            traceDisplayConfigurationEvent(
+                "player_script_button_send=\(array):\(index) pointer:\(x),\(y) session:\(session != nil) history:\(showingHistory) work:\(work != nil) idle:\(runningIdleTimer) phase:\(state?.status.phase.rawValue ?? "nil")")
+        }
+        if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
+            let location = state?.status.currentLocation
+            traceDisplayConfigurationEvent(
+                "player_canvas_click_send=\(x),\(y) title_button:\(titleButton.map(String.init) ?? "nil") session:\(session != nil) work:\(work != nil) idle:\(runningIdleTimer) location:\(location?.sourceFile ?? "nil"):\(location?.lineNumber ?? 0) phase:\(state?.status.phase.rawValue ?? "nil")")
+        }
         guard let session, !showingHistory else { return }
         if let work {
+            if (runningIdleTimer || (state?.isSystemLoadFrame == true && state?.status.phase == .waitingForEvent)),
+               inputDuringIdleTimer == nil {
+                switch input {
+                case .scriptButtonClick, .canvasClick, .windowViewButton,
+                     .loadMenuButton, .loadConfirmation, .loadMenuEscape:
+                    inputDuringIdleTimer = input
+                    if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
+                        traceDisplayConfigurationEvent(
+                            "player_canvas_click_queued=\(x),\(y) title_button:\(titleButton.map(String.init) ?? "nil")")
+                    }
+                    if traceDisplayConfiguration, case .scriptButtonClick(let x, let y, let array, let index) = input {
+                        FileHandle.standardError.write(Data(
+                            "player_script_button_queued=\(array):\(index) pointer:\(x),\(y)\n".utf8))
+                    }
+                    work.cancel()
+                default:
+                    break
+                }
+            }
             if case .scrollDialogueLog(let delta) = input, state?.isDialogueLogFrame == true {
                 let limit = ScriptMachine.maximumDialogueLogWheelDelta
                 pendingLogWheel = max(-limit, min(limit, pendingLogWheel + delta))
@@ -3677,6 +4828,13 @@ struct PlayerWindow: View {
             guard state?.isWaitingForLoadConfirmation == true else { return }
         case .loadMenuButton, .loadMenuEscape:
             guard state?.isSystemLoadFrame == true else { return }
+        case .canvasClick:
+            guard state?.isWaitingForStartupBackupConfirmation != true else { return }
+        case .scriptButtonClick(_, _, let array, let index):
+            guard state?.isWaitingForStartupBackupConfirmation != true,
+                  state?.stopCallbackButtons.values.contains(where: {
+                      $0.index == index && $0.array.caseInsensitiveCompare(array) == .orderedSame
+                  }) == true else { return }
         case .navigateDialogueLog, .scrollDialogueLog, .dragDialogueLogScrollbar:
             guard state?.isDialogueLogFrame == true else { return }
         default:
@@ -3694,8 +4852,15 @@ struct PlayerWindow: View {
             defer { finishWork(id) }
             do {
                 try await driveWithSaveRecovery(session, input: input)
+                if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
+                    let location = state?.status.currentLocation
+                    let request = state?.displayConfigurationHostRequest
+                    traceDisplayConfigurationEvent(
+                        "player_canvas_click_complete=\(x),\(y) title_button:\(titleButton.map(String.init) ?? "nil") location:\(location?.sourceFile ?? "nil"):\(location?.lineNumber ?? 0) phase:\(state?.status.phase.rawValue ?? "nil") request:\(request.map { "revision:\($0.revision) fullscreen:\($0.fullScreen.map(String.init) ?? "nil") interlace:\($0.interlace.map(String.init) ?? "nil") refresh:\($0.refreshRequested)" } ?? "none")")
+                }
             } catch is CancellationError {
-                if workID == id, case nil = pendingWindowControlDuringTimedWait { stopSession() }
+                if workID == id, pendingWindowControlDuringTimedWait == nil,
+                   inputDuringIdleTimer == nil { stopSession() }
             } catch {
                 guard workID == id else { return }
                 failPlayback(String(describing: error))
@@ -3710,9 +4875,15 @@ struct PlayerWindow: View {
             try Task.checkCancellation()
             let titleQuit = await session.isTitleQuitTask
             let dialogueLog = await session.isDialogueLogTask
+            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1",
+               case .canvasClick(_, _, let titleButton) = input {
+                traceDisplayConfigurationEvent(
+                    "player_canvas_click_recovered title_button:\(titleButton.map(String.init) ?? "nil") error:\(String(describing: error)) title_quit:\(titleQuit) dialogue_log:\(dialogueLog)")
+            }
             guard await session.recoverFailedSaveLoad() else { throw error }
             if launch?.checkLoadRecovery == true || launch?.checkExperimentalSaveAdoption == true ||
-                launch?.timedWaitSourceSlot != nil || launch?.checkQuickLoadConfirmation != nil || (launch != nil && dialogueLog) {
+                launch?.timedWaitSourceSlot != nil || launch?.checkQuickLoadConfirmation != nil ||
+                launch?.checkAutosaveRecoveryResponse != nil || (launch != nil && dialogueLog) {
                 FileHandle.standardError.write(Data("player_load_recovery_cause=\(error)\n".utf8))
             }
             try Task.checkCancellation()
@@ -3723,6 +4894,12 @@ struct PlayerWindow: View {
                 let message = titleQuit ? "退出失败，已返回标题。" :
                     (dialogueLog ? "回跳失败，已返回游戏。" : "读取存档失败，已返回游戏。")
                 issue = "\(message)\n\(reason)"
+                if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1",
+                   case .canvasClick(_, _, let titleButton) = input {
+                    let location = state?.status.currentLocation
+                    traceDisplayConfigurationEvent(
+                        "player_canvas_click_recovery_return title_button:\(titleButton.map(String.init) ?? "nil") location:\(location?.sourceFile ?? "nil"):\(location?.lineNumber ?? 0) issue:\(reason)")
+                }
                 if titleQuit {
                     FileHandle.standardError.write(Data("player_title_quit_recovered=1 cause=\(error)\n".utf8))
                 }
@@ -3737,6 +4914,8 @@ struct PlayerWindow: View {
         work = nil
         workID = nil
         runningIdleTimer = false
+        let queuedInput = inputDuringIdleTimer
+        inputDuringIdleTimer = nil
         acceptsTimedWindowControl = false
         let queuedChoice = choiceDuringTimer
         choiceDuringTimer = nil
@@ -3749,6 +4928,15 @@ struct PlayerWindow: View {
         guard state?.isTerminal != true else { return }
         if let queuedWindowControl, state?.isSystemLoadFrame != true {
             send(queuedWindowControl)
+            return
+        }
+        if let queuedInput, state?.status.phase == .waitingForEvent || state?.waitingForClick == true {
+            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1",
+               case .scriptButtonClick(let x, let y, let array, let index) = queuedInput {
+                FileHandle.standardError.write(Data(
+                    "player_script_button_replayed=\(array):\(index) pointer:\(x),\(y) phase:\(state?.status.phase.rawValue ?? "nil")\n".utf8))
+            }
+            send(queuedInput)
             return
         }
         if let queuedChoice, !showingHistory, state?.waitingForChoice == true,
@@ -3785,7 +4973,19 @@ struct PlayerWindow: View {
                     guard let values = await session.advanceIdleVisuals(ticks: ticks, cutinID: state?.cutin?.id),
                           !Task.isCancelled, self.session === session, work == nil else { return }
                     guard var next = state else { return }
+                    if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_IMOAVI_FRAME_TICKS"] != nil,
+                       loggedSceneFrames < 16 {
+                        for frame in values.timedImageLayers where loggedSceneFrames < 16 {
+                            guard let index = frame.noiseMovieFrameIndex,
+                                  next.layers.first(where: { $0.id == frame.id })?.noiseMovieFrameIndex != index else { continue }
+                            FileHandle.standardError.write(Data("player_idle_imoavi_frame=\(index) id=\(frame.id)\n".utf8))
+                            loggedSceneFrames += 1
+                        }
+                    }
                     next.layers.removeAll { layer in
+                        if layer.noiseMovieFrameIndex != nil || layer.portraitTransfer != nil || layer.isScreenParticleOverlay {
+                            return true
+                        }
                         if layer.id == PlayerLayer.savedCaptureID { return values.savedCaptureOpacity == nil }
                         if values.layers[layer.id] == nil {
                             if launch != nil {
@@ -3803,6 +5003,10 @@ struct PlayerWindow: View {
                             continue
                         }
                         guard let layer = values.layers[next.layers[index].id] else { continue }
+                        if next.layers[index].isAdditiveParticleOverlay {
+                            next.layers[index].priority = layer.priority
+                            continue
+                        }
                         if let frame = values.sceneFrames[layer.id], next.layers[index].image !== frame {
                             next.layers[index].image = frame
                             if launch != nil, loggedSceneFrames < 16 {
@@ -3846,6 +5050,7 @@ struct PlayerWindow: View {
                             next.layers[index].scaleYPercent = layer.scaleYPercent
                         }
                     }
+                    next.layers.append(contentsOf: values.timedImageLayers)
                     next.layers.sort { ($0.priority, $0.id) < ($1.priority, $1.id) }
                     // The idle frame still carries the previous message surfaces.
                     // Keep a removed backing layer hidden until a full snapshot replaces them.
@@ -3853,7 +5058,16 @@ struct PlayerWindow: View {
                     for id in next.fullTextAlphas.keys where values.layers[id] == nil {
                         fullTextAlphas[id] = 0
                     }
+                    if launch != nil, ProcessInfo.processInfo.environment["MANGEKYOU_PLAYER_LAYER_TRACE"] == "1" {
+                        for (id, alpha) in fullTextAlphas where next.fullTextAlphas[id] != alpha {
+                            guard let layer = values.layers[id],
+                                  layer.resource.sourceSHA256 == PlayerSession.centerTextDigest else { continue }
+                            FileHandle.standardError.write(Data(
+                                "player_idle_center_text id=\(id) action=\(layer.selectedMember ?? -1) ticks=\(layer.motionElapsedTicks ?? -1) messageSurfaceAlpha=\(alpha)\n".utf8))
+                        }
+                    }
                     next.fullTextAlphas = fullTextAlphas
+                    next.centerTextMasks = values.centerTextMasks
                     next.pendingOpacityImages = values.pendingOpacity
                     for detail in values.sceneIssues where !next.unavailableLayers.contains(detail) {
                         next.unavailableLayers.append(detail)
@@ -3999,6 +5213,7 @@ struct PlayerWindow: View {
     }
 
     nonisolated private static let playbackErrorMessages: [String: String] = [
+        "script_error": "原版脚本报告错误。",
         "system_data_changed_since_session_load": "系统数据在本次会话读取后发生了变化。重新载入回放配置后再保存。",
         "player_media_source_changed": "媒体文件和资源清单不一致，请检查导入的资源副本。",
         "player_media_converter_launch_failed": "无法启动 ffmpeg，请检查选择的程序是否可执行。",
@@ -4033,7 +5248,9 @@ struct PlayerWindow: View {
         "saved_stream_seek_at_or_past_end": "存档记录的音频播放位置已超出当前音频范围。",
         "save_header_template_exe_identity": "变换存档需要已核验的第四作原版 EXE 才能校验。",
         "save_header_verification_mismatch": "存档头与已核验的第四作格式不匹配。",
-        "player_configuration_identity_mismatch": "原版配置文件与试玩摘要不匹配。"
+        "player_configuration_identity_mismatch": "原版配置文件与试玩摘要不匹配。",
+        "player_startup_reference_required": "回放清单缺少启动脚本。",
+        "player_startup_identity_mismatch": "启动脚本与回放清单不匹配。"
     ]
 
     private func failPlayback(_ reason: String, diagnostic: String? = nil) {
@@ -4099,6 +5316,7 @@ struct PlayerWindow: View {
         workID = nil
         runningIdleTimer = false
         choiceDuringTimer = nil
+        inputDuringIdleTimer = nil
         acceptsTimedWindowControl = false
         pendingWindowControlDuringTimedWait = nil
         pendingLogWheel = 0
@@ -4204,8 +5422,16 @@ struct PlayerWindow: View {
 
     private func sampledLiveStreamPositions(in session: PlayerSession, identity: UUID,
                                             includingDirect: Bool = false) async throws -> [Int32: Int32] {
+        try await sampledLiveStreamCheckpoint(in: session, identity: identity, includingDirect: includingDirect,
+                                              captureRepeats: false).positions
+    }
+
+    private func sampledLiveStreamCheckpoint(in session: PlayerSession, identity: UUID,
+                                             includingDirect: Bool = false, captureRepeats: Bool = true,
+                                             retryBudget: Duration = .milliseconds(50)) async throws
+        -> (positions: [Int32: Int32], repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]) {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .milliseconds(50))
+        let deadline = clock.now.advanced(by: retryBudget)
         var attempts = 0
         while true {
             let streams = try await session.activeSavePlayback(for: identity, includingDirect: includingDirect)
@@ -4213,11 +5439,30 @@ struct PlayerWindow: View {
                 guard streams.allSatisfy({ audioSources[$0.key] == $0.value.source && audioPlaybackSteps[$0.key] == $0.value.step }) else {
                     throw ResourceError.rejected("player_stream_sample_identity_mismatch")
                 }
-                let positions = try sampledStreamPositions(for: Set(streams.keys))
+                var positions: [Int32: Int32] = [:]
+                var repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:]
+                for (handle, playback) in streams {
+                    guard let index = ScriptMachine.streamSaveChannelIndex(handle) else { continue }
+                    guard let player = audio[handle] else {
+                        throw ResourceError.rejected("player_stream_sample_channel_unavailable")
+                    }
+                    if captureRepeats, let counter = audioCompletions[handle]?.repeats, counter.configuredRepeats > 0 {
+                        guard let step = playback.step, let checkpoint = counter.checkpoint(player),
+                              let sample = ScriptMachine.SavedFiniteRepeatSample(playbackStep: step,
+                                  requested: checkpoint.requested, remaining: checkpoint.remaining,
+                                  positionSeconds: checkpoint.seconds) else {
+                            throw ResourceError.rejected("player_stream_sample_outside_profile")
+                        }
+                        positions[index] = sample.positionMilliseconds
+                        repeats[index] = sample
+                    } else {
+                        positions[index] = try sampledStreamPosition(player).milliseconds
+                    }
+                }
                 if attempts > 0, launch != nil {
                     FileHandle.standardError.write(Data("player_save_stream_samples_retried=\(attempts) live=\(positions.count)\n".utf8))
                 }
-                return positions
+                return (positions, repeats)
             } catch ResourceError.rejected(let reason) where ["player_stream_sample_identity_mismatch",
                 "player_stream_sample_channel_unavailable", "player_stream_sample_outside_profile"].contains(reason) {
                 guard clock.now < deadline else { throw ResourceError.rejected(reason) }
@@ -4299,6 +5544,7 @@ struct PlayerWindow: View {
             try await session.requireSaveSlotAbsent(named: slot)
         }
         var pending = input
+        var choiceAwaitingReceipt: Int32?
         var beforeDialogueLoad: PlayerState?
         var beforeQuickSave: PlayerState?
         var beforeQuickLoad: PlayerState?
@@ -4364,6 +5610,9 @@ struct PlayerWindow: View {
                 positions = (try? sampledStreamPositions(for: Set(audio.keys))) ?? [:]
             }
             try Task.checkCancellation()
+            if case .choice(let selectedIndex) = pending {
+                choiceAwaitingReceipt = selectedIndex
+            }
             var next = try await run(input: pending,
                 streamPositions: positions,
                 streamPans: sampledStreamPansForSave(), streamVolumes: sampledStreamVolumesForSave(),
@@ -4373,6 +5622,34 @@ struct PlayerWindow: View {
             if Task.isCancelled {
                 next.movie?.remove()
                 throw CancellationError()
+            }
+            if next.status.phase == .waitingForSoundPosition {
+                guard let request = await session.pendingSoundPositionRequest(),
+                      let player = audio[request.channel],
+                      audioSources[request.channel] == request.source,
+                      audioPlaybackSteps[request.channel] == request.playbackStep else {
+                    throw ResourceError.rejected("player_sound_position_identity_mismatch")
+                }
+                let position = try sampledStreamPosition(player).milliseconds
+                try await session.acknowledgeSoundPosition(position, for: request)
+                pending = nil
+                continue
+            }
+            if next.status.phase == .waitingForSoundSeek {
+                guard let request = await session.pendingSoundSeekRequest(),
+                      let player = audio[request.channel],
+                      audioSources[request.channel] == request.source,
+                      audioPlaybackSteps[request.channel] == request.playbackStep else {
+                    throw ResourceError.rejected("player_sound_seek_identity_mismatch")
+                }
+                seek(player, to: request.milliseconds)
+                let actual = Int32((player.currentTime * 1000).rounded(.down))
+                guard actual >= 0, abs(Int64(actual) - Int64(request.milliseconds)) <= 100 else {
+                    throw ResourceError.rejected("player_sound_seek_unacknowledged")
+                }
+                try await session.acknowledgeSoundSeek(request)
+                pending = nil
+                continue
             }
             if next.isSystemLoadFrame {
                 if launch != nil {
@@ -4508,7 +5785,15 @@ struct PlayerWindow: View {
                     await session.soundCompleted(playbackID, playbackStartStep: playbackStartStep,
                                                  identity: playbackIdentity)
                 }
-                next = try await run(input: .soundStarted,
+                let durationMilliseconds: Int32?
+                if ScriptMachine.streamSaveChannelIndex(channel) != nil,
+                   player.duration.isFinite, player.duration > 0 {
+                    let milliseconds = (player.duration * 1000).rounded(.down)
+                    durationMilliseconds = milliseconds > 0 ? Int32(exactly: milliseconds) : nil
+                } else {
+                    durationMilliseconds = nil
+                }
+                next = try await run(input: .soundStarted(durationMilliseconds: durationMilliseconds),
                     streamPositions: (try? sampledStreamPositions(for: Set(audio.keys))) ?? [:])
                 try await recordStreamTransitions()
                 recordSaveStreamState(next)
@@ -4517,11 +5802,31 @@ struct PlayerWindow: View {
                     throw CancellationError()
                 }
             }
+            if next.status.phase == .waitingForSoundPosition || next.status.phase == .waitingForSoundSeek {
+                pending = nil
+                continue
+            }
             applySoundState(next)
+            if currentReplay?.saveURL != nil, next.status.phase == .waitingForEvent,
+               !next.isSystemLoadFrame, !next.isTerminal,
+               let streams = try? await sampledLiveStreamCheckpoint(in: session, identity: next.playbackIdentity,
+                                                                    includingDirect: true, retryBudget: .zero) {
+                await session.recordMacExceptionBackupSample(identity: next.playbackIdentity, steps: next.status.steps,
+                    sample: .init(thumbnail: Data(), streamPositions: streams.positions,
+                                  streamPans: sampledStreamPansForSave(), streamVolumes: sampledStreamVolumesForSave(),
+                                  streamRepeats: streams.repeats))
+            }
             if launch?.checkMacExceptionBackup == true, !macExceptionBackupProbeTriggered,
                startedFromLaunch, next.status.phase == .waitingForEvent, !next.canStartFromTitle,
                !next.isTerminal, !next.waitingForChoice, !next.messages.isEmpty {
                 macExceptionBackupProbeTriggered = true
+                if ProcessInfo.processInfo.environment["MANGEKYOU_TEST_EXCEPTION_STALE_AUDIO"] == "1",
+                   let channel = audioPlaybackSteps.keys.sorted().first(where: {
+                       ScriptMachine.streamSaveChannelIndex($0) != nil
+                   }) {
+                    audioPlaybackSteps.removeValue(forKey: channel)
+                    FileHandle.standardError.write(Data("player_mac_exception_backup_probe_stale_audio=1\n".utf8))
+                }
                 try await session.injectMacExceptionBackupFailureForTesting()
                 FileHandle.standardError.write(Data(
                     "player_mac_exception_backup_probe_injected=1 steps=\(next.status.steps)\n".utf8))
@@ -4532,6 +5837,9 @@ struct PlayerWindow: View {
             if next.titleQuitCompleted {
                 if let reason = next.titleQuitCleanupIssue {
                     issue = "退出清理报告了问题。\n\(Self.playbackMessage(reason))"
+                } else {
+                    // Let the current input handler finish before AppKit requests termination.
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
                 }
                 return
             }
@@ -4598,11 +5906,15 @@ struct PlayerWindow: View {
                     } else {
                         thumbnail = Data()
                     }
-                    let positions = try await sampledLiveStreamPositions(in: session, identity: next.playbackIdentity,
-                                                                         includingDirect: true)
-                    capture = .success(.init(thumbnail: thumbnail, streamPositions: positions,
+                    let streams = try await sampledLiveStreamCheckpoint(in: session, identity: next.playbackIdentity,
+                                                                        includingDirect: true)
+                    if launch != nil, !streams.repeats.isEmpty {
+                        FileHandle.standardError.write(Data(
+                            "player_primary_save_repeat_samples=\(streams.repeats.count) steps=\(next.status.steps)\n".utf8))
+                    }
+                    capture = .success(.init(thumbnail: thumbnail, streamPositions: streams.positions,
                                              streamPans: sampledStreamPansForSave(), streamVolumes: sampledStreamVolumesForSave(),
-                                             streamRepeats: sampledStreamRepeatsForSave()))
+                                             streamRepeats: streams.repeats))
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -4610,10 +5922,12 @@ struct PlayerWindow: View {
                 }
                 let saveIssue = try await session.completePrimarySave(identity: next.playbackIdentity,
                                                                        steps: next.status.steps, capture: capture)
-                if let saveIssue, !saveIssue.hasPrefix("save_committed_") {
-                    issue = "自动保存失败。\n\(Self.playbackMessage(saveIssue))"
-                } else if issue?.hasPrefix("自动保存失败。") == true {
-                    issue = nil
+                if !next.primarySaveIsMemoryCheckpoint {
+                    if let saveIssue, !saveIssue.hasPrefix("save_committed_") {
+                        issue = "自动保存失败。\n\(Self.playbackMessage(saveIssue))"
+                    } else if issue?.hasPrefix("自动保存失败。") == true {
+                        issue = nil
+                    }
                 }
                 pending = nil
                 continue
@@ -4831,6 +6145,12 @@ struct PlayerWindow: View {
                                     throw ResourceError.rejected("player_quick_load_adoption_failed")
                                 }
                                 if let slot = launch?.recoverAutosaveSlot {
+                                    if launch?.replayRoute == true {
+                                        namedAutosaveRouteAdopted = true
+                                        FileHandle.standardError.write(Data("player_named_autosave_route_adopted=\(slot)\n".utf8))
+                                        pending = nil
+                                        continue
+                                    }
                                     if let restored = state, restored.waitingForChoice {
                                         guard let choice = session.replayChoices.first, restored.choices.contains(choice) else {
                                             throw ResourceError.rejected("player_replay_choice_unavailable")
@@ -5151,6 +6471,13 @@ struct PlayerWindow: View {
                     let failedAt = await session.failedSystemLoadLocation()
                     let saveWriteIssue = await session.failedSystemLoadSaveWriteIssue()
                     let moduleCandidates = await session.failedSystemLoadModuleCandidates()
+                    if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                        let candidates = moduleCandidates.map {
+                            "\($0.logicalPath)=\($0.sourceFile)#\($0.sourceSHA256)"
+                        }.joined(separator: ",")
+                        writeDisplayConfigurationTrace(
+                            "player_system_task_recovered entry:\(task.entryLabel) error:\(String(describing: error)) failed_at:\(failedAt?.sourceFile ?? "nil"):\(failedAt?.lineNumber ?? 0):\(failedAt?.byteOffset ?? 0) candidates:[\(candidates)]")
+                    }
                     let recovered = await session.recoverFailedSaveLoad()
                     let reason = Self.playbackMessage(String(describing: error))
                     if recovered {
@@ -5228,15 +6555,21 @@ struct PlayerWindow: View {
                 continue
             }
             if checkedAudioResume { return }
-            if let launch, case .choice(let selectedIndex) = pending, launch.replayRoute || launch.checkChoiceCount > 0 {
+            if let launch, let selectedIndex = choiceAwaitingReceipt, launch.replayRoute || launch.checkChoiceCount > 0 {
                 guard next.status.phase != .stopped, launch.replayRoute || !next.waitingForChoice else {
                     throw ResourceError.rejected("player_choice_probe_failed")
                 }
                 let marker = choiceCursor == 1 ? "player_first_choice_resolved=1" : "player_choices_resolved=\(choiceCursor)"
                 FileHandle.standardError.write(Data("\(marker) steps=\(next.status.steps) selected_index=\(selectedIndex)\n".utf8))
+                choiceAwaitingReceipt = nil
                 if launch.checkChoiceCount > 0, choiceCursor >= launch.checkChoiceCount { return }
             }
-            if launch?.replayRoute == true, startedFromLaunch, next.canStartFromTitle {
+            let drivesReplay = launch?.replayRoute == true &&
+                (launch?.recoverAutosaveSlot == nil || namedAutosaveRouteAdopted)
+            if drivesReplay, startedFromLaunch, next.canStartFromTitle {
+                if namedAutosaveRouteAdopted, choiceCursor != session.replayChoices.count {
+                    throw ResourceError.rejected("player_autosave_route_choices_not_consumed")
+                }
                 guard !reportedRouteReturn else { return }
                 reportedRouteReturn = true
                 FileHandle.standardError.write(Data("player_route_returned_to_title choices=\(choiceCursor) steps=\(next.status.steps)\n".utf8))
@@ -5360,7 +6693,7 @@ struct PlayerWindow: View {
                 startedFromLaunch = true
                 pending = .start
             } else if !next.choices.isEmpty,
-                      launch?.replayRoute == true || (launch?.checkChoiceCount ?? 0) > 0 ||
+                      drivesReplay || (launch?.checkChoiceCount ?? 0) > 0 ||
                       (launch?.advanceToOpacity == true && !observedOpacity) || launch?.checkAudioResume == true {
                 guard choiceCursor < session.replayChoices.count else {
                     if launch?.replayRoute == true {
@@ -5376,7 +6709,7 @@ struct PlayerWindow: View {
                 pending = .choice(choice)
             } else if startedFromLaunch, next.status.phase == .waitingForEvent,
                       !next.canStartFromTitle, !next.waitingForChoice,
-                      (launch?.replayRoute == true && launchClicks < 24000 ||
+                      (drivesReplay && launchClicks < 24000 ||
                        launch?.dialogueLogProbe.map { launchClicks < $0.clicks } == true ||
                        launch?.advanceToChoice == true && launchClicks < ((launch?.checkChoiceCount ?? 0) > 0 ? 24000 : 4000) ||
                        launch?.checkCutinLoad == true && !startedDialogueLoadProbe && launchClicks < 300 ||
@@ -5387,7 +6720,7 @@ struct PlayerWindow: View {
                 pending = .click
             } else if startedFromLaunch, launch?.checkCutinLoad == true, !startedDialogueLoadProbe, launchClicks >= 300 {
                 throw ResourceError.rejected("player_cutin_load_probe_no_target: visible=\(visibleCutinWaits) ready=\(readyCutinWaits) selectable=\(selectableCutinWaits)")
-            } else if startedFromLaunch, launch?.replayRoute == true, launchClicks >= 24000,
+            } else if startedFromLaunch, drivesReplay, launchClicks >= 24000,
                       next.status.phase == .waitingForEvent, !next.waitingForChoice {
                 throw ResourceError.rejected("player_replay_click_limit: \(launchClicks) clicks, step \(next.status.steps)")
             } else {
@@ -5542,6 +6875,18 @@ struct PlayerWindow: View {
         return data
     }
 
+    private func sceneCenterSRGB(_ png: Data) -> String? {
+        guard let image = NSBitmapImageRep(data: png)?.cgImage,
+              let pixel = image.cropping(to: CGRect(x: image.width / 2, y: image.height / 2, width: 1, height: 1)),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: space, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+              let data = context.data else { return nil }
+        context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let channels = UnsafeBufferPointer(start: data.assumingMemoryBound(to: UInt8.self), count: 3)
+        return channels.map(String.init).joined(separator: ",")
+    }
+
     private func sceneCanvas(_ state: PlayerState, showPointerHover: Bool = true,
                              includes: @escaping (Int32, UInt64) -> Bool) -> some View {
         let hoveredButton = showPointerHover ? self.hoveredButton : nil
@@ -5549,12 +6894,18 @@ struct PlayerWindow: View {
             let viewport = PlayerViewport(size)
             var context = canvas
             context.clip(to: Path(viewport.canvasBounds))
+            let descendingAlbumViewerOrder =
+                state.status.currentLocation?.sourceFile.lowercased().hasSuffix("/script/albummode/viewfunction.s") == true
             let dialogueLayers = state.dialogueWindowHidden ? [] : state.messageLayers
             let messages = dialogueLayers.compactMap { layer
                 -> (priority: Int32, layer: ScriptMachine.MessageTextLayer)? in
                 guard let priority = layer.priority, includes(priority, layer.id) else { return nil }
                 return (priority, layer)
-            }.sorted { ($0.priority, $0.layer.id) < ($1.priority, $1.layer.id) }
+            }.sorted {
+                let lhs = ($0.priority, $0.layer.id)
+                let rhs = ($1.priority, $1.layer.id)
+                return descendingAlbumViewerOrder ? lhs > rhs : lhs < rhs
+            }
             let backgrounds = messages.isEmpty ? [:] : Dictionary(
                 state.layers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
             )
@@ -5628,6 +6979,9 @@ struct PlayerWindow: View {
                     let marginY = CGFloat(layer.surfaceMargins[1]) * viewport.scale
                     let surfaceSize = CGSize(width: max(4 * viewport.scale, frame.width) + 2 * marginX,
                                              height: max(4 * viewport.scale, frame.height) + 2 * marginY)
+                    if let mask = state.centerTextMasks[layer.id] {
+                        graphics.clip(to: CGRect(origin: CGPoint(x: -marginX, y: -marginY), size: surfaceSize), mask: mask)
+                    }
                     // The surface offset is cancelled when projecting the text area back to the canvas.
                     if surfaceSize.width > 0, surfaceSize.height > 0,
                        surfaceSize.width <= 4096, surfaceSize.height <= 4096,
@@ -5644,10 +6998,20 @@ struct PlayerWindow: View {
                 }
             }
             let dialogueIDs = Set(state.messageLayers.map(\.id))
-            for layer in state.layers where includes(layer.priority, layer.id) {
+            let albumViewerLayers: [PlayerLayer]
+            if descendingAlbumViewerOrder {
+                // The bounded CLI gallery candidate applies descending scene depth in this viewer.
+                albumViewerLayers = state.layers.sorted {
+                    if $0.priority == $1.priority { return $0.id < $1.id }
+                    return $0.priority > $1.priority
+                }
+            } else {
+                albumViewerLayers = state.layers
+            }
+            for layer in albumViewerLayers where includes(layer.priority, layer.id) {
                 if state.dialogueWindowHidden && (layer.isWindowControl || dialogueIDs.contains(layer.id)) { continue }
                 // Draw the message just above its own background, before later peers.
-                while nextMessage < messages.count,
+                while !descendingAlbumViewerOrder, nextMessage < messages.count,
                       (messages[nextMessage].priority, messages[nextMessage].layer.id) < (layer.priority, layer.id) {
                     drawMessage(messages[nextMessage].layer)
                     nextMessage += 1
@@ -5677,6 +7041,8 @@ struct PlayerWindow: View {
                 let bounds = layer.bounds(for: raster, textureOffset: textureOffset)
                 guard !bounds.isEmpty else { continue }
                 var layerContext = context
+                if layer.isAdditiveParticleOverlay || layer.isAdditiveFlash { layerContext.blendMode = .plusLighter }
+                if layer.isScreenParticleOverlay { layerContext.blendMode = .screen }
                 layerContext.opacity = Double(layer.opacity) / 255
                 let frame = viewport.displayRect(bounds)
                 if layer.scaleXPercent < 0 || layer.scaleYPercent < 0 {
@@ -5990,8 +7356,42 @@ struct PlayerWindow: View {
             }
             let milestone = "player_phase=\(next.status.phase.rawValue) steps=\(next.status.steps) motion_elapsed_max=\(maxMotionTicks) displaced_layers=\(displacedLayers) title=\(next.canStartFromTitle) movie=\(next.movie != nil) messages=\(next.messages.count) positioned_messages=\(positioned) message_bounds_on_canvas=\(messagesOnCanvas) layers=\(next.layers.count) missing_layers=\(next.unavailableLayerCount) unsupported_animation_layers=\(next.unimplementedAnimationCount) drawable_layers=\(onCanvas) transparent_layers=\(transparent) translucent_layers=\(translucent) opacity_pending=\(next.pendingOpacityImages.count) opacity_on_canvas=\(animatedOnCanvas) choices=\(next.choices.count) choice_labels=\(next.choiceText.count) audio_cache_hits=\(next.audioCacheHits) audio_conversions=\(next.audioConversions)\n"
             FileHandle.standardError.write(Data(milestone.utf8))
+            if !next.layerDiagnostics.isEmpty, loggedLayerTraceSteps.insert(next.status.steps).inserted {
+                for detail in next.layerDiagnostics {
+                    FileHandle.standardError.write(Data("player_layer_trace steps=\(next.status.steps) \(detail)\n".utf8))
+                }
+            }
+            for detail in next.layerDiagnostics {
+                guard let field = detail.split(separator: " ").last, field.hasPrefix("messageSurfaceAlpha="),
+                      let alpha = UInt8(field.dropFirst("messageSurfaceAlpha=".count)),
+                      loggedCenterTextAlphas.insert(alpha).inserted else { continue }
+                FileHandle.standardError.write(Data("player_center_text_sample steps=\(next.status.steps) \(detail)\n".utf8))
+            }
             if let flash = next.layers.first(where: { $0.isWhiteFlash && $0.bounds.intersects(canvas) }) {
                 FileHandle.standardError.write(Data("player_white_flash_layer=\(flash.id) steps=\(next.status.steps)\n".utf8))
+                if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_FLASH_PIXEL_STEP"] == String(next.status.steps) {
+                    let capture = try? captureScenePNG(next, through: flash.priority, showPointerHover: false)
+                    if let rgb = capture.flatMap(sceneCenterSRGB) {
+                        FileHandle.standardError.write(Data("player_flash_canvas_rgb=\(rgb) steps=\(next.status.steps)\n".utf8))
+                    } else {
+                        FileHandle.standardError.write(Data("player_flash_canvas_rgb_unavailable steps=\(next.status.steps)\n".utf8))
+                    }
+                }
+            }
+            if let particles = next.layers.first(where: { $0.isAdditiveParticleOverlay }) {
+                FileHandle.standardError.write(Data("player_glitter_overlay=\(particles.id) steps=\(next.status.steps)\n".utf8))
+            }
+            if let particles = next.layers.first(where: { $0.isScreenParticleOverlay }) {
+                FileHandle.standardError.write(Data("player_screen_particle_overlay=\(particles.id) steps=\(next.status.steps)\n".utf8))
+            }
+            if let traceTicks = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_IMOAVI_FRAME_TICKS"].flatMap(Int32.init),
+               let noise = next.layers.first(where: { $0.noiseMovieTicks == traceTicks }), let frame = noise.noiseMovieFrameIndex {
+                FileHandle.standardError.write(Data(
+                    "player_imoavi_frame=\(frame) ticks=\(traceTicks) opacity=\(noise.opacity) additive=\(noise.isAdditiveFlash) steps=\(next.status.steps)\n".utf8))
+                if let png = try? captureScenePNG(next, through: noise.priority, showPointerHover: false),
+                   let rgb = sceneCenterSRGB(png) {
+                    FileHandle.standardError.write(Data("player_imoavi_canvas_rgb=\(rgb) steps=\(next.status.steps)\n".utf8))
+                }
             }
             if !next.choiceButtons.isEmpty {
                 let visible = next.layers.filter { next.choiceButtons[$0.id] != nil }.count
@@ -6178,7 +7578,8 @@ struct PlayerWindow: View {
                                              allowSaveAdoption: allowSaveAdoption,
                                              allowLabelHistoryCandidate: allowSaveAdoption ||
                                                  launch?.researchLabelReadStatus == true,
-                                             recoverAutosaveSlot: launch?.recoverAutosaveSlot)
+                                             recoverAutosaveSlot: launch?.recoverAutosaveSlot,
+                                             resourceProvider: launch?.resourceProvider)
                 }
                 let opened = try await withTaskCancellationHandler {
                     try await opening.value
@@ -6200,6 +7601,7 @@ struct PlayerWindow: View {
                 showingHistory = false
                 history = []
                 startedFromLaunch = false
+                namedAutosaveRouteAdopted = false
                 requestedLaunchAutosave = false
                 reportedRouteReturn = false
                 timedWaitSaveProbeTriggered = false
@@ -6227,7 +7629,8 @@ struct PlayerWindow: View {
                     if let saved = try? JSONEncoder().encode(arguments) { lastLaunchPaths = saved }
                 }
             } catch is CancellationError {
-                if workID == id, pendingWindowControlDuringTimedWait == nil { stopSession() }
+                if workID == id, pendingWindowControlDuringTimedWait == nil,
+                   inputDuringIdleTimer == nil { stopSession() }
             } catch {
                 guard workID == id else { return }
                 let reason = String(describing: error)

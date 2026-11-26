@@ -274,6 +274,8 @@ struct HeadlessReplayBudget: Encodable {
     var researchTimedStopFrameScope: String? = nil
     var consumedStoryChoices: Int
     var remainingStoryChoices: Int
+    var consumedPostMenuStoryChoices: Int? = nil
+    var remainingPostMenuStoryChoices: Int? = nil
     var routeTitleReady: Bool? = nil
     var routeAwaitingChoice: Bool? = nil
     var liveAudio: LiveAudio? = nil
@@ -469,6 +471,19 @@ struct HeadlessLoadTask: Encodable {
         let status: EvidenceStatus = .notTested
     }
 
+    struct ExplicitButtonInput: Encodable {
+        let array: String
+        let index: Int32
+        let pointer: [Int32]
+    }
+    struct AdoptionStepFailure: Encodable {
+        let location: ScriptLocation
+        let programSourceFile: String
+        let programSourceSHA256: String
+        let programCounter: Int
+        let reason: String
+    }
+
     struct Layer: Encodable {
         let resource: ScriptLocation
         let boundFirst: ScriptLocation?
@@ -555,6 +570,11 @@ struct HeadlessLoadTask: Encodable {
     var logTargetCanvasY: [Int32]?
     var logScrollbarSamples: [ScriptMachine.DialogueLogScrollbar]?
     var captureIssue: String?
+    var explicitButtonInput: ExplicitButtonInput? = nil
+    var explicitPointerClick: [Int32]? = nil
+    var explicitPointerMove: [Int32]? = nil
+    var adoptionStepFailure: AdoptionStepFailure? = nil
+    var adoptionFailureStage: String? = nil
     var captureFailureResumedPhase: String?
     let layers: [Layer]
     let unrenderedBars: [ScriptMachine.UnrenderedBarSnapshot]?
@@ -588,6 +608,33 @@ struct HeadlessLoadTask: Encodable {
 }
 
 struct ScriptRunReport: Encodable {
+    struct MessageSurfaceSnapshot: Encodable {
+        struct RunMetric: Encodable {
+            let fontName: String?
+            let width: Int32
+            let height: Int32
+            let textUTF16Length: Int
+            let isRuby: Bool
+        }
+        let id: UInt64
+        let dialogueWindowHidden: Bool
+        let isVisible: Bool
+        let runCount: Int
+        let hasNonWhitespaceText: Bool
+        let textSHA256: String
+        let canvasBounds: [Int64]?
+        let priority: Int32?
+        let pendingOperations: Int?
+        let committedOperations: Int?
+        let hasTextBounds: Bool?
+        let unhandledDirectiveCount: Int
+        let runs: [RunMetric]
+        let coreTextPreviewNotes: [String]?
+        let coreTextPreviewFailure: String?
+        let status: EvidenceStatus = .inferred
+        let scope = "candidate text surface and CoreText glyph probe; AppKit host raster and original pixels not_tested"
+    }
+
     let status: EvidenceStatus
     let scope = "Native source/field decoding and optional explicit experimental execution with pinned modules; no game playback"
     let lexical: ScriptLexicalSummary?
@@ -603,6 +650,8 @@ struct ScriptRunReport: Encodable {
     var scenePreview: LoadThumbnailPass? = nil
     var scenePreviewIssue: String? = nil
     var pendingMovieVolume: Int32? = nil
+    var buttonAvailability: [ResearchButtonAvailabilitySnapshot]? = nil
+    var messageSurfaces: [MessageSurfaceSnapshot]? = nil
 }
 struct ScriptBatchReport: Encodable {
     struct SaveInventoryIssue: Encodable {
@@ -809,6 +858,8 @@ struct HeadlessResourceReceipts: Decodable {
             var researchMutedTimeScale = false
             var researchAudioRate: Int?
             var inspectUnrenderedBars = false
+            var inspectButtonAvailability = false
+            var inspectMessageSurfaces = false
             var researchBarScenePreview = false
             var researchBarSceneControl = false
             var directSoundCount: Int32?
@@ -837,6 +888,11 @@ struct HeadlessResourceReceipts: Decodable {
             var messageClicks = 0
             var buttonIndex: Int32?
             var buttonArray: String?
+            var systemTaskButtonArray: String?
+            var systemTaskButtonIndex: Int32?
+            var systemTaskButtonPointer: (x: Int32, y: Int32)?
+            var systemTaskClickPointer: (x: Int32, y: Int32)?
+            var systemTaskMovePointer: (x: Int32, y: Int32)?
             var subsequentButtons: [(array: String, index: Int32)] = []
             var researchStopAfterSubsequentButtonEvents: Int?
             var researchBarBeforeSubsequentButtons = false
@@ -849,6 +905,7 @@ struct HeadlessResourceReceipts: Decodable {
             var researchBarObjectUpdates: Int32?
             var researchBarVisualTicks: Int32?
             var storyChoices: [Int32] = []
+            var postMenuStoryChoices: [Int32] = []
             var pointer: (x: Int32, y: Int32)?
             var initialPointerSample: (x: Int32, y: Int32)?
             var compactSavedReplay = false
@@ -877,6 +934,8 @@ struct HeadlessResourceReceipts: Decodable {
             while i < args.count {
                 if args[i] == "--research-bar-before-subsequent-buttons" { researchBarBeforeSubsequentButtons = true; i += 1; continue }
                 if args[i] == "--inspect-unrendered-bars" { inspectUnrenderedBars = true; i += 1; continue }
+                if args[i] == "--inspect-button-availability" { inspectButtonAvailability = true; i += 1; continue }
+                if args[i] == "--inspect-message-surfaces" { inspectMessageSurfaces = true; i += 1; continue }
                 if args[i] == "--research-bar-scene-preview" { researchBarScenePreview = true; i += 1; continue }
                 if args[i] == "--research-bar-scene-control" { researchBarSceneControl = true; i += 1; continue }
                 if args[i] == "--inspect-label-history" { inspectLabelHistory = true; i += 1; continue }
@@ -1126,8 +1185,13 @@ struct HeadlessResourceReceipts: Decodable {
                         throw ResourceError.rejected("invalid_story_choice")
                     }
                     storyChoices.append(index)
+                case "--post-menu-story-choice":
+                    guard postMenuStoryChoices.count < 16, let index = Int32(args[i+1]), (0..<6).contains(index) else {
+                        throw ResourceError.rejected("invalid_post_menu_story_choice")
+                    }
+                    postMenuStoryChoices.append(index)
                 case "--title-menu-target":
-                    guard titleMenuTarget == nil, ["album", "memory", "sound"].contains(args[i+1]) else {
+                    guard titleMenuTarget == nil, ["album", "memory", "sound", "config"].contains(args[i+1]) else {
                         throw ResourceError.rejected("invalid_title_menu_target")
                     }
                     titleMenuTarget = args[i+1]
@@ -1360,6 +1424,38 @@ struct HeadlessResourceReceipts: Decodable {
                 case "--load-task-capture":
                     guard loadTaskCapturePath == nil else { throw ResourceError.rejected("duplicate_load_task_capture") }
                     loadTaskCapturePath = args[i+1]
+                case "--system-task-button-array":
+                    guard systemTaskButtonArray == nil else { throw ResourceError.rejected("duplicate_system_task_button_array") }
+                    systemTaskButtonArray = args[i+1]
+                case "--system-task-button-index":
+                    guard systemTaskButtonIndex == nil, let index = Int32(args[i+1]), (0...128).contains(index) else {
+                        throw ResourceError.rejected("invalid_system_task_button_index")
+                    }
+                    systemTaskButtonIndex = index
+                case "--system-task-pointer":
+                    guard systemTaskButtonPointer == nil else { throw ResourceError.rejected("duplicate_system_task_pointer") }
+                    let fields = args[i+1].split(separator: ",", omittingEmptySubsequences: false)
+                    guard fields.count == 2, let x = Int32(fields[0]), let y = Int32(fields[1]),
+                          (0..<1280).contains(x), (0..<720).contains(y) else {
+                        throw ResourceError.rejected("invalid_system_task_pointer")
+                    }
+                    systemTaskButtonPointer = (x, y)
+                case "--system-task-click-pointer":
+                    guard systemTaskClickPointer == nil else { throw ResourceError.rejected("duplicate_system_task_click_pointer") }
+                    let fields = args[i+1].split(separator: ",", omittingEmptySubsequences: false)
+                    guard fields.count == 2, let x = Int32(fields[0]), let y = Int32(fields[1]),
+                          (0..<1280).contains(x), (0..<720).contains(y) else {
+                        throw ResourceError.rejected("invalid_system_task_click_pointer")
+                    }
+                    systemTaskClickPointer = (x, y)
+                case "--system-task-pointer-move":
+                    guard systemTaskMovePointer == nil else { throw ResourceError.rejected("duplicate_system_task_pointer_move") }
+                    let fields = args[i+1].split(separator: ",", omittingEmptySubsequences: false)
+                    guard fields.count == 2, let x = Int32(fields[0]), let y = Int32(fields[1]),
+                          (0..<1280).contains(x), (0..<720).contains(y) else {
+                        throw ResourceError.rejected("invalid_system_task_pointer_move")
+                    }
+                    systemTaskMovePointer = (x, y)
                 case "--save-display-surface":
                     let fields = args[i+1].split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
                     guard fields.count == 2,
@@ -1668,6 +1764,10 @@ struct HeadlessResourceReceipts: Decodable {
             guard !requireRouteReturn || ((startAfterLoadEscape || startFromTitle) && !storyChoices.isEmpty) else {
                 throw ResourceError.rejected("route_return_requires_restart_and_choices")
             }
+            guard postMenuStoryChoices.isEmpty ||
+                  (execute && requireRouteReturn && titleMenuTarget == "memory" && !subsequentButtons.isEmpty) else {
+                throw ResourceError.rejected("post_menu_story_choices_require_memory_route_input")
+            }
             guard loadTaskPages.isEmpty || inspectLoadTask else {
                 throw ResourceError.rejected("page_requires_load_task")
             }
@@ -1675,6 +1775,21 @@ struct HeadlessResourceReceipts: Decodable {
                 throw ResourceError.rejected("dialogue_log_navigation_requires_story_log")
             }
             guard (loadTaskCapturePath == nil && loadTaskTicks == nil && loadThumbnailBackground == nil) || inspectLoadTask else { throw ResourceError.rejected("capture_requires_load_task") }
+            let systemTaskButtonParts = [systemTaskButtonArray != nil, systemTaskButtonIndex != nil,
+                                         systemTaskButtonPointer != nil]
+            guard systemTaskButtonParts.allSatisfy({ $0 }) || systemTaskButtonParts.allSatisfy({ !$0 }),
+                  systemTaskButtonArray.map({ !$0.isEmpty && $0.utf8.count <= 64 &&
+                      $0.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                                          (48...57).contains($0) || $0 == 95 }) }) ?? true,
+                  systemTaskButtonArray == nil || inspectLoadTask else {
+                throw ResourceError.rejected("system_task_button_requires_inspected_task_and_complete_input")
+            }
+            guard systemTaskClickPointer == nil || (inspectLoadTask && !systemTaskButtonParts.contains(true)) else {
+                throw ResourceError.rejected("system_task_click_pointer_requires_unbound_inspected_input")
+            }
+            guard systemTaskMovePointer == nil || (inspectLoadTask && !systemTaskButtonParts.contains(true) && systemTaskClickPointer == nil) else {
+                throw ResourceError.rejected("system_task_pointer_move_requires_unbound_inspected_input")
+            }
             guard !inspectLoadTask || execute else { throw ResourceError.rejected("load_task_requires_execution") }
             guard scenePreviewBackground == nil || execute else {
                 throw ResourceError.rejected("scene_preview_requires_execution")
@@ -2074,7 +2189,7 @@ struct HeadlessResourceReceipts: Decodable {
             let imageRecipe = try imageRecipePath.map { path in
                 let url = URL(fileURLWithPath: path)
                 let directory = try SafeDirectory(url.deletingLastPathComponent())
-                return try JSONDecoder().decode(ScriptImageRecipe.self,from: directory.read(url.lastPathComponent, limit: 1024 * 1024))
+                return try JSONDecoder().decode(ScriptImageRecipe.self,from: directory.read(url.lastPathComponent, limit: 4 * 1024 * 1024))
             } ?? ScriptImageRecipe()
             guard movieToolsPath == nil || execute else { throw ResourceError.rejected("movie_tools_require_execution") }
             var movieHost = movieToolsPath.map {
@@ -2176,9 +2291,16 @@ struct HeadlessResourceReceipts: Decodable {
                   !startAfterLoadEscape) else {
                 throw ResourceError.rejected("start_from_title_requires_single_direct_replay")
             }
+            let directConfigTaskInspection = titleMenuTarget == "config" && inspectLoadTask &&
+                storyChoices.isEmpty && !startFromTitle && !openTitleLoad
+            let directMemoryProfileReplay = titleMenuTarget == "memory" && !requireRouteReturn &&
+                !startFromTitle && source == "data0.pack/startup.s" && dispatchStop && pointer != nil &&
+                saveDirectoryPath != nil && researchSystemFile != nil && researchSystemExecutable != nil &&
+                researchSystemOutput == nil
             guard titleMenuTarget == nil || (execute && source != nil && items.count == 1 && dispatchStop &&
                   !startFromTitle && buttonIndex == nil && researchSlotDonor == nil &&
-                  (requireRouteReturn || ((!inspectLoadTask || inspectDialogueLogInGallery) && (pointer == nil || syntheticBarPointerInput) &&
+                  (requireRouteReturn || directConfigTaskInspection || directMemoryProfileReplay ||
+                   ((!inspectLoadTask || inspectDialogueLogInGallery) && (pointer == nil || syntheticBarPointerInput) &&
                       (storyChoices.isEmpty || titleMenuTarget == "memory")))) else {
                 throw ResourceError.rejected("title_menu_target_requires_single_direct_replay")
             }
@@ -2293,6 +2415,8 @@ struct HeadlessResourceReceipts: Decodable {
                     let document = try ScriptDocument(data: data,relativePath: item.source_file)
                     let lexical = ScriptLexicalSummary(document)
                     var result: ScriptMachineSummary?
+                    var buttonAvailability: [ResearchButtonAvailabilitySnapshot]?
+                    var messageSurfaces: [ScriptRunReport.MessageSurfaceSnapshot]?
                     var candidates: [ScriptModuleReference]?
                     var replayBudget: HeadlessReplayBudget?
                     var loadTask: HeadlessLoadTask?
@@ -2397,6 +2521,7 @@ struct HeadlessResourceReceipts: Decodable {
                         var hostIterations = 0
                         var hostExitReason: String?
                         var choiceCursor = 0
+                        var postMenuStoryChoiceCursor = 0
                         var openedTitleLoad = false
                         var windowSaveDispatched = false
                         var windowLoadDispatched = false
@@ -2628,6 +2753,7 @@ struct HeadlessResourceReceipts: Decodable {
                         var hostContinuationStart: Int?
                         var hostContinuationVisualTicks: Int64?
                         var researchTimedStopAudioHandoffBridges = 0
+                        var runHostDiagnosticStage = "not_started"
                         func setHostContinuationStart(preservingAudioHandoff: Bool = false) {
                             let trace = machine.traces
                             let zero = trace.last(where: { $0.action == "engine_field_98_write_candidate" })
@@ -2652,6 +2778,7 @@ struct HeadlessResourceReceipts: Decodable {
                         }
                         func runHost(stopAtRestoredWait: Bool = false) throws {
                             while hostIterations < maximumHostIterations {
+                                runHostDiagnosticStage = "iteration_\(machine.phase.rawValue)"
                                 if let limit = researchStopAfterSubsequentButtonEvents,
                                    subsequentButtonCursor >= limit, machine.phase == .waitingForEvent {
                                     researchStopAfterSubsequentButtonReached = true
@@ -3141,7 +3268,10 @@ struct HeadlessResourceReceipts: Decodable {
                                         throw ResourceError.rejected("sound_position_observation_unavailable")
                                     }
                                     try machine.acknowledgeSoundPosition(position, for: request)
-                                } else if try machine.dispatchDueTimer() {
+                                } else if try {
+                                    runHostDiagnosticStage = "dispatch_due_timer"
+                                    return try machine.dispatchDueTimer()
+                                }() {
                                     // The callback runs before further host input or time advancement.
                                 } else if let request = machine.moviePlaybackRequest, let movieHost {
                                     try machine.acknowledgeMoviePlayback(durationTicks: movieHost.decode(request))
@@ -4943,24 +5073,42 @@ struct HeadlessResourceReceipts: Decodable {
                                         let receipt = "story_choice_available=\(choiceCursor) indices=\(available)\n"
                                         FileHandle.standardError.write(Data(receipt.utf8))
                                     }
-                                    guard choiceCursor < storyChoices.count else { break }
-                                    let choice = storyChoices[choiceCursor]
-                                    try machine.dispatchStoryChoice(choice)
-                                    let receipt = "story_choice=\(choiceCursor) index=\(choice)\n"
-                                    FileHandle.standardError.write(Data(receipt.utf8))
-                                    choiceCursor += 1
-                                } else if let target = titleMenuTarget, titleMenuActions.count < 2,
-                                          (!requireRouteReturn || routeTitleReachedBeforeMenu),
-                                          !machine.titleButtons.isEmpty {
-                                    let requested = titleMenuActions.isEmpty ? "@@!extra" : "@@!\(target)mode"
-                                    let matches = machine.titleButtons.filter { machine.titleButtonTarget($0.key) == requested }
-                                    guard matches.count == 1, let button = matches.first,
-                                          let layer = machine.staticImageLayers.first(where: { $0.id == button.key }) else {
-                                        titleMenuIssue = "title_menu_target_unavailable: \(requested)"
+                                    let choice: Int32
+                                    let receipt: String
+                                    if choiceCursor < storyChoices.count {
+                                        choice = storyChoices[choiceCursor]
+                                        receipt = "story_choice=\(choiceCursor) index=\(choice)\n"
+                                        choiceCursor += 1
+                                    } else if titleMenuTarget == "memory", titleMenuActions.count == 2,
+                                              postMenuStoryChoiceCursor < postMenuStoryChoices.count {
+                                        choice = postMenuStoryChoices[postMenuStoryChoiceCursor]
+                                        receipt = "post_menu_story_choice=\(postMenuStoryChoiceCursor) index=\(choice)\n"
+                                        postMenuStoryChoiceCursor += 1
+                                    } else {
                                         break
                                     }
-                                    try machine.dispatchStopCallback(pointer: (layer.x, layer.y), buttonIndex: button.value, click: true)
-                                    titleMenuActions.append(requested)
+                                    try machine.dispatchStoryChoice(choice)
+                                    FileHandle.standardError.write(Data(receipt.utf8))
+                                } else if let target = titleMenuTarget,
+                                          titleMenuActions.count < (target == "config" ? 1 : 2),
+                                          (!requireRouteReturn || routeTitleReachedBeforeMenu) {
+                                    if target == "config" {
+                                        // Fixed data8 title configuration control: Button[3] at (1130,370).
+                                        // The core validates its enabled/lock/target state before dispatch.
+                                        try machine.dispatchStopCallback(pointer: (1130, 370), buttonIndex: 3,
+                                                                         buttonArray: "Button", click: true)
+                                        titleMenuActions.append("@@!Config")
+                                    } else {
+                                        let requested = titleMenuActions.isEmpty ? "@@!extra" : "@@!\(target)mode"
+                                        let matches = machine.titleButtons.filter { machine.titleButtonTarget($0.key) == requested }
+                                        guard matches.count == 1, let button = matches.first,
+                                              let layer = machine.staticImageLayers.first(where: { $0.id == button.key }) else {
+                                            titleMenuIssue = "title_menu_target_unavailable: \(requested)"
+                                            break
+                                        }
+                                        try machine.dispatchStopCallback(pointer: (layer.x, layer.y), buttonIndex: button.value, click: true)
+                                        titleMenuActions.append(requested)
+                                    }
                                     pendingDispatch = false
                                     pendingScopedDispatch = false
                                 } else if titleQuitResponse != nil, !titleQuitDispatched, machine.canStartFromTitle {
@@ -4981,6 +5129,9 @@ struct HeadlessResourceReceipts: Decodable {
                                     try machine.dispatchStopCallback(pointer: (layer.x, layer.y), buttonIndex: index, click: true)
                                     startedFromTitle = true
                                     routeStartedForMenu = requireRouteReturn
+                                } else if titleMenuTarget == "config", titleMenuActions.count == 1,
+                                          routeTitleReachedBeforeMenu, machine.canStartFromTitle {
+                                    break
                                 } else if openTitleLoad, !openedTitleLoad, !machine.titleButtons.isEmpty {
                                     let target = openTitleQuickLoad ? "@@!quickload" : "@@!load"
                                     let matches = machine.titleButtons.filter { machine.titleButtonTarget($0.key) == target }
@@ -5045,10 +5196,23 @@ struct HeadlessResourceReceipts: Decodable {
                                             researchZeroEventWaitLocation != nil && researchZeroEventCallbackLocation != nil &&
                                             machine.playbackStatus.currentLocation == researchZeroEventWaitLocation &&
                                             machine.researchStopCallbackLocation == researchZeroEventCallbackLocation)),
+                                          (titleMenuTarget != "memory" || subsequentButtonCursor == 0 ||
+                                            (machine.playbackStatus.currentLocation?.sourceFile == "data8.pack/script/memorymode/main.s" &&
+                                             machine.playbackStatus.currentLocation?.lineNumber == 16)),
                                           titleMenuTarget == nil || titleMenuActions.count == 2 {
                                     let next = subsequentButtons[subsequentButtonCursor]
                                     let site = machine.playbackStatus.currentLocation
-                                    try machine.dispatchStopCallback(pointer: pointer, buttonIndex: next.index, buttonArray: next.array)
+                                    do {
+                                        try machine.dispatchStopCallback(pointer: pointer, buttonIndex: next.index, buttonArray: next.array)
+                                    } catch {
+                                        if let resourceError = error as? ResourceError,
+                                           case .unboundScalarNameSHA256(let digest) = resourceError {
+                                            let location = machine.playbackStatus.currentLocation
+                                            let receipt = "subsequent_button_unbound_scalar=\(digest) array=\(next.array) index=\(next.index) cursor=\(subsequentButtonCursor) steps=\(machine.playbackStatus.steps) call_depth=\(machine.playbackStatus.callDepth) source=\(location?.sourceFile ?? "-") line=\(location?.lineNumber ?? 0) offset=\(location?.byteOffset ?? 0)\n"
+                                            FileHandle.standardError.write(Data(receipt.utf8))
+                                        }
+                                        throw error
+                                    }
                                     if researchZeroEventCallback, let site { researchSubsequentButtonSites.append(site) }
                                     subsequentButtonCursor += 1
                                 } else if machine.phase == .waitingForEvent, let event = syntheticBarEvent, !syntheticBarEventConsumed {
@@ -5892,6 +6056,11 @@ struct HeadlessResourceReceipts: Decodable {
                             try runSystemTaskThroughCapture(&task, settleAfterCapture:
                                 (researchWindowQuickSave || dispatchQuickSave) ? loadTaskControlSettleMilliseconds : nil)
                             var taskTicks = loadTaskTicks ?? 0
+                            var explicitSystemTaskButtonInput: HeadlessLoadTask.ExplicitButtonInput?
+                            var explicitSystemTaskPointerClick: [Int32]?
+                            var explicitSystemTaskPointerMove: [Int32]?
+                            var didReportSystemTaskButtonCandidates = false
+                            var adoptionStepFailure: HeadlessLoadTask.AdoptionStepFailure?
                             var escaped = false
                             var verifiedPages: [Int32] = []
                             var dispatchedLogInputs: [String] = []
@@ -5918,6 +6087,39 @@ struct HeadlessResourceReceipts: Decodable {
                             var answeredConfirmation = false
                             for _ in 0..<1024 {
                                 guard captureIssue == nil else { break }
+                                if explicitSystemTaskPointerClick == nil, let pointer = systemTaskClickPointer,
+                                   task.phase == .waitingForEvent {
+                                    try task.dispatchStopCallback(pointer: pointer, click: true)
+                                    explicitSystemTaskPointerClick = [pointer.x, pointer.y]
+                                    try runSystemTaskThroughCapture(&task)
+                                    continue
+                                }
+                                if explicitSystemTaskPointerMove == nil, let pointer = systemTaskMovePointer,
+                                   task.phase == .waitingForEvent {
+                                    try task.dispatchStopCallback(pointer: pointer, click: false)
+                                    explicitSystemTaskPointerMove = [pointer.x, pointer.y]
+                                    try runSystemTaskThroughCapture(&task)
+                                    continue
+                                }
+                                if explicitSystemTaskButtonInput == nil, let array = systemTaskButtonArray,
+                                   let index = systemTaskButtonIndex, let pointer = systemTaskButtonPointer,
+                                   task.phase == .waitingForEvent {
+                                    if !didReportSystemTaskButtonCandidates {
+                                        let candidates = task.stopCallbackButtons.sorted { $0.key < $1.key }
+                                        let visible = candidates.prefix(64).map { handle, target in
+                                            "\(handle):\(target.array)[\(target.index)]"
+                                        }.joined(separator: ";")
+                                        FileHandle.standardError.write(Data(
+                                            "system_task_button_candidates_count=\(candidates.count) values=\(visible) omitted=\(max(0, candidates.count - 64))\n".utf8))
+                                        didReportSystemTaskButtonCandidates = true
+                                    }
+                                    try task.dispatchStopCallback(pointer: pointer, buttonIndex: index,
+                                                                  buttonArray: array, click: true)
+                                    explicitSystemTaskButtonInput = .init(array: array, index: index,
+                                                                          pointer: [pointer.x, pointer.y])
+                                    try runSystemTaskThroughCapture(&task)
+                                    continue
+                                }
                                 if task.isWaitingInDialogueLog {
                                     if let endpoint = task.ticksUntilPlacementEndpoint, endpoint > 0 {
                                         let delta = min(taskTicks, endpoint)
@@ -6068,6 +6270,10 @@ struct HeadlessResourceReceipts: Decodable {
                                 }
                             }
                             var report = HeadlessLoadTask(task, suppliedCaptureSHA256: captures.last?.imageSHA256)
+                            report.explicitButtonInput = explicitSystemTaskButtonInput
+                            report.explicitPointerClick = explicitSystemTaskPointerClick
+                            report.explicitPointerMove = explicitSystemTaskPointerMove
+                            report.adoptionStepFailure = adoptionStepFailure
                             report.recoverySavedSlotSHA256 = recoveryPublicationSHA256()
                             report.capturedSceneSHA256 = captures.last?.canvasSHA256
                             report.captures = captures.isEmpty ? nil : captures
@@ -6151,6 +6357,7 @@ struct HeadlessResourceReceipts: Decodable {
                                 let suspendedHostIssue = researchHostIssue
                                 let suspendedHostExitReason = hostExitReason
                                 var adoptionCommitted = false
+                                var adoptionStage = "adopt_candidate"
                                 let suspendedInputs = (budget, pendingDispatch, pendingScopedDispatch,
                                                        pendingMessageClicks, hostIterations, choiceCursor,
                                                        openedTitleLoad, lastRouteProgressSteps)
@@ -6173,6 +6380,7 @@ struct HeadlessResourceReceipts: Decodable {
                                         : try machine.adoptExperimentalSaveCandidate(from: task, directBufferBytes: directBufferBytes)
                                     // Probe the loaded container before the next selection can replace its record.
                                     if researchRestoreSelectionCheckpoint, taskIndex == 0, audio.gaps.isEmpty {
+                                        adoptionStage = "restore_selection_checkpoint"
                                         let checkpoint = try machine.stageResearchSelectionCheckpointRestore()
                                         report.selectionCheckpointFound = checkpoint != nil
                                         if let checkpoint {
@@ -6194,6 +6402,7 @@ struct HeadlessResourceReceipts: Decodable {
                                     report.experimentalAdoptionScheduledStreams = audio.scheduledStreams
                                     report.experimentalAdoptionScheduledDirectSounds = audio.scheduledDirectSounds
                                     report.experimentalAdoptionAudioGaps = audio.gaps
+                                    adoptionStage = "prepare_restored_playback"
                                     try prepareRestoredPlayback(audio, replacing: suspendedAudio)
                                     report.systemDataWritebackIssue = machine.synchronizeSystemDataAfterRestore(from: suspendedMachine)
                                     adoptionCommitted = true
@@ -6204,14 +6413,17 @@ struct HeadlessResourceReceipts: Decodable {
                                     if linkedLogJump, let clicks = researchDialogueLogResumeClicks {
                                         pendingMessageClicks = clicks
                                     }
+                                    adoptionStage = "run_host"
                                     try runHost()
                                     if let researchHostIssue {
+                                        adoptionStage = "run_host_issue:\(researchHostIssue)"
                                         throw ResourceError.rejected(researchHostIssue)
                                     }
                                     guard machine.phase != .stopped else {
                                         throw ResourceError.rejected("save_adopted_execution_stopped:\(machine.stopReason ?? "unknown")")
                                     }
                                     report.experimentalAdoption = machine.summary
+                                    adoptionStage = "post_run_host"
                                     if linkedLogJump {
                                         report.resumedDialogueSHA256 = try JSONEncoder().encode(machine.committedMessageText).sha256Hex
                                         if let clicks = researchDialogueLogResumeClicks {
@@ -6312,10 +6524,18 @@ struct HeadlessResourceReceipts: Decodable {
                                         followupSystemTask = followupReport
                                     }
                                 } catch {
+                                    report.adoptionFailureStage = adoptionStage == "run_host"
+                                        ? "run_host:\(runHostDiagnosticStage)" : adoptionStage
                                     let failedPlayback = machine.playbackStatus
                                     report.experimentalAdoptionFailureLocation = failedPlayback.currentLocation
                                     report.experimentalAdoptionFailureCallDepth = failedPlayback.callDepth
                                     report.experimentalAdoptionFailureScope = machine.experimentalScopeSnapshot
+                                    if let failure = machine.scriptStepFailure {
+                                        adoptionStepFailure = .init(location: failure.location,
+                                            programSourceFile: failure.programSourceFile,
+                                            programSourceSHA256: failure.programSourceSHA256,
+                                            programCounter: failure.programCounter, reason: failure.reason)
+                                    }
                                     let adoptionIssue = String(describing: error)
                                     if adoptionIssue == "saved_execution_candidate_unavailable",
                                        let boundaryIssue = task.saveResumeBoundary?.isolatedCallFrameIssue {
@@ -6514,6 +6734,9 @@ struct HeadlessResourceReceipts: Decodable {
                             maximumHostIterations: maximumHostIterations,
                             remainingMessageClicks: pendingMessageClicks, remainingTicks: budget,
                             consumedStoryChoices: choiceCursor, remainingStoryChoices: storyChoices.count - choiceCursor,
+                            consumedPostMenuStoryChoices: postMenuStoryChoices.isEmpty ? nil : postMenuStoryChoiceCursor,
+                            remainingPostMenuStoryChoices: postMenuStoryChoices.isEmpty ? nil :
+                                postMenuStoryChoices.count - postMenuStoryChoiceCursor,
                             routeTitleReady: requireRouteReturn ? (machine.phase == .waitingForEvent && machine.canStartFromTitle) : nil,
                             routeAwaitingChoice: requireRouteReturn ? machine.isWaitingForStoryChoice : nil,
                             liveAudio: observeLiveAudio ? .init(status: observedAudioIssue == nil ? .inferred : .unsupported,
@@ -7201,6 +7424,8 @@ struct HeadlessResourceReceipts: Decodable {
                         if requireRouteReturn {
                             if choiceCursor != storyChoices.count {
                                 routeIssue = "route_choices_not_consumed"
+                            } else if postMenuStoryChoiceCursor != postMenuStoryChoices.count {
+                                routeIssue = "post_menu_story_choices_not_consumed"
                             } else if machine.isWaitingForStoryChoice {
                                 routeIssue = "route_additional_choice_required"
                             } else if titleMenuTarget != nil ? !routeTitleReachedBeforeMenu :
@@ -7211,10 +7436,14 @@ struct HeadlessResourceReceipts: Decodable {
                         if titleMenuTarget == "memory", !requireRouteReturn, choiceCursor != storyChoices.count {
                             routeIssue = "memory_story_choices_not_consumed"
                         }
+                        if titleMenuTarget == "memory", subsequentButtonCursor != subsequentButtons.count {
+                            routeIssue = routeIssue ?? "memory_subsequent_button_events_not_consumed"
+                        }
                         if startFromTitle && !openTitleLoad && !startedFromTitle {
                             routeIssue = "title_start_not_reached"
                         }
-                        if titleMenuTarget != nil && titleMenuActions.count != 2 {
+                        let expectedTitleMenuActions = titleMenuTarget == "config" ? 1 : 2
+                        if titleMenuTarget != nil && titleMenuActions.count != expectedTitleMenuActions {
                             routeIssue = titleMenuIssue ?? (machine.phase == .stopped ? machine.stopReason : nil) ??
                                 "title_menu_target_not_reached"
                         }
@@ -7236,6 +7465,48 @@ struct HeadlessResourceReceipts: Decodable {
                             FileHandle.standardError.write(Data("label_history_storage_shape=".utf8) + shape + Data([10]))
                         }
                         if machine.stopReason == "ambiguous_module_variants" { candidates = machine.pendingModuleCandidates }
+                        if inspectButtonAvailability {
+                            buttonAvailability = machine.researchButtonAvailabilitySnapshots
+                        }
+                        if inspectMessageSurfaces {
+                            messageSurfaces = machine.messageTextLayers.map { layer in
+                                let status = machine.messageSurfaceStatus(layer.id)
+                                let rasterSize: (width: Int, height: Int)? = {
+                                    guard let bounds = layer.canvasBounds, bounds.count == 4,
+                                          let width = Int(exactly: bounds[2] - bounds[0]),
+                                          let height = Int(exactly: bounds[3] - bounds[1]),
+                                          (1...4096).contains(width), (1...4096).contains(height) else { return nil }
+                                    return (width, height)
+                                }()
+                                let textPreview: ResourceImage? = rasterSize.flatMap { size in
+                                    try? ResourceImage.textPreview(layer, width: size.width, height: size.height)
+                                }
+                                let textPreviewFailure = rasterSize != nil && textPreview == nil
+                                    ? "core_text_preview_candidate_failed" : nil
+                                return ScriptRunReport.MessageSurfaceSnapshot(
+                                    id: layer.id,
+                                    dialogueWindowHidden: machine.isDialogueWindowHidden,
+                                    isVisible: layer.isVisible,
+                                    runCount: layer.runs.count,
+                                    hasNonWhitespaceText: layer.runs.contains { run in
+                                        run.text.contains { !$0.isWhitespace } ||
+                                            (run.ruby?.text.contains { !$0.isWhitespace } ?? false)
+                                    },
+                                    textSHA256: Data(layer.text.utf8).sha256Hex,
+                                    canvasBounds: layer.canvasBounds,
+                                    priority: layer.priority,
+                                    pendingOperations: status?.pending,
+                                    committedOperations: status?.committed,
+                                    hasTextBounds: status?.hasBounds,
+                                    unhandledDirectiveCount: layer.unhandledDirectives.count,
+                                    runs: layer.runs.map { run in
+                                        .init(fontName: run.fontName, width: run.width, height: run.height,
+                                             textUTF16Length: run.text.utf16.count, isRuby: run.ruby != nil)
+                                    },
+                                    coreTextPreviewNotes: textPreview?.notes,
+                                    coreTextPreviewFailure: textPreviewFailure)
+                            }
+                        }
                     }
                     guard try directory.read(item.source_file).sha256Hex == sha else { throw ResourceError.rejected("script_source_changed") }
                     let adoptedFromRestoreBoundary = loadTask?.experimentalAdoption != nil &&
@@ -7257,7 +7528,9 @@ struct HeadlessResourceReceipts: Decodable {
                         replayBudget: replayBudget,loadTask: loadTask,followupSystemTask: followupSystemTask,
                         saveResumeBoundary: saveResumeBoundary,
                         scenePreview: scenePreview, scenePreviewIssue: scenePreviewIssue,
-                        pendingMovieVolume: pendingMovieVolume))
+                        pendingMovieVolume: pendingMovieVolume,
+                        buttonAvailability: buttonAvailability,
+                        messageSurfaces: messageSurfaces))
                 } catch {
                     reports.append(ScriptRunReport(status: .unsupported,lexical: nil,machine: nil,
                         issue: String(describing: error),sourceFile: item.source_file,sourceSHA256: sha,moduleCandidates: nil,replayBudget: nil,loadTask: nil))

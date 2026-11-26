@@ -68,6 +68,136 @@ final class ModuleTests: XCTestCase {
             XCTAssertEqual(m.summary.moduleSnapshotCount,2)
         }
     }
+
+    func testSingleOperandSubResolvesOnlyAnUnambiguousActiveCallerLabel() throws {
+        try temporary { root in
+            let parent = try write(root, "root.s", #"""
+            @@!ParentHide
+            \cal,#hideCount=#hideCount+1
+            \ret
+            @@!Start
+            \gvar,int,#hideCount
+            \sub,@@!SceneSkipStart,"avg/avgsystem_sceneskip.s"
+            \wait,1
+            """#)
+            let child = try write(root, "avg/avgsystem_sceneskip.s", #"""
+            @@!SceneSkipStart
+            \sub,@@!ParentHide
+            \ret
+            """#, logical: "avg/avgsystem_sceneskip.s")
+            let catalog = try ScriptModuleCatalog(entries: [parent, child])
+            let directory = try SafeDirectory(root)
+            var machine = try ScriptMachine(
+                program: ScriptProgram(ScriptDocument(data: directory.read(parent.sourceFile),
+                                                       relativePath: parent.sourceFile)),
+                allowExperimental: true, entryLabel: "@@!Start",
+                repository: ScriptRepository(directory: directory, catalog: catalog))
+            try machine.run()
+            XCTAssertEqual(machine.phase, .waiting)
+            XCTAssertEqual(try machine.value(named: "#hideCount"), .integer(1))
+            XCTAssertTrue(machine.traces.contains { $0.action == "ancestor_module_call_candidate" })
+            XCTAssertEqual(machine.program.document.source.relativePath, "root.s")
+
+            let missingParent = try write(root, "missing-root.s", "\\sub,@@!Child,\"child.s\"\n\\wait,1")
+            let isolatedChild = try write(root, "child.s", "@@!Child\n\\sub,@@!CatalogOnly\n\\ret")
+            let catalogOnly = try write(root, "unrelated.s", "@@!CatalogOnly\n\\ret")
+            let missingCatalog = try ScriptModuleCatalog(entries: [missingParent, isolatedChild, catalogOnly])
+            var missing = try ScriptMachine(
+                program: ScriptProgram(ScriptDocument(data: directory.read(missingParent.sourceFile),
+                                                       relativePath: missingParent.sourceFile)),
+                allowExperimental: true,
+                repository: ScriptRepository(directory: directory, catalog: missingCatalog))
+            try missing.run()
+            XCTAssertEqual(missing.stopReason, "unresolved_same_file_target")
+
+            let ambiguousRoot = try write(root, "ambiguous-root.s", #"""
+            @@!SharedHide
+            \cal,#hideCount=#hideCount+1
+            \ret
+            @@!Start
+            \gvar,int,#hideCount
+            \sub,@@!Middle,"middle.s"
+            \wait,1
+            """#)
+            let middle = try write(root, "middle.s", #"""
+            @@!SharedHide
+            \cal,#hideCount=#hideCount+10
+            \ret
+            @@!Middle
+            \sub,@@!Child,"child.s"
+            \ret
+            """#, logical: "middle.s")
+            let ambiguousChild = try write(root, "child.s", "@@!Child\n\\sub,@@!SharedHide\n\\ret", logical: "child.s")
+            let ambiguousCatalog = try ScriptModuleCatalog(entries: [ambiguousRoot, middle, ambiguousChild])
+            var ambiguous = try ScriptMachine(
+                program: ScriptProgram(ScriptDocument(data: directory.read(ambiguousRoot.sourceFile),
+                                                       relativePath: ambiguousRoot.sourceFile)),
+                allowExperimental: true, entryLabel: "@@!Start",
+                repository: ScriptRepository(directory: directory, catalog: ambiguousCatalog))
+            try ambiguous.run()
+            XCTAssertEqual(ambiguous.stopReason, "active_caller_label_ambiguous")
+            XCTAssertEqual(try ambiguous.value(named: "#hideCount"), .integer(0))
+        }
+    }
+
+    func testStaticallyEmptyDebugCommandsAdvanceWithoutChangingState() throws {
+        try temporary { root in
+            let main = try write(root, "root.s", #"""
+            \gvar,int,#count
+            \dbrk
+            \ddlg,1
+            \dthm,1
+            \cal,#count=#count+1
+            \wait,1
+            """#)
+            let machine = try machine(root, [main])
+            XCTAssertEqual(machine.phase, .waiting)
+            XCTAssertEqual(try machine.value(named: "#count"), .integer(1))
+            XCTAssertTrue(machine.traces.contains { $0.action == "debug_break_noop_candidate" })
+            XCTAssertTrue(machine.traces.contains { $0.action == "debug_dialog_noop_candidate" })
+            XCTAssertTrue(machine.traces.contains { $0.action == "debug_theme_noop_candidate" })
+        }
+    }
+
+    func testVgetVsetCopyTypedScalarsAndListContents() throws {
+        try temporary { root in
+            let main = try write(root, "root.s", #"""
+            \gvar,int,#sourceValue
+            \gvar,int,#targetValue
+            \gvar,int,#publishedValue
+            \cal,#sourceValue=4
+            \vget,#targetValue,#sourceValue
+            \vset,#publishedValue,#targetValue+3
+            \gvar,list,SourceList
+            \gvar,list,BackupList
+            \gvar,list,PublishedList
+            \gvar,int,#backupCount
+            \gvar,int,#publishedCount
+            \scp,SourceList
+            \a,"first"
+            \vget,BackupList,SourceList
+            \scp,SourceList
+            \a,"second"
+            \scp,BackupList
+            \?c
+            \cal,#backupCount=ResultInt[0]
+            \vset,PublishedList,BackupList
+            \scp,PublishedList
+            \?c
+            \cal,#publishedCount=ResultInt[0]
+            \wait,1
+            """#)
+            let result = try machine(root, [main])
+            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(try result.value(named: "#targetValue"), .integer(4))
+            XCTAssertEqual(try result.value(named: "#publishedValue"), .integer(7))
+            XCTAssertEqual(try result.value(named: "#backupCount"), .integer(1))
+            XCTAssertEqual(try result.value(named: "#publishedCount"), .integer(1))
+            XCTAssertGreaterThanOrEqual(result.traces.filter { $0.action == "variable_get_candidate" }.count, 2)
+            XCTAssertGreaterThanOrEqual(result.traces.filter { $0.action == "variable_set_candidate" }.count, 2)
+        }
+    }
+
     func testDifferentVariantsStopBeforeCallingAndRequireAnExplicitSelection() throws {
         try temporary { root in
             let main = try write(root,"root.s","\\gvar,int,#sum\n\\sub,@@Work,\"work.s\"")
@@ -81,6 +211,28 @@ final class ModuleTests: XCTestCase {
                 XCTAssertEqual(run.phase,.finished); XCTAssertEqual(try run.value(named: "#sum"),.integer(Int32(value)))
             }
         }
+    }
+    func testData8ResearchReplaySelectionRequiresCompleteUniqueConflictCoverage() throws {
+        let data7 = ScriptModuleReference(logicalPath: "work.s", sourceFile: "data7.pack/work.s",
+                                          sourceSHA256: Data("seven".utf8).sha256Hex)
+        let data8 = ScriptModuleReference(logicalPath: "work.s", sourceFile: "data8.pack/work.s",
+                                          sourceSHA256: Data("eight".utf8).sha256Hex)
+        let unique = ScriptModuleReference(logicalPath: "unique.s", sourceFile: "data7.pack/unique.s",
+                                           sourceSHA256: Data("unique".utf8).sha256Hex)
+        var catalog = try ScriptModuleCatalog(entries: [data7, data8, unique])
+        try catalog.selectData8CandidatesForResearchReplay(expectedConflictCount: 1)
+        XCTAssertEqual(try catalog.resolve("work.s").sourceFile, data8.sourceFile)
+        XCTAssertEqual(try catalog.resolve("unique.s").sourceFile, unique.sourceFile)
+
+        var incomplete = try ScriptModuleCatalog(entries: [data7, data8, unique])
+        XCTAssertThrowsError(try incomplete.selectData8CandidatesForResearchReplay(expectedConflictCount: 2))
+
+        let other = ScriptModuleReference(logicalPath: "other.s", sourceFile: "data7.pack/other.s",
+                                          sourceSHA256: Data("other-seven".utf8).sha256Hex)
+        let local = ScriptModuleReference(logicalPath: "other.s", sourceFile: "local-cn.pack/other.s",
+                                          sourceSHA256: Data("other-local".utf8).sha256Hex)
+        var noUniqueData8 = try ScriptModuleCatalog(entries: [other, local])
+        XCTAssertThrowsError(try noUniqueData8.selectData8CandidatesForResearchReplay(expectedConflictCount: 1))
     }
     func testIdenticalAliasesResolveDeterministicallyWithoutMountPriority() throws {
         let text = Data("owned".utf8).sha256Hex

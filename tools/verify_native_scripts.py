@@ -298,9 +298,18 @@ def validate_trace(machine,data,relative,document,source_lookup=None, allow_trac
             try:prefix=source[bom:a].decode(codec) if a>=bom else ''
             except UnicodeError:raise ProbeError('native_trace_partial_scalar_reference')
             if ref['lineNumber']!=len(re.findall(r'\r\n|\r|\n',prefix))+1:raise ProbeError('native_trace_resource_line_number')
-    if machine.get('phase')=='stopped' and trace and trace[-1]['action']=='stop' and (
-        trace[-1]['location']!=machine.get('currentLocation') or trace[-1].get('reason')!=machine.get('stopReason')):
-        raise ProbeError('native_stop_was_advanced_past')
+    if machine.get('phase')=='stopped' and trace and trace[-1]['action']=='stop':
+        trace_reason=trace[-1].get('reason')
+        stop_reason=machine.get('stopReason')
+        redacted_script_error = (
+            trace_reason=='script_error' and isinstance(stop_reason,str) and
+            stop_reason.startswith('script_error: ') and
+            len(stop_reason.encode('utf-8'))<=8_206 and
+            bool(stop_reason[len('script_error: '):])
+        )
+        if (trace[-1]['location']!=machine.get('currentLocation') or
+                (trace_reason!=stop_reason and not redacted_script_error)):
+            raise ProbeError('native_stop_was_advanced_past')
     return len(references)
 
 

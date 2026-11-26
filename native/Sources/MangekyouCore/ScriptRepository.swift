@@ -174,6 +174,29 @@ public struct ScriptModuleCatalog: Sendable {
         selections[try Self.key(reference.logicalPath)] = Data(reference.sourceFile.utf8)
     }
 
+    /// Apply the scoped Mac replay policy recorded in its manifest. This is a
+    /// candidate source selection for this catalog only; it is not PACK mount
+    /// precedence or an original-engine equivalence claim.
+    public mutating func selectData8CandidatesForResearchReplay(expectedConflictCount: Int) throws {
+        guard (0...2000).contains(expectedConflictCount) else {
+            throw ResourceError.rejected("data8_replay_conflict_count_outside_profile")
+        }
+        var conflictCount = 0
+        for logical in Set(entries.map(\.logicalPath)).sorted() {
+            let variants = try variants(for: logical)
+            guard Set(variants.map(\.sourceSHA256)).count > 1 else { continue }
+            conflictCount += 1
+            let data8 = variants.filter { $0.sourceFile.lowercased().hasPrefix("data8.pack/") }
+            guard data8.count == 1 else {
+                throw ResourceError.rejected("data8_replay_conflict_candidate_not_unique")
+            }
+            try select(sourceFile: data8[0].sourceFile)
+        }
+        guard conflictCount == expectedConflictCount else {
+            throw ResourceError.rejected("data8_replay_conflict_count_mismatch")
+        }
+    }
+
     public func resolve(_ logical: String) throws -> ScriptModuleReference {
         let variants = try variants(for: logical), key = try Self.key(logical)
         guard !variants.isEmpty else { throw ResourceError.rejected("module_not_in_catalog") }
@@ -202,6 +225,8 @@ public struct ScriptRepository: Sendable {
     private var dataCache: [Data: Data] = [:]
     private var suppliedResources: [Data: ScriptModuleReference] = [:]
     private let supplyResource: (@Sendable (String) throws -> ScriptModuleReference)?
+    private let materializePinnedResource: (@Sendable (ScriptModuleReference) throws -> Void)?
+    package private(set) var resourceProviderWait: Duration = .zero
     public private(set) var snapshotBytes = 0
     public var loadedModuleCount: Int { cache.count }
     public var sourceSnapshotCount: Int { dataCache.count }
@@ -212,10 +237,19 @@ public struct ScriptRepository: Sendable {
     public init(directory: SafeDirectory, catalog: ScriptModuleCatalog, maximumModules: Int = 512,
                 maximumBytes: Int = 128*1024*1024,
                 supplyResource: (@Sendable (String) throws -> ScriptModuleReference)? = nil) throws {
+        try self.init(directory: directory, catalog: catalog, maximumModules: maximumModules,
+                      maximumBytes: maximumBytes, materializePinnedResource: nil, supplyResource: supplyResource)
+    }
+
+    package init(directory: SafeDirectory, catalog: ScriptModuleCatalog, maximumModules: Int = 512,
+                 maximumBytes: Int = 128*1024*1024,
+                 materializePinnedResource: (@Sendable (ScriptModuleReference) throws -> Void)?,
+                 supplyResource: (@Sendable (String) throws -> ScriptModuleReference)?) throws {
         guard (1...512).contains(maximumModules), (1...128*1024*1024).contains(maximumBytes)
         else { throw ResourceError.rejected("module_repository_limits") }
         self.directory = directory; self.catalog = catalog; self.maximumModules = maximumModules; self.maximumBytes = maximumBytes
         self.supplyResource = supplyResource
+        self.materializePinnedResource = materializePinnedResource
     }
 
     mutating func attachRoot(_ program: ScriptProgram) throws -> ScriptProgram {
@@ -264,7 +298,11 @@ public struct ScriptRepository: Sendable {
             entry = supplied
         } else if pendingVariants.isEmpty, try catalog.isIndexed(logical), let supplyResource {
             guard suppliedResources.count < 50_000 else { throw ResourceError.rejected("supplied_resource_count_limit") }
-            entry = try supplyResource(logical)
+            let started = ContinuousClock.now
+            do {
+                defer { resourceProviderWait += started.duration(to: .now) }
+                entry = try supplyResource(logical)
+            }
             guard try ScriptModuleCatalog.key(entry.logicalPath) == logicalKey,
                   catalog.reference(forPhysical: entry.sourceFile).map({ $0 == entry }) ?? true else {
                 throw ResourceError.rejected("supplied_resource_identity")
@@ -276,6 +314,14 @@ public struct ScriptRepository: Sendable {
         return entry
     }
 
+    private mutating func materializeIfPinned(_ reference: ScriptModuleReference) throws {
+        guard let materializePinnedResource,
+              catalog.reference(forPhysical: reference.sourceFile) == reference else { return }
+        let started = ContinuousClock.now
+        defer { resourceProviderWait += started.duration(to: .now) }
+        try materializePinnedResource(reference)
+    }
+
     public mutating func readResource(_ logical: String, byteLimit: Int = 32 * 1024 * 1024) throws -> (ScriptModuleReference, Data) {
         let entry = try resolveResource(logical)
         let logicalKey = try ScriptModuleCatalog.key(logical)
@@ -285,6 +331,7 @@ public struct ScriptRepository: Sendable {
             return (entry, data)
         }
         let foldedPath = asciiLower(entry.sourceFile)
+        try materializeIfPinned(entry)
         let data = try directory.read(entry.sourceFile, limit: min(byteLimit, foldedPath.hasSuffix(".b") ? 32*1024*1024 : 16*1024*1024))
         guard data.sha256Hex == entry.sourceSHA256 else { throw ResourceError.rejected("module_source_identity") }
         if pendingVariants.isEmpty { suppliedResources[logicalKey] = entry }
@@ -300,6 +347,7 @@ public struct ScriptRepository: Sendable {
 
     mutating func movieLocation(_ logical: String) throws -> (location: ScriptLocation, size: (Int32, Int32)) {
         let reference = try resolveResource(logical)
+        try materializeIfPinned(reference)
         let movie = try directory.withFile(reference.sourceFile) { fd, size in
             let digest = try SafeDirectory.movieSHA256(fd: fd, size: size)
             guard digest == reference.sourceSHA256 else {

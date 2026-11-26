@@ -590,12 +590,25 @@ extension SaveReaderCursor {
             let adjacent = location.sourceFile.utf8.elementsEqual(position.sourceFile.utf8) &&
                 location.sourceSHA256 == position.sourceSHA256 && location.lineNumber == position.lineNumber &&
                 location.byteOffset + location.byteLength == position.byteOffset
-            if !adjacent { return false }
-            if record.kind == .command && record.command.map(asciiLower) == "sub" { return true }
+            if adjacent, record.kind == .command && record.command.map(asciiLower) == "sub" { return true }
             guard record.kind == .lineTag, let tag = record.command,
                   let fields = lineTagExpansions[Data(asciiLower("^" + tag).utf8)], record.fields.count <= 16 else {
                 return false
             }
+            // An older Mac snow-scene slot stores the cursor inside this
+            // pinned selection line. The callee is checked when staging the
+            // saved call, so resume from the following selection-label tag.
+            let legacySnowSelection = block.rawState == 1 && block.rawValueAt3C == 15 &&
+                position.sourceSHA256 == "5ecaa130e406caa6f90a981a2e2152fce94edbba3350527b34d258d46be0767d" &&
+                position.lineNumber == 3161 && position.byteOffset == 25278 &&
+                location.sourceFile == position.sourceFile && location.sourceSHA256 == position.sourceSHA256 &&
+                location.lineNumber == position.lineNumber && location.byteOffset == 25248 &&
+                asciiLower(tag) == "select" && fields == ["\\sub", "@@!Avg_SelectExcute", ""] &&
+                records.indices.contains(index + 2) && records[index + 1].kind == .layout &&
+                records[index + 1].location.byteOffset == location.byteOffset + location.byteLength &&
+                records[index + 2].kind == .lineTag && records[index + 2].command.map(asciiLower) == "selectlabel" &&
+                records[index + 2].location.lineNumber == position.lineNumber + 1
+            guard adjacent || legacySnowSelection else { return false }
             let packed = fields.count >= 3 && fields[0] == "\\subp" && fields[2].isEmpty
             let ordinary = (2...3).contains(fields.count) && fields[0] == "\\sub" &&
                 ((fields.count == 3 && (fields[2].isEmpty || asciiLower(fields[2]) == "self")) ||

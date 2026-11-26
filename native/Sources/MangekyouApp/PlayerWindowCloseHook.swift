@@ -1,6 +1,7 @@
 import AppKit
 import CoreFoundation
 import SwiftUI
+import MangekyouCore
 
 @MainActor
 final class PlayerApplicationExit: NSObject, NSApplicationDelegate {
@@ -53,6 +54,8 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
     let probeClose: Bool
     let probeApplicationQuit: Bool
     let prepareClose: (Origin) -> Task<Void, Never>?
+    let displayConfigurationRequest: DisplayConfigurationHostRequest?
+    let displayConfigurationApplied: @MainActor @Sendable (UInt64, Int32?, Bool) -> Void
 
     func makeNSView(context: Context) -> WindowView {
         WindowView(frame: .zero)
@@ -64,6 +67,8 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
         view.prepareClose = prepareClose
         view.probeClose = probeClose
         view.probeApplicationQuit = probeApplicationQuit
+        view.displayConfigurationRequest = displayConfigurationRequest
+        view.displayConfigurationApplied = displayConfigurationApplied
         view.install()
     }
 
@@ -83,10 +88,15 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
         var prepareClose: ((Origin) -> Task<Void, Never>?)?
         var probeClose = false
         var probeApplicationQuit = false
+        var displayConfigurationRequest: DisplayConfigurationHostRequest?
+        var displayConfigurationApplied: (@MainActor @Sendable (UInt64, Int32?, Bool) -> Void)?
         private(set) var closeCleanup: Task<Void, Never>?
         private weak var attachedWindow: NSWindow?
         private weak var previousDelegate: (any NSWindowDelegate)?
         private var didProbe = false
+        private var appliedDisplayConfigurationRevision: UInt64?
+        private var pendingDisplayConfigurationRevision: UInt64?
+        private var pendingDisplayFullScreenValue: Int32?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -102,6 +112,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
                 attachedWindow = window
                 window.delegate = self
             }
+            applyDisplayConfigurationRequest()
             if (probeClose || probeApplicationQuit), !didProbe {
                 didProbe = true
                 Task { [weak self, weak window] in
@@ -129,6 +140,59 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
             previousDelegate = nil
             closeCleanup = nil
             didProbe = false
+            pendingDisplayConfigurationRevision = nil
+            pendingDisplayFullScreenValue = nil
+            appliedDisplayConfigurationRevision = nil
+        }
+
+        private func applyDisplayConfigurationRequest() {
+            guard let window, let request = displayConfigurationRequest else {
+                if displayConfigurationRequest == nil {
+                    appliedDisplayConfigurationRevision = nil
+                    pendingDisplayConfigurationRevision = nil
+                    pendingDisplayFullScreenValue = nil
+                }
+                return
+            }
+            let trace = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1"
+            if trace {
+                FileHandle.standardError.write(Data(
+                    "player_display_configuration_host_request=revision:\(request.revision) fullscreen:\(request.fullScreen.map(String.init) ?? "nil") interlace:\(request.interlace.map(String.init) ?? "nil") refresh:\(request.refreshRequested)\n".utf8))
+            }
+            guard appliedDisplayConfigurationRevision != request.revision,
+                  pendingDisplayConfigurationRevision != request.revision else { return }
+            if let fullScreen = request.fullScreen {
+                let target = fullScreen != 0
+                let isFullScreen = window.styleMask.contains(.fullScreen)
+                if isFullScreen != target {
+                    pendingDisplayConfigurationRevision = request.revision
+                    pendingDisplayFullScreenValue = fullScreen
+                    if trace {
+                        FileHandle.standardError.write(Data(
+                            "player_display_configuration_fullscreen_toggle=target:\(target) current:\(isFullScreen)\n".utf8))
+                    }
+                    window.toggleFullScreen(nil)
+                    return
+                }
+            }
+            window.displayIfNeeded()
+            appliedDisplayConfigurationRevision = request.revision
+            displayConfigurationApplied?(request.revision, request.fullScreen, true)
+        }
+
+        private func finishPendingDisplayConfigurationIfMatched(_ window: NSWindow) {
+            guard let revision = pendingDisplayConfigurationRevision,
+                  let target = pendingDisplayFullScreenValue,
+                  window.styleMask.contains(.fullScreen) == (target != 0) else { return }
+            window.displayIfNeeded()
+            pendingDisplayConfigurationRevision = nil
+            pendingDisplayFullScreenValue = nil
+            appliedDisplayConfigurationRevision = revision
+            if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+                FileHandle.standardError.write(Data(
+                    "player_window_fullscreen_transition_observed=revision:\(revision) fullscreen:\(target != 0)\n".utf8))
+            }
+            displayConfigurationApplied?(revision, target, true)
         }
 
         override nonisolated func responds(to selector: Selector!) -> Bool {
@@ -166,6 +230,20 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
                 FileHandle.standardError.write(Data("player_window_close_observed=1\n".utf8))
             }
             previousDelegate?.windowWillClose?(notification)
+        }
+
+        func windowDidEnterFullScreen(_ notification: Notification) {
+            if let window = notification.object as? NSWindow {
+                finishPendingDisplayConfigurationIfMatched(window)
+            }
+            previousDelegate?.windowDidEnterFullScreen?(notification)
+        }
+
+        func windowDidExitFullScreen(_ notification: Notification) {
+            if let window = notification.object as? NSWindow {
+                finishPendingDisplayConfigurationIfMatched(window)
+            }
+            previousDelegate?.windowDidExitFullScreen?(notification)
         }
     }
 }

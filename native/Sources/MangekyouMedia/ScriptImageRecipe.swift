@@ -184,6 +184,43 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         return sampleMotion(layers, container: container, selectedMember: selectedMember, time: Double(time))
     }
 
+    package static let noiseMovieDigest = "1b82b450e94990e24eded3eab0c9719496515db59a27061483353d44d4f40c00"
+
+    package func noiseMovieFrameIndex(_ container: ScriptLocation, time: Int32) throws -> Int {
+        guard container.sourceSHA256 == Self.noiseMovieDigest,
+              let keys = motionKeys(container, selectedMember: 0, time: time),
+              let key = keys.first, key.type == 3, key.offset == 87, key.texture_numbers?.first == 1 else {
+            throw ResourceError.rejected("imoavi_noise_motion_outside_profile")
+        }
+        // The key jumps back from 1060 to zero and linearly advances the source
+        // position from 0 to 1000. The source computes position * count / 1000.
+        let position = Int(1000 * Double(time % 1060) / 1060)
+        return min(29, position * 30 / 1000)
+    }
+
+    package func noiseMovieFrame(_ container: ScriptLocation, data: Data, index: Int) throws -> Data {
+        guard container.sourceSHA256 == Self.noiseMovieDigest,
+              container.rangeSHA256 == container.sourceSHA256,
+              container.byteOffset == 0, container.byteLength == data.count,
+              ImageMemberRecipe.digest(data) == container.sourceSHA256,
+              let member = texturesByContainer[container.sourceSHA256]?[1],
+              member.format == "IMOAVI", let frames = member.imoavi_frame_references,
+              frames.count == 30, frames.indices.contains(index) else {
+            throw ResourceError.rejected("imoavi_noise_frame_outside_profile")
+        }
+        let payload = try member.payload(data)
+        let frame = frames[index]
+        guard frame.offset >= 0, frame.offset <= payload.count, frame.length > 0,
+              frame.length <= payload.count - frame.offset else {
+            throw ResourceError.rejected("imoavi_frame_range")
+        }
+        let jpeg = payload.subdata(in: frame.offset..<frame.offset + frame.length)
+        guard ImageMemberRecipe.digest(jpeg) == frame.sha256 else {
+            throw ResourceError.rejected("imoavi_frame_identity")
+        }
+        return jpeg
+    }
+
     /// Sample a frozen candidate snapshot using the saved per-layer times.
     /// This does not advance the saved auxiliary state or establish original playback equivalence.
     public func motionKeysAtSavedLayerTimesCandidate(_ container: ScriptLocation, selectedMember: Int32,
@@ -360,6 +397,51 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     package func hasDirectNestedMotion(_ container: ScriptLocation) -> Bool {
         container.byteOffset == 0 && container.sourceSHA256 == container.rangeSHA256 &&
             entriesByContainer[container.sourceSHA256]?.contains { $0.direct_nested_motion_slots != nil } == true
+    }
+
+    package func hasAdditiveParticleOverlay(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
+        layer.selectedMember == 0 && hasDirectNestedMotion(layer.resource) && [
+            "a5f0fb4e66b1f91d0c59d19e3117a7b174dd2a51fdcd690038425b544e38367b",
+            "a7886869a6eb737a8aea908eaccb88250c3e281f9a5db6b4a6a0ddd44ae0d7e7"
+        ].contains(layer.resource.rangeSHA256)
+    }
+
+    package static let screenParticleDigest = "03128957ebe27935b7189549f42e8300e4184c8bb72ee38b0bf948b5c80c3bbc"
+
+    package func particleOverlay(_ layer: ScriptMachine.StaticImageLayer, data: Data, screen: Bool,
+                                  particleTable: () throws -> Data?) throws -> CGImage? {
+        let width = 1280, height = 720
+        var pixels = Array(repeating: Array(repeating: SIMD4<UInt8>.zero, count: width), count: height)
+        let preview = try drawDirectNestedMotionPreview(layer, data: data, particleTable: particleTable, canvas: &pixels)
+        guard preview.isComplete else {
+            throw ResourceError.rejected("particle_overlay_incomplete")
+        }
+        guard preview.hasCoverage else { return nil }
+        var bytes = Data(count: width * height * 4)
+        bytes.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
+            // The additive lanes are already weighted. Keep RGB intact
+            // while storing a legal premultiplied Core Graphics sample.
+            for y in pixels.indices {
+                for x in pixels[y].indices {
+                    let pixel = pixels[y][x]
+                    let offset = (y * width + x) * 4
+                    output[offset] = pixel.z
+                    output[offset + 1] = pixel.y
+                    output[offset + 2] = pixel.x
+                    // Opaque black is neutral when the host uses screen blending.
+                    output[offset + 3] = screen ? 255 : max(max(pixel.x, pixel.y), max(pixel.z, pixel.w))
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: bytes as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)],
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent) else {
+            throw ResourceError.rejected("particle_overlay_allocation")
+        }
+        return image
     }
 
     package func drawDirectNestedMotionPreview(_ layer: ScriptMachine.StaticImageLayer, data: Data,
@@ -630,6 +712,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let blend: Type20Motion.Raster.Blend?
         switch key.blend {
         case nil, 0: blend = .normal
+        case 2 where parentLocation.rangeSHA256 == Self.screenParticleDigest:
+            blend = .screen
         case 7: blend = .additive
         default: blend = nil
         }
@@ -1505,9 +1589,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     /// Explicit preview candidate for the audited center-text type-10 path.
     /// The direct command-3 mask is known; branch selection, filtering and
     /// final destination blending remain unverified against the original.
-    package func drawCenterTextTransitionCandidate(_ key: MotionKey, container data: Data,
-                                                    messageSurface: Data, origin: SIMD2<Int>,
-                                                    canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+    private func centerTextTransitionInputs(_ key: MotionKey, data: Data) throws
+        -> (fade: [[SIMD4<UInt8>]], threshold: Int16, gain: Int16, inverted: Bool) {
         let digest = ImageMemberRecipe.digest(data)
         guard digest == "97bb05fa8aaaff094f9ef12978d6fca0c7af6bd3081a01bbedd7ae5c02902a68",
               key.type == 10, key.blend == 0, key.sampling == 2,
@@ -1521,19 +1604,71 @@ public struct ScriptImageRecipe: Decodable, Sendable {
               let prepared = TwoTexturePixel.command3Threshold(value: value, rawMode: UInt32(input.key_cc)),
               let textures = texturesByContainer[digest], let surfaceMember = textures[0],
               surfaceMember.name?.lowercased().hasPrefix("*messurface") == true,
-              let fadeMember = textures[1], fadeMember.name?.lowercased() == "fade.png",
-              let canvasWidth = canvas.first?.count, (1...4096).contains(canvasWidth),
+              let fadeMember = textures[1], fadeMember.name?.lowercased() == "fade.png" else {
+            throw ResourceError.rejected("center_transition_inputs_unsupported")
+        }
+        let fade = try ResourceImage.decode(fadeMember.payload(data)).opaqueCanvas(over: CGColor(gray: 0, alpha: 1))
+        guard let width = fade.first?.count, width > 0, fade.allSatisfy({ $0.count == width }) else {
+            throw ResourceError.rejected("center_transition_texture_bounds")
+        }
+        return (fade, prepared.threshold, prepared.gain, prepared.inverted)
+    }
+
+    private static func centerTextFadeSample(_ fade: [[SIMD4<UInt8>]], x: Int, y: Int,
+                                             width: Int, height: Int) -> UInt8 {
+        // Local bilinear candidate. The original renderer's sampling branch remains unresolved.
+        let fadeWidth = fade[0].count
+        let fx = max(0, min(Double(fadeWidth - 1), (Double(x) + 0.5) * Double(fadeWidth) / Double(width) - 0.5))
+        let fy = max(0, min(Double(fade.count - 1), (Double(y) + 0.5) * Double(fade.count) / Double(height) - 0.5))
+        let ax = Int(fx), ay = Int(fy), bx = min(ax + 1, fadeWidth - 1), by = min(ay + 1, fade.count - 1)
+        let dx = fx - Double(ax), dy = fy - Double(ay)
+        let upper = Double(fade[ay][ax].x) * (1 - dx) + Double(fade[ay][bx].x) * dx
+        let lower = Double(fade[by][ax].x) * (1 - dx) + Double(fade[by][bx].x) * dx
+        return UInt8(clamping: Int((upper * (1 - dy) + lower * dy).rounded()))
+    }
+
+    package func centerTextTransitionMaskCandidate(_ key: MotionKey, container data: Data,
+                                                  width: Int, height: Int) throws -> CGImage {
+        guard (1...4096).contains(width), (1...4096).contains(height), height <= 4_194_304 / width else {
+            throw ResourceError.rejected("center_transition_texture_bounds")
+        }
+        let prepared = try centerTextTransitionInputs(key, data: data)
+        var coverage = Data(count: width * height)
+        coverage.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            for y in 0..<height {
+                for x in 0..<width {
+                    let sample = Self.centerTextFadeSample(prepared.fade, x: x, y: y, width: width, height: height)
+                    let mask = TwoTexturePixel.command3Mask(sample: sample, threshold: prepared.threshold,
+                                                            gain: prepared.gain, inverted: prepared.inverted)
+                    let weight = (Int(mask) >> 1) + (Int(mask) >> 7)
+                    bytes[y * width + x] = UInt8(clamping: (weight * 255 + 64) >> 7)
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: coverage as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
+                                  bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false,
+                                  intent: .defaultIntent) else {
+            throw ResourceError.rejected("center_transition_mask_allocation")
+        }
+        return image
+    }
+
+    package func drawCenterTextTransitionCandidate(_ key: MotionKey, container data: Data,
+                                                    messageSurface: Data, origin: SIMD2<Int>,
+                                                    canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+        let prepared = try centerTextTransitionInputs(key, data: data)
+        guard let canvasWidth = canvas.first?.count, (1...4096).contains(canvasWidth),
               (1...4096).contains(canvas.count), canvas.count <= 4_194_304 / canvasWidth,
               canvas.allSatisfy({ $0.count == canvasWidth }) else {
             throw ResourceError.rejected("center_transition_inputs_unsupported")
         }
         let source = try ResourceImage.straightPNGPixels(messageSurface)
-        let fade = try ResourceImage.decode(fadeMember.payload(data)).opaqueCanvas(over: CGColor(gray: 0, alpha: 1))
         guard let sourceWidth = source.first?.count, (1...4096).contains(sourceWidth),
               (1...4096).contains(source.count), source.count <= 4_194_304 / sourceWidth,
-              source.allSatisfy({ $0.count == sourceWidth }),
-              let fadeWidth = fade.first?.count, fadeWidth > 0, !fade.isEmpty,
-              fade.allSatisfy({ $0.count == fadeWidth }) else {
+              source.allSatisfy({ $0.count == sourceWidth }) else {
             throw ResourceError.rejected("center_transition_texture_bounds")
         }
         let left = Int((Double(origin.x) - Double(sourceWidth) * 0.5).rounded())
@@ -1541,23 +1676,15 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let x0 = max(0, left), y0 = max(0, top)
         let x1 = min(canvasWidth, left + sourceWidth), y1 = min(canvas.count, top + source.count)
         guard x0 < x1, y0 < y1 else { return false }
-        func sampleFade(_ x: Int, _ y: Int) -> UInt8 {
-            // A bilinear local approximation; the original sampling branch is unknown.
-            let fx = max(0, min(Double(fadeWidth - 1), (Double(x) + 0.5) * Double(fadeWidth) / Double(sourceWidth) - 0.5))
-            let fy = max(0, min(Double(fade.count - 1), (Double(y) + 0.5) * Double(fade.count) / Double(source.count) - 0.5))
-            let ax = Int(fx), ay = Int(fy), bx = min(ax + 1, fadeWidth - 1), by = min(ay + 1, fade.count - 1)
-            let dx = fx - Double(ax), dy = fy - Double(ay)
-            let upper = Double(fade[ay][ax].x) * (1 - dx) + Double(fade[ay][bx].x) * dx
-            let lower = Double(fade[by][ax].x) * (1 - dx) + Double(fade[by][bx].x) * dx
-            return UInt8(clamping: Int((upper * (1 - dy) + lower * dy).rounded()))
-        }
         var covered = false
         for y in y0..<y1 {
             for x in x0..<x1 {
                 let localX = x - left, localY = y - top
                 let pixel = source[localY][localX]
                 guard pixel.w > 0 else { continue }
-                let mask = TwoTexturePixel.command3Mask(sample: sampleFade(localX, localY),
+                let sample = Self.centerTextFadeSample(prepared.fade, x: localX, y: localY,
+                                                       width: sourceWidth, height: source.count)
+                let mask = TwoTexturePixel.command3Mask(sample: sample,
                     threshold: prepared.threshold, gain: prepared.gain, inverted: prepared.inverted)
                 let weight = (Int(mask) >> 1) + (Int(mask) >> 7)
                 let alpha = (Int(pixel.w) * weight) >> 7
@@ -1643,20 +1770,35 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     /// Candidate for the audited untextured white flash at its default dimension inputs.
     package func isEmptyFlashTexture(_ key: MotionKey, layer: ScriptMachine.StaticImageLayer) -> Bool {
         let container = layer.resource
-        // This descriptor has no payload or surface name. Without a binding, the literal
-        // zero rectangle stays zero through 0x584164 and yields a degenerate type-4 quad.
-        return container.byteOffset == 0 && container.byteLength == 766 &&
+        let auditedLength: Int
+        let textureCommand: Int32
+        switch container.rangeSHA256 {
+        case "dea47b18a5dac17a733523ca0a8c00167bf24217b168bf5330e8f11097f0d354":
+            auditedLength = 766
+            textureCommand = 4
+        case "1ac81465631f953bcd762639ea41a940a5c9ae1bc42ce438fdf776a88f4ab497":
+            auditedLength = 514
+            textureCommand = 4
+        case "7f71b227e46a73da8b74bb720dafc1875ff971eaf85e1dc10a12a5a9a51e69c1":
+            auditedLength = 684
+            textureCommand = 2
+        default:
+            return false
+        }
+        // These identical descriptors have no payload or surface name. A zero
+        // rectangle and no texture binding leave the submitted quad degenerate.
+        return container.byteOffset == 0 && container.byteLength == auditedLength &&
             container.sourceSHA256 == container.rangeSHA256 &&
-            container.rangeSHA256 == "dea47b18a5dac17a733523ca0a8c00167bf24217b168bf5330e8f11097f0d354" &&
             layer.selectedMember == 0 && !layer.unappliedTransform && layer.boundRasterPreview == nil &&
             layer.boundTextureLocations[0] == nil && embeddedTexture(container, slot: 0) == nil &&
-            key.type == 4 && key.offset == 87 && key.texture_numbers?.first == 0 &&
+            key.type == textureCommand && key.offset == 87 && key.texture_numbers?.first == 0 &&
             key.sampledFirstSourceArea == [0, 0, 0, 0]
     }
 
-    package func whiteFlashPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8)? {
+    package func whiteFlashPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8, additive: Bool)? {
+        let additive = container.rangeSHA256 == "7f71b227e46a73da8b74bb720dafc1875ff971eaf85e1dc10a12a5a9a51e69c1"
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              key.type == 1, key.blend == 1, key.sampling == 0,
+              key.type == 1, key.blend == (additive ? 7 : 1), key.sampling == 0,
               let alpha = key.sampledOpacity, key.type1_color_inputs == [0xffffff, 0xffffff],
               let size = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_canvas_inputs).first,
               size.width == 1280, size.height == 720 else { return nil }
@@ -1673,10 +1815,14 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             guard [762, 924].contains(key.offset), key.opacity_mode_input == 1,
                   key.transform_fields?["0x90"] == 0x10000107,
                   key.transform_fields?["0x94"] == 0x10000108 else { return nil }
+        case "7f71b227e46a73da8b74bb720dafc1875ff971eaf85e1dc10a12a5a9a51e69c1":
+            guard key.offset == 5298, key.opacity_mode_input == 1,
+                  key.transform_fields?["0x90"] == 0x10000107,
+                  key.transform_fields?["0x94"] == 0x10000108 else { return nil }
         default:
             return nil
         }
-        return (SIMD2(size.width, size.height), alpha)
+        return (SIMD2(size.width, size.height), alpha, additive)
     }
 
     public func isNonDrawingMotion(_ container: ScriptLocation, selectedMember: Int32?) -> Bool {
@@ -2041,8 +2187,20 @@ private struct ImageMemberRecipe: Decodable, Sendable {
 
         func boundPayload(_ parent: Data, location: ScriptLocation) throws -> Data {
             guard container_sha256 == location.rangeSHA256, offset >= 22, offset <= parent.count,
-                  length > 0, length <= parent.count - offset,
-                  parent[parent.startIndex + offset - 22] == 6, parent[parent.startIndex + offset - 9] == 0 else {
+                  length > 0, length <= parent.count - offset else {
+                throw ResourceError.rejected("nested_motion_child_unresolved")
+            }
+            let directHeader = parent[parent.startIndex + offset - 22] == 6 &&
+                parent[parent.startIndex + offset - 9] == 0
+            let auditedLegacyParticle = container_sha256 == "a5f0fb4e66b1f91d0c59d19e3117a7b174dd2a51fdcd690038425b544e38367b" &&
+                offset == 591 && length == 23305 &&
+                sha256 == "e06429d83f0dd72c7c1d1df3d1b928cae2ef6b9a83020a77f9f69b1d60a54616" &&
+                parent[parent.startIndex + 510] == 6
+            let auditedLegacyScreenParticle = container_sha256 == "03128957ebe27935b7189549f42e8300e4184c8bb72ee38b0bf948b5c80c3bbc" &&
+                offset == 536 && length == 33564 &&
+                sha256 == "72a5a31367f6dc79502788d5137b9910f0b17dbdd4d47411b2d9f0090f5b102b" &&
+                parent[parent.startIndex + 455] == 6
+            guard directHeader || auditedLegacyParticle || auditedLegacyScreenParticle else {
                 throw ResourceError.rejected("nested_motion_child_unresolved")
             }
             let bytes = parent.subdata(in: offset..<offset + length)

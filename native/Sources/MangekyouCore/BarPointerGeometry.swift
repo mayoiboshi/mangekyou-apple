@@ -38,3 +38,33 @@ public struct BarPointerGeometry: Sendable {
         return min(max(integer, 0), maximum)
     }
 }
+
+/// Bounded music-page pointer mapping for the two fixed horizontal bar resources.
+/// This models a candidate rectangle and nearest-even conversion; original matrix
+/// transforms and the native hit polygon remain unverified.
+public enum SoundmodeBarPointerCandidate {
+    public static func supports(callback: String, trackSHA256: String,
+                                trackSize: SIMD2<Int32>) -> Bool {
+        let name = asciiLower(callback)
+        return name == "@@!seek" &&
+            trackSHA256 == "dfa258edcb8c202d7f14a42cc68063a8e48e91d23a9acf831b9f65c59ee97103" &&
+            trackSize == SIMD2(400, 32) ||
+            name == "@@!volume" &&
+            trackSHA256 == "2a49af71474099d1ee9174d4f8f93f49d438f44f102b2f5c88ecc39675012357" &&
+            trackSize == SIMD2(208, 32)
+    }
+
+    public static func value(callback: String, trackSHA256: String, trackSize: SIMD2<Int32>,
+                              origin: SIMD2<Int32>, maximum: Int32,
+                              pointer: SIMD2<Int32>) -> Int32? {
+        guard supports(callback: callback, trackSHA256: trackSHA256, trackSize: trackSize), maximum > 0 else { return nil }
+        let x0 = Float(origin.x), x1 = x0 + Float(trackSize.x)
+        let y0 = Float(origin.y), y1 = y0 + Float(trackSize.y)
+        guard BarHitGeometry.contains(x: Float(pointer.x), y: Float(pointer.y),
+            vertexX: [x0, x1, x1, x0], vertexY: [y0, y0, y1, y1]) == true,
+            let geometry = BarPointerGeometry(knobLength: 0, trackLength: trackSize.x, maximum: maximum) else {
+            return nil
+        }
+        return geometry.value(pointer: pointer.x, origin: origin.x, rounding: .nearestEven)
+    }
+}

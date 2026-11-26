@@ -421,10 +421,11 @@ public struct ResourceImage: Sendable {
 
     /// Assemble only complete, disjoint, unflagged tiles without passing
     /// through a premultiplied canvas. Native DPNG equivalence remains open.
-    package static func straightDPNGBytes(_ data: Data) throws -> (width: Int, height: Int, bgra: Data) {
+    package static func straightDPNGBytes(_ data: Data, pixelLimit: Int = 4_194_304) throws
+        -> (width: Int, height: Int, bgra: Data) {
         let descriptor = try DPNGDescriptor.parse(data)
         let width = descriptor.width, height = descriptor.height
-        guard width <= 4096, height <= 4096, width <= 4_194_304 / height,
+        guard width <= 4096, height <= 4096, width <= pixelLimit / height,
               !descriptor.tiles.isEmpty,
               descriptor.tiles.allSatisfy({ !$0.payload.isEmpty && $0.width > 0 && $0.height > 0 && $0.flags == [0, 0] }) else {
             throw ResourceError.rejected("straight_dpng_layout_outside_profile")

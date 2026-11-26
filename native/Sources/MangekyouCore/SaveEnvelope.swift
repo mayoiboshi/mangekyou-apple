@@ -29,7 +29,7 @@ public struct SaveEnvelope: Encodable {
         fileprivate init(_ bytes: UnsafeRawBufferPointer) throws {
             headerVerification = Section(offset: 12 + 16, length: 40)
             headerVersion = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: 68, as: Int32.self))
-            guard headerVersion <= 10 else {
+            guard (0...10).contains(headerVersion) else {
                 throw ResourceError.rejected("unsupported_slot_header_version")
             }
             transformed = bytes[72] != 0

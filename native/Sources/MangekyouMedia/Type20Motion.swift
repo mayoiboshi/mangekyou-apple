@@ -128,6 +128,7 @@ struct Type20Motion {
         enum Blend {
             case normal
             case additive
+            case screen
         }
 
         let pixels: [[SIMD4<UInt8>]]
@@ -213,6 +214,13 @@ struct Type20Motion {
                         canvas[y][x] = TwoTexturePixel.blendOntoTarget(
                             source: SIMD4(Int16(pixel.x), Int16(pixel.y), Int16(pixel.z), Int16(alpha)),
                             target: canvas[y][x])
+                    case .screen:
+                        let source = SIMD4(
+                            UInt8(clamping: (Int(pixel.x) * multipliers.x) >> 7),
+                            UInt8(clamping: (Int(pixel.y) * multipliers.y) >> 7),
+                            UInt8(clamping: (Int(pixel.z) * multipliers.z) >> 7),
+                            UInt8(alpha))
+                        canvas[y][x] = TwoTexturePixel.screenOntoTarget(source: source, target: canvas[y][x])
                     case .additive:
                         // Backend mode 9 (0x533341 -> 0x532c74) scales the
                         // source lanes by the adjusted alpha, then saturates.

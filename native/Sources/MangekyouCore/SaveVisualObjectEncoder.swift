@@ -224,7 +224,9 @@ package enum SaveVisualObjectEncoder {
         guard (image.selectedMember == nil) == (image.motionStartTick == nil) else {
             throw ResourceError.rejected("save_image_action_identity_unavailable")
         }
-        guard !image.colorTransitionActive else {
+        // The fixed record already preserves an in-flight alpha endpoint.
+        // Only transitions that change RGB need another encoding path.
+        guard !image.colorTransitionActive || image.colorTransitionChangesRGB == false else {
             throw ResourceError.rejected("save_image_color_transition_unmapped")
         }
         let researchVideo = image.researchVideoProfile(in: researchVideoProfiles)
@@ -253,9 +255,17 @@ package enum SaveVisualObjectEncoder {
             throw ResourceError.rejected(
                 "save_image_extended_container_state_unmapped:resource=\(image.resourceName ?? "none"):source=\(source):member=\(member):member_count=\(image.memberCount):layer_flags=\(image.layerAuxiliaryFlags?.count ?? -1)")
         }
+        var serializedLayerRemainder: Int32 = 0
         if image.selectedMember != nil || image.motionStartTick != nil {
-            guard image.layerClockRemainder == 0 else {
-                throw ResourceError.rejected("save_image_action_clock_remainder_unmapped")
+            if image.layerClockRemainder != 0 {
+                // 0x5ac184 converts the layer remainder via 0x50a840
+                // (FISTP). The engine's default control word rounds to even.
+                guard image.hasIndependentActionClock, !image.isTheoraResource,
+                      image.layerClockRemainder > 0,
+                      let rounded = Int32(exactly: image.layerClockRemainder.rounded(.toNearestOrEven)) else {
+                    throw ResourceError.rejected("save_image_action_clock_remainder_unmapped")
+                }
+                serializedLayerRemainder = rounded
             }
             guard let snapshot = image.savedLayerTimeSnapshot,
                   snapshot.visualTick == storage.visualTicks,
@@ -338,23 +348,31 @@ package enum SaveVisualObjectEncoder {
         store(motionStrength, at: [0x9f1])
         store(image.volume ?? 256, at: [0x804])
         store(image.selectedMember ?? 0, at: [0x80c])
-        let nativeClock = nativeVideo || image.hasIndependentActionClock
+        let actionElapsed = image.motionElapsedHundredths(at: storage.visualTicks)
+        // At the origin, use the legacy arrangement to distinguish a
+        // nondefault speed from a legacy elapsed-clock remainder.
+        let legacyClockAtOrigin = image.hasIndependentActionClock &&
+            actionElapsed.map { (0..<100).contains($0) } == true &&
+            (image.animationSpeed ?? 100) > 0 && (image.animationSpeed ?? 100) != 100 &&
+            serializedLayerRemainder == 0
+        let nativeClock = nativeVideo || image.hasIndependentActionClock && !legacyClockAtOrigin
         if nativeClock {
             // The native record stores the selected action, animation speed
             // and layer clock remainder at +0x808, +0x810 and +0x814.
             store(image.selectedMember ?? 0, at: [0x808])
             store(image.animationSpeed ?? 100, at: [0x810])
-            store(0, at: [0x814])
+            store(serializedLayerRemainder, at: [0x814])
         } else {
             store(image.animationSpeed ?? 0, at: [0x814])
         }
         store(image.playbackSpeed ?? 100, at: [0x8ac])
         if image.selectedMember != nil {
-            guard let elapsed = image.motionElapsedHundredths(at: storage.visualTicks), elapsed >= 0,
+            guard let elapsed = actionElapsed, elapsed >= 0,
                   let elapsedTicks = Int32(exactly: elapsed / 100) else {
                 throw ResourceError.rejected("save_image_action_elapsed_unavailable")
             }
-            if image.hasIndependentActionClock, elapsedTicks == 0, (image.animationSpeed ?? 100) != 100 {
+            if nativeClock, image.hasIndependentActionClock, elapsedTicks == 0,
+               (image.animationSpeed ?? 100) != 100 || serializedLayerRemainder != 0 {
                 throw ResourceError.rejected("save_image_native_clock_at_origin_ambiguous")
             }
             store(elapsedTicks, at: [nativeClock ? 0x898 : 0x894])

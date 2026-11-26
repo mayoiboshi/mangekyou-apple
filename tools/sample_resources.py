@@ -80,18 +80,24 @@ def worker(args):
                 if key_entry.original_size > 1024*1024 or key_entry.compressed_size > 1024*1024:
                     raise ProbeError('key_size_limit')
                 key = extractor._decode_entry(archive,data,key_entry,b'',b'')
-            selected = {e.index for e in archive.entries if Path(e.name).suffix.lower() in {'.s','.txt'}}
-            for ext in ['.png','.b','.ogg','.wav','.ogv']:
-                candidates = [e for e in archive.entries if Path(e.name).suffix.lower()==ext
-                              and e.original_size<=MEMBER_LIMIT and e.compressed_size<=MEMBER_LIMIT]
-                if candidates:
-                    selected.update([candidates[0].index,min(candidates,key=lambda e:e.original_size).index])
             if args.member:
-                matches = [e.index for e in archive.entries if collision_key(e.name) == collision_key(args.member)]
-                if len(matches) != 1:
+                matches = {collision_key(name): [] for name in args.member}
+                for entry in archive.entries:
+                    indices = matches.get(collision_key(entry.name))
+                    if indices is not None:
+                        indices.append(entry.index)
+                if any(len(indices) != 1 for indices in matches.values()):
                     raise ProbeError('named_member_missing_or_ambiguous')
-                selected = set(matches)
-                result['policy'] = 'single explicitly named research member'
+                selected = {indices[0] for indices in matches.values()}
+                result['policy'] = ('single explicitly named research member' if len(selected) == 1
+                                    else 'bounded batch of explicitly named research members')
+            else:
+                selected = {e.index for e in archive.entries if Path(e.name).suffix.lower() in {'.s','.txt'}}
+                for ext in ['.png','.b','.ogg','.wav','.ogv']:
+                    candidates = [e for e in archive.entries if Path(e.name).suffix.lower()==ext
+                                  and e.original_size<=MEMBER_LIMIT and e.compressed_size<=MEMBER_LIMIT]
+                    if candidates:
+                        selected.update([candidates[0].index,min(candidates,key=lambda e:e.original_size).index])
             member_limit = LARGE_MOVIE_LIMIT if args.large_movie else MEMBER_LIMIT
             total_limit = LARGE_MOVIE_LIMIT if args.large_movie else TOTAL_LIMIT
             total=0;seen=set()
@@ -135,10 +141,11 @@ def main():
     ap.add_argument('--output',type=Path,required=True)
     ap.add_argument('--report',type=Path)
     ap.add_argument('--archive',help=argparse.SUPPRESS)
-    ap.add_argument('--member',help='One exact member in an explicitly selected GameData archive')
+    ap.add_argument('--member',action='append',default=[],
+                    help='Exact member in an explicitly selected GameData archive, repeat up to 16 times')
     ap.add_argument('--large-movie', action='store_true', help='Allow one explicitly named Ogg movie up to 192 MiB')
     args=ap.parse_args()
-    if args.large_movie and (not args.member or not args.member.lower().endswith('.ogv')):
+    if args.large_movie and (len(args.member) != 1 or not args.member[0].lower().endswith('.ogv')):
         ap.error('--large-movie requires a single explicit .ogv member')
     args.game_dir=absolute(args.game_dir);args.upstream_source=absolute(args.upstream_source);args.output=absolute(args.output)
     # Copies/reports must stay in ignored private/, with no overlap with original files.
@@ -150,7 +157,9 @@ def main():
         for parent in [out]+list(out.parents):
             if parent.is_symlink():raise ProbeError('output symlink rejected')
     if args.member:
-        safe_member_name(args.member)
+        names = {collision_key(safe_member_name(name)) for name in args.member}
+        if len(args.member) > 16 or len(names) != len(args.member):
+            ap.error('--member requires at most 16 distinct member names')
         if not args.archive or not args.archive.startswith('GameData/'):
             ap.error('--member requires an explicit GameData archive')
     if args.archive:

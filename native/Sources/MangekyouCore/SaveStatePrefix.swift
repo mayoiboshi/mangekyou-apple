@@ -76,7 +76,7 @@ package struct SaveStatePrefix: Encodable, Sendable {
             let target = Float(bitPattern: UInt32(bitPattern: rawPlayerStateWords510To524[0])) * 256
             let seconds = Float(bitPattern: UInt32(bitPattern: rawPlayerStateWords510To524[1]))
             let duration = (Double(seconds) * 1_000).rounded(.toNearestOrEven)
-            guard resumeRepeatCount != nil, (0...256).contains(resumeVolume),
+            guard rawMode == 1 || resumeRepeatCount != nil, (0...256).contains(resumeVolume),
                   (0...256).contains(target), let volume = Int32(exactly: target),
                   seconds >= 0, let milliseconds = Int32(exactly: duration) else {
                 throw ResourceError.rejected("saved_stream_delayed_volume_outside_profile")
@@ -616,7 +616,8 @@ extension SaveStatePrefix {
             return name
         }
         func liveControlIssue(_ channel: ScriptStorage.SoundChannel, acceptsActivePan: Bool, acceptsDelayedPan: Bool,
-                              acceptsDelayedVolume: Bool) -> String? {
+                              acceptsDelayedVolume: Bool, preservesStoppedVolume: Bool,
+                              preservesStoppedPan: Bool) -> String? {
             var fields: [String] = []
             // Native 0x573798 clears player +0x518 when the volume delay is
             // zero, even while a volume transition is in progress. The saved
@@ -647,8 +648,8 @@ extension SaveStatePrefix {
                 channel.volumeChangePending && channel.volumeControlToken == nil &&
                 (channel.volumeDelay ?? 0) == 0 && (channel.volumeDuration ?? 0) > 0 &&
                 channel.volume.map { (0...256).contains($0) } == true
-            if channel.volumeChangePending && !pendingIdleZeroDelayVolume { fields.append("volume_pending") }
-            if channel.panChangePending { fields.append("pan_pending") }
+            if channel.volumeChangePending && !pendingIdleZeroDelayVolume && !preservesStoppedVolume { fields.append("volume_pending") }
+            if channel.panChangePending && !preservesStoppedPan { fields.append("pan_pending") }
             let acceptsVolume = completedZeroDelayVolume || activeZeroDelayVolume || acceptsDelayedVolume
             if channel.volumeControlToken != nil && !acceptsVolume { fields.append("volume_token") }
             if channel.panControlToken != nil && !acceptsActivePan { fields.append("pan_token") }
@@ -708,26 +709,41 @@ extension SaveStatePrefix {
                           channel.volume.map({ (0...256).contains($0) }) == true else { return nil }
                     return sample
                 }
+                let stoppedVolumeFrames = channel.stoppedStreamVolumeDelayFrames.flatMap { frames -> Int32? in
+                    guard !channel.playing, channel.resource != nil, channel.volumeChangePending,
+                          channel.volumeControlToken == nil, channel.stoppedStreamVolumeBaseline != nil,
+                          (channel.volumeDelay ?? 0) > 0, frames > 0 else { return nil }
+                    return frames
+                }
+                let stoppedPanFrames = channel.stoppedStreamPanDelayFrames.flatMap { frames -> Int32? in
+                    guard stoppedVolumeFrames != nil, channel.panChangePending, channel.panControlToken == nil,
+                          channel.savedPanBaseline != nil, channel.savedPanDelayOperands != nil,
+                          (channel.panRequest?.delay ?? 0) > 0, frames > 0 else { return nil }
+                    return frames
+                }
                 if (channel.playing || channel.resource != nil),
-                   let issue = liveControlIssue(channel, acceptsActivePan: invariantPan || observedPan != nil,
-                                               acceptsDelayedPan: observedPan?.remainingFrames != nil,
-                                               acceptsDelayedVolume: observedVolume != nil) {
+                   let issue = liveControlIssue(channel, acceptsActivePan: invariantPan || observedPan != nil || stoppedPanFrames != nil,
+                                               acceptsDelayedPan: observedPan?.remainingFrames != nil || stoppedPanFrames != nil,
+                                               acceptsDelayedVolume: observedVolume != nil || stoppedVolumeFrames != nil,
+                                               preservesStoppedVolume: stoppedVolumeFrames != nil,
+                                               preservesStoppedPan: stoppedPanFrames != nil) {
                     throw ResourceError.rejected(
                         "saved_stream_live_control_outside_profile: channel=\(index) playing=\(channel.playing) resource=\(channel.resource != nil) \(issue)")
                 }
                 volume = channel.volume ?? 256
-                if let observedVolume, observedVolume.remainingFrames > 0, let baseline = observedVolume.baselineVolume {
+                if let frames = stoppedVolumeFrames ?? observedVolume?.remainingFrames, frames > 0,
+                   let baseline = channel.stoppedStreamVolumeBaseline ?? observedVolume?.baselineVolume {
                     let milliseconds = channel.volumeDuration ?? 0
                     let seconds = Float(Double(milliseconds) / 1_000)
                     guard (Double(seconds) * 1_000).rounded(.toNearestOrEven) == Double(milliseconds) else {
                         throw ResourceError.rejected("saved_stream_delayed_volume_duration_precision")
                     }
-                    delayedVolume = (Float(volume) / 256, seconds, observedVolume.remainingFrames)
+                    delayedVolume = (Float(volume) / 256, seconds, frames)
                     volume = baseline
                 }
-                if let frames = observedPan?.remainingFrames, frames > 0,
+                if let frames = stoppedPanFrames ?? observedPan?.remainingFrames, frames > 0,
                    let operands = channel.savedPanDelayOperands {
-                    if delayedVolume != nil,
+                    if stoppedPanFrames == nil, delayedVolume != nil,
                        (channel.panRequest?.position != channel.volume || channel.panRequest?.duration != channel.volumeDuration) {
                         throw ResourceError.rejected("saved_stream_delayed_pan_volume_operands_replaced")
                     }
@@ -741,7 +757,8 @@ extension SaveStatePrefix {
                 // the selected volume type is a separate manager setting.
                 volumeControlArgument = channel.volumeLastDuration
                 panControlArgument = channel.panLastDuration
-                pan = observedPan?.position ?? channel.panRequest?.position ?? 0
+                pan = (stoppedPanFrames == nil ? nil : channel.savedPanBaseline) ??
+                    observedPan?.position ?? channel.panRequest?.position ?? 0
                 guard (-256...256).contains(pan) else {
                     throw ResourceError.rejected("saved_stream_pan_outside_profile")
                 }

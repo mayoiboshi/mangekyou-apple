@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import time
 
-from image_recipe import append_image_recipe
+from image_recipe import MAX_IMAGE_RECIPE_BYTES, append_image_recipe
 from mangekyou_p0 import ROOT, ProbeError, absolute, collision_key, read_bounded, safe_member_name, safe_open
 
 
@@ -30,7 +30,7 @@ def prepare(assets, replay, overlays, audits=None):
     catalog_bytes = read_bounded(replay / 'combined-catalog.json', 32 * 1024 * 1024)
     catalog = json.loads(catalog_bytes)
     summary = json.loads(read_bounded(replay / 'summary.json', 32 * 1024 * 1024))
-    recipe = read_bounded(replay / 'image-recipe.json', 1024 * 1024)
+    recipe = read_bounded(replay / 'image-recipe.json', MAX_IMAGE_RECIPE_BYTES)
     if any(not isinstance(summary.get(key), list) for key in ('image_resources', 'audio_resources', 'wave_resources')):
         raise ProbeError('overlay_requires_replay_resource_receipts')
     if summary['corpus_report_sha256'] != hashlib.sha256(catalog_bytes).hexdigest():
@@ -117,7 +117,7 @@ def prepare(assets, replay, overlays, audits=None):
         replaced = {row['container_sha256'] for row in added_recipes}
         base = [row for row in json.loads(recipe) if row['container_sha256'] not in replaced]
         recipe = json.dumps(base + added_recipes, ensure_ascii=False, separators=(',', ':')).encode()
-        if len(recipe) > 1024 * 1024:
+        if len(recipe) > MAX_IMAGE_RECIPE_BYTES:
             raise ProbeError('overlay_image_recipe_size_limit')
 
     output = Path(tempfile.mkdtemp(prefix='localization-replay-', dir=ROOT / 'private'))

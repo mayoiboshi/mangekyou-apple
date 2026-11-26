@@ -9,10 +9,12 @@ import Glibc
 public enum ResourceError: Error, CustomStringConvertible, Sendable {
     case rejected(String)
     case system(String, Int32)
+    case unboundScalarNameSHA256(String)
     public var description: String {
         switch self {
         case .rejected(let reason): return reason
         case .system(let operation, let code): return "\(operation): errno \(code)"
+        case .unboundScalarNameSHA256: return "undefined_or_unbound_scalar"
         }
     }
 }

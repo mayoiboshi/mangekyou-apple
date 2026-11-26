@@ -1,6 +1,12 @@
 """Build a native image recipe from a verified, byte-bound ABMP audit."""
 import hashlib
-from mangekyou_p0 import ProbeError
+
+if __package__:
+    from .mangekyou_p0 import ProbeError
+else:
+    from mangekyou_p0 import ProbeError
+
+MAX_IMAGE_RECIPE_BYTES = 4 * 1024 * 1024
 
 
 def sha(data):
@@ -50,8 +56,82 @@ def wide_timelines(metadata, *, action_zero_only=False, clock_inputs=False, nest
     return timelines
 
 
+def narrow_timelines(metadata):
+    timelines = {}
+    for motion in metadata.get('motion_layer_layout_candidates', []):
+        layers = motion['layers']
+        if not layers or not all(layer.get('key_time_values') and
+                len(layer['key_time_values']) == len(layer.get('key_image_fields', [])) for layer in layers):
+            continue
+        timelines[motion['motion_index']] = [
+            [dict(time=time, type=key['type'], offset=key['offset'],
+                  texture_numbers=key['numbers'], source_areas=key.get('source_areas'),
+                  blend=key.get('blend'), sampling=key.get('sampling'),
+                  type11_color_inputs=key.get('type11_color_inputs'),
+                  type1_color_inputs=key.get('type1_color_inputs'),
+                  dual_texture_raw_inputs=key.get('dual_texture_raw_inputs'),
+                  transform_fields=key.get('converted_transform_fields'),
+                  anchor_ratio_inputs=key.get('anchor_ratio_inputs'),
+                  literal_opacity_input=key.get('literal_opacity_input'),
+                  opacity_mode_input=key.get('opacity_mode_input'),
+                  source_area_mode_input=key.get('source_area_mode_input'),
+                  source_area_interpolation_flag=key.get('source_area_interpolation_flag'),
+                  source_area_strength_input=key.get('source_area_strength_input'),
+                  position_mode_input=key.get('position_mode_input'),
+                  time_control_inputs=key.get('time_control_inputs'),
+                  position_strength_input=key.get('position_strength_input'),
+                  **{field: key[field] for field in
+                     ('type20_input', 'particle_raster_mode', 'nested_color_curve')
+                     if field in key})
+             for time, key in zip(layer['key_time_values'], layer['key_image_fields'])]
+            for layer in layers
+        ]
+    return timelines
+
+
+def is_legacy_particle_child(node, member):
+    ref = member['raw_bytes_reference']
+    return (member.get('image_slot') == 0
+            and member.get('image_anchor_offset_inputs', {}).get('original_type_code') == 6
+            and (node['container_sha256'], ref['sha256'], ref['offset'], ref['length']) in {
+                ('a5f0fb4e66b1f91d0c59d19e3117a7b174dd2a51fdcd690038425b544e38367b',
+                 'e06429d83f0dd72c7c1d1df3d1b928cae2ef6b9a83020a77f9f69b1d60a54616', 591, 23305),
+                ('03128957ebe27935b7189549f42e8300e4184c8bb72ee38b0bf948b5c80c3bbc',
+                 '72a5a31367f6dc79502788d5137b9910f0b17dbdd4d47411b2d9f0090f5b102b', 536, 33564),
+            })
+
+
 def append_image_recipe(recipes, content, audit):
     root_sha = sha(content)
+    if audit.get('status') != 'verified':
+        if (audit.get('status') != 'unsupported' or audit.get('signature') != 'abmp12' or
+                not audit.get('errors') or audit.get('container_sha256') != root_sha):
+            raise ProbeError('cli_image_audit_identity')
+        before = len(recipes)
+        skipped = 0
+        for member in audit.get('members', []):
+            ref = member.get('raw_bytes_reference', {})
+            offset, length = ref.get('offset'), ref.get('length')
+            if (member.get('format') not in {'PNG', 'JPEG', 'BMP'} or
+                    member.get('content_decode_status') != 'verified'):
+                skipped += 1
+                continue
+            if (ref.get('container_sha256') != root_sha or not isinstance(offset, int) or
+                    not isinstance(length, int) or offset < 0 or length <= 0 or
+                    offset + length > len(content) or sha(content[offset:offset+length]) != ref.get('sha256')):
+                raise ProbeError('cli_partial_image_member_identity')
+            width, height = member.get('width'), member.get('height')
+            if not isinstance(width, int) or not isinstance(height, int) or not (1 <= width <= 8192 and 1 <= height <= 8192):
+                raise ProbeError('cli_partial_image_dimensions_missing')
+            recipes.append(dict(container_sha256=root_sha, offset=offset, length=length,
+                sha256=ref['sha256'], format=member['format'], name=member.get('name'),
+                width=width, height=height))
+        included = len(recipes) - before
+        if not included:
+            raise ProbeError('cli_image_members_missing')
+        return dict(status='inferred', included_verified_direct_rasters=included,
+                    omitted_members=skipped, upstream_errors=len(audit['errors']),
+                    scope='Direct raster member ranges individually verified; other container members remain unsupported')
     scoped_rasters = {}
     def collect(node,base,span,expected,depth,direct_scope=False):
         if depth>4 or node.get('status')!='verified' or node.get('container_sha256')!=expected:
@@ -65,7 +145,8 @@ def append_image_recipe(recipes, content, audit):
             if sha(content[start:start+length])!=ref['sha256']:raise ProbeError('cli_image_member_identity')
             if member.get('nested'):
                 direct_child = ((depth == 0 or direct_scope) and
-                                member.get('image_anchor_offset_inputs', {}).get('nested_surface_flag') == 0)
+                                (member.get('image_anchor_offset_inputs', {}).get('nested_surface_flag') == 0
+                                 or is_legacy_particle_child(node, member)))
                 collect(member['nested'],start,length,ref['sha256'],depth+1,direct_child)
             elif member.get('imoavi_status') == 'verified':
                 recipes.append(dict(container_sha256=root_sha,offset=start,length=length,sha256=ref['sha256'],
@@ -107,17 +188,20 @@ def append_image_recipe(recipes, content, audit):
     def read_nested_slots(node):
         slots = {}
         for member in node['members']:
-            if (member.get('compressed') or not member.get('nested') or 'image_slot' not in member
-                or member.get('image_anchor_offset_inputs', {}).get('nested_surface_flag') != 0):
+            if member.get('compressed') or not member.get('nested') or 'image_slot' not in member:
+                continue
+            legacy_particle = is_legacy_particle_child(node, member)
+            if not legacy_particle and member.get('image_anchor_offset_inputs', {}).get('nested_surface_flag') != 0:
                 continue
             child = member['nested']
             child_meta = next((item for item in child['members'] if item.get('name') == 'data_000.bin'), {})
-            duration = child_meta.get('wide_duration_inputs')
-            timelines = wide_timelines(child_meta, clock_inputs=True, nested_inputs=True)
+            duration = child_meta.get('motion_duration_inputs' if legacy_particle else 'wide_duration_inputs')
+            timelines = (narrow_timelines(child_meta) if legacy_particle else
+                         wide_timelines(child_meta, clock_inputs=True, nested_inputs=True))
             if duration and timelines:
                 slot = dict(**member['raw_bytes_reference'], duration=duration['duration'],
                             loop_start=duration['loop_start'], timelines=timelines,
-                            canvas=child_meta.get('wide_canvas_inputs'),
+                            canvas=child_meta.get('motion_canvas_inputs' if legacy_particle else 'wide_canvas_inputs'),
                             image_anchor_words=member['image_anchor_offset_inputs']['raw_words'])
                 children = read_nested_slots(child)
                 if children:
@@ -129,7 +213,9 @@ def append_image_recipe(recipes, content, audit):
     before=len(recipes);collect(audit,0,len(content),root_sha,0)
     metadata=[m for m in audit['members'] if m.get('name')=='data_000.bin']
     if len(metadata)==1 and (metadata[0].get('extended_key_markers_absent') is True
-        or 'extended_scalar_values' in metadata[0] or 'motion_name_candidates' in metadata[0]):
+        or 'extended_scalar_values' in metadata[0] or 'motion_name_candidates' in metadata[0]
+        or 'motion_layer_layout_candidates' in metadata[0]
+        or 'wide_motion_layout_candidates' in metadata[0]):
         ref=metadata[0]['raw_bytes_reference'];start=ref['offset'];length=ref['length']
         if (ref['container_sha256']!=root_sha or not 0<=start<start+length<=len(content)
             or sha(content[start:start+length])!=ref['sha256']):
@@ -139,8 +225,11 @@ def append_image_recipe(recipes, content, audit):
                                 sha256=ref['sha256'], format='MotionOnly'))
         if len(recipes) > before and (metadata[0].get('extended_key_markers_absent') is True or 'extended_scalar_values' in metadata[0]):
             recipes[before]['extended_scalar_values']=metadata[0].get('extended_scalar_values',{})
-        if len(recipes) > before and 'motion_name_candidates' in metadata[0]:
-            recipes[before]['motion_name_candidates']=metadata[0]['motion_name_candidates']
+        if len(recipes) > before and ('motion_name_candidates' in metadata[0]
+            or 'motion_layer_layout_candidates' in metadata[0]
+            or 'wide_motion_layout_candidates' in metadata[0]):
+            if 'motion_name_candidates' in metadata[0]:
+                recipes[before]['motion_name_candidates']=metadata[0]['motion_name_candidates']
             if 'motion_canvas_inputs' in metadata[0]:
                 recipes[before]['motion_canvas_inputs'] = metadata[0]['motion_canvas_inputs']
             if 'motion_duration_inputs' in metadata[0]:
@@ -156,17 +245,20 @@ def append_image_recipe(recipes, content, audit):
             }
             if motion_types:
                 recipes[before]['motion_key_types'] = motion_types
-            timelines = {}
+            timelines = narrow_timelines(metadata[0])
             wide_dialog = root_sha == '7c0cb9495c6a551403d42832ee067caa42d31677cfcbbb4ef0f4e3489ab70c55'
+            wide_image_flash = root_sha == 'a677eaa00faf27dabf3b442d26f25200f03684cfe3772e53ba68e5d79dfe307d'
             wide_title_control = root_sha in {
                 '0f49b2d5f24def184da0c66b5facc9c4ee743e284fb4ef616d2fee6083ebdc77',
                 'f27fe5e672a0e94c68bf0f43c33e60657570e89795e251b310706f11db7c8bc6',
             }
             nested_slots = read_nested_slots(audit)
-            if wide_dialog or wide_title_control or nested_slots:
-                partial = wide_timelines(metadata[0], action_zero_only=wide_title_control,
-                                         clock_inputs=wide_title_control or bool(nested_slots),
+            if wide_dialog or wide_title_control or wide_image_flash or nested_slots:
+                partial = wide_timelines(metadata[0], action_zero_only=wide_title_control or wide_image_flash,
+                                         clock_inputs=wide_title_control or wide_image_flash or bool(nested_slots),
                                          nested_inputs=bool(nested_slots))
+                if not partial and any(is_legacy_particle_child(audit, member) for member in audit['members'] if member.get('nested')):
+                    partial = timelines
                 if partial:
                     recipes[before]['partial_motion_timelines'] = partial
                     if nested_slots:
@@ -177,31 +269,6 @@ def append_image_recipe(recipes, content, audit):
                             recipes.extend(scoped_rasters.get(digest, {}).values())
                         if len(recipes) > 128:
                             raise ProbeError('cli_image_recipe_limit')
-            for motion in metadata[0].get('motion_layer_layout_candidates', []):
-                layers = motion['layers']
-                if not layers or not all(layer.get('key_time_values') and
-                        len(layer['key_time_values']) == len(layer.get('key_image_fields', [])) for layer in layers):
-                    continue
-                timelines[motion['motion_index']] = [
-                    [dict(time=time, type=key['type'], offset=key['offset'],
-                          texture_numbers=key['numbers'], source_areas=key.get('source_areas'),
-                          blend=key.get('blend'), sampling=key.get('sampling'),
-                          type11_color_inputs=key.get('type11_color_inputs'),
-                          type1_color_inputs=key.get('type1_color_inputs'),
-                          dual_texture_raw_inputs=key.get('dual_texture_raw_inputs'),
-                          transform_fields=key.get('converted_transform_fields'),
-                          anchor_ratio_inputs=key.get('anchor_ratio_inputs'),
-                          literal_opacity_input=key.get('literal_opacity_input'),
-                          opacity_mode_input=key.get('opacity_mode_input'),
-                          source_area_mode_input=key.get('source_area_mode_input'),
-                          source_area_interpolation_flag=key.get('source_area_interpolation_flag'),
-                          source_area_strength_input=key.get('source_area_strength_input'),
-                          position_mode_input=key.get('position_mode_input'),
-                          time_control_inputs=key.get('time_control_inputs'),
-                          position_strength_input=key.get('position_strength_input'))
-                     for time, key in zip(layer['key_time_values'], layer['key_image_fields'])]
-                    for layer in layers
-                ]
             if timelines:
                 recipes[before]['motion_timelines'] = timelines
             layer_flags = {}
@@ -250,3 +317,4 @@ def append_image_recipe(recipes, content, audit):
 
 
     if len(recipes) == before:raise ProbeError('cli_image_members_missing')
+    return None

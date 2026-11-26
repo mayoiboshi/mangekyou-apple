@@ -273,6 +273,22 @@ final class ResourceTests: XCTestCase {
         XCTAssertFalse(clipped.notes.contains("plain_line_layout_applied"))
     }
 
+    func testTextPreviewMapsJapaneseWindowsFontNamesToMacFallbacks() throws {
+        func raster(_ fontName: String?) throws -> Data {
+            let run = ScriptMachine.MessageTextLayer.Run(text: "1/24 CG 鑑賞", width: 20, height: 20,
+                ruby: nil, colorARGB: 0xffff_ffff, fontName: fontName)
+            let layer = ScriptMachine.MessageTextLayer(id: 1, runs: [run],
+                canvasBounds: [0, 0, 160, 40], surfaceMargins: [0, 0], x: 0, y: 0,
+                scaleXPercent: 100, scaleYPercent: 100, isVisible: true, priority: 0)
+            let image = try ResourceImage.textPreview(layer, width: 160, height: 40)
+            return try XCTUnwrap(image.image.dataProvider?.data) as Data
+        }
+
+        XCTAssertEqual(try raster("ＭＳ ゴシック"), try raster("HiraKakuProN-W3"))
+        XCTAssertEqual(try raster("ＭＳ 明朝"), try raster("HiraMinProN-W3"))
+        XCTAssertEqual(try raster(""), try raster("Hiragino Sans"))
+    }
+
     func testTextPreviewRendersFractionallyScaledAndMirroredSurface() throws {
         let run = ScriptMachine.MessageTextLayer.Run(text: "試", width: 24, height: 24,
             ruby: nil, colorARGB: 0xffff_ffff, fontName: nil)

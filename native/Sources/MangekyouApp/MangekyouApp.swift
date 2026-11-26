@@ -157,7 +157,7 @@ import MangekyouMedia
         if launch == nil, arguments.contains(where: { $0.hasPrefix("--") }) {
             let usage = """
             试玩启动参数无效。请提供绝对路径，并确认 ffmpeg 可执行。
-            用法: Mangekyou --assets-dir PATH --replay-dir PATH --game-dir PATH [--ffmpeg PATH] [--save-dir PATH]
+            用法: Mangekyou --assets-dir PATH --replay-dir PATH --game-dir PATH [--ffmpeg PATH] [--save-dir PATH] [--resource-provider PATH]
 
             """
             FileHandle.standardError.write(Data(usage.utf8))

@@ -73,6 +73,17 @@ class NativeScriptEvidenceTests(unittest.TestCase):
             else:forged['currentLocation']={**ref,'byteOffset':1}
             with self.assertRaises(ProbeError):validate_trace(forged,data,'owned.s',doc)
 
+    def test_script_error_stop_summary_matches_only_its_redacted_trace_code(self):
+        machine,data,doc,lookup=self.table_fixture()
+        machine.update(phase='stopped',stopReason='script_error: private detail',
+                       currentLocation=machine['trace'][-1]['location'])
+        machine['trace'][-1].update(status='unsupported',action='stop',reason='script_error')
+        self.assertGreater(validate_trace(machine,data,'root.s',doc,source_lookup=lookup),0)
+        for stop_reason in ('unsupported_command', 'script_error:', 'script_error: ' + 'x'*8200):
+            forged=copy.deepcopy(machine);forged['stopReason']=stop_reason
+            with self.subTest(stop_reason=stop_reason[:32]),self.assertRaisesRegex(ProbeError,'native_stop_was_advanced_past'):
+                validate_trace(forged,data,'root.s',doc,source_lookup=lookup)
+
     def test_source_coverage_rejects_forged_record_identity(self):
         data=b'\\cal,1'; _,doc=fingerprints(data,'owned.s')
         ref=dict(sourceFile='owned.s',sourceSHA256=sha(data),byteOffset=0,byteLength=len(data),rangeSHA256=sha(data),lineNumber=1)

@@ -27,7 +27,7 @@ def main():
     if staging.exists():raise ProbeError('native_staging_exists_inspect_before_retry')
     if previous.exists():raise ProbeError('native_backup_exists_inspect_before_retry')
     command=['swift','build','--package-path',str(ROOT/'native'),'-c',args.configuration,'--arch','arm64','--product','Mangekyou']
-    result=subprocess.run(command,capture_output=True,timeout=180,cwd=ROOT)
+    result=subprocess.run(command,capture_output=True,timeout=600,cwd=ROOT)
     (private/'swift-build.log').write_bytes(result.stdout+result.stderr)
     if result.returncode:raise ProbeError('native_build_failed_see_private_log')
     query=subprocess.run(command[:-2]+['--show-bin-path'],capture_output=True,check=True,timeout=30,cwd=ROOT)

@@ -146,3 +146,7 @@ build/
 *.mp4
 *.avi
 *.b
+*.svd
+*.SVD
+SystemData.dat
+*.tar.zst

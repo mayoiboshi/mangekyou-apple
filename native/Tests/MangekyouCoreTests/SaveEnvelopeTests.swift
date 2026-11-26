@@ -339,6 +339,103 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(machine.staticImageLayers.first?.motionIsAdvancing, true)
     }
 
+    func testIndependentImageLayerClockRemainderRoundTrips() throws {
+        var live = ScriptStorage()
+        try live.declare("Picture", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(live.images.keys.first)
+        let digest = String(repeating: "a", count: 64)
+        let source = ScriptLocation(sourceFile: "fixture.b", sourceSHA256: digest,
+                                    byteOffset: 0, byteLength: 10, rangeSHA256: digest, lineNumber: 1)
+        var image = try XCTUnwrap(live.images[handle])
+        image.resource = source
+        image.resourceName = "fixture.b"
+        image.hasExtendedContainerMetadata = true
+        image.hasIndependentActionClock = true
+        image.animationSpeed = 50
+        image.selectNativeMotion(0, at: 0, rowFlags: [1])
+        image.motionElapsedBeforeSpeedChange = 1200
+        image.layerClockRemainder = 4
+        live.images[handle] = image
+        live.savedObjectBaseWords[handle] = 0
+        let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: live, repository: nil)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: live,
+            newBindingKeys: [Data("picture".utf8)], objectPayloads: [handle: payload])
+        let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        let saved = try XCTUnwrap(arrays.summary(in: encoded, at: 0).imagePayloads.first)
+        let resource = ScriptStorage.SavedImageResource(location: source, resourceName: "fixture.b", width: 1,
+            height: 1, memberCount: 1, hasExtendedContainerMetadata: true, motionCount: 1, motionUpdateThreshold: 10)
+        var restored = ScriptStorage()
+        XCTAssertEqual(try restored.stageSavedGlobalImageIdentities(arrays,
+            resources: [saved.decodedOffset: resource], savedState: encoded), 1)
+        let restoredHandle = try XCTUnwrap(restored.images.keys.first)
+        XCTAssertEqual(restored.images[restoredHandle]?.layerClockRemainder, 4)
+        XCTAssertEqual(restored.images[restoredHandle]?.restoredMotionRemainder, 0)
+        XCTAssertEqual(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: restoredHandle,
+            storage: restored, repository: nil), payload)
+        live.images[handle]?.layerClockRemainder = 4.5
+        XCTAssertEqual(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle,
+            storage: live, repository: nil), payload)
+        live.images[handle]?.layerClockRemainder = -1
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle,
+            storage: live, repository: nil))
+
+        live.images[handle]?.motionElapsedBeforeSpeedChange = 0
+        live.images[handle]?.layerClockRemainder = 0
+        let originPayload = try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle,
+            storage: live, repository: nil)
+        let originData = try SaveVariableArrays.encodeCalValValues(template: empty, storage: live,
+            newBindingKeys: [Data("picture".utf8)], objectPayloads: [handle: originPayload])
+        let originArrays = try SaveVariableArrays.readCalVal(state: originData, at: 0)
+        let originRecord = try XCTUnwrap(originArrays.summary(in: originData, at: 0).imagePayloads.first)
+        var originStorage = ScriptStorage()
+        XCTAssertEqual(try originStorage.stageSavedGlobalImageIdentities(originArrays,
+            resources: [originRecord.decodedOffset: resource], savedState: originData), 1)
+        let originImage = try XCTUnwrap(originStorage.images.values.first)
+        XCTAssertEqual(originImage.motionElapsedHundredths(at: 0), 0)
+        XCTAssertEqual(originImage.actionAdvancePercent, 50)
+        XCTAssertNil(originImage.restoredMotionThreshold)
+
+        image.hasIndependentActionClock = false
+        image.animationSpeed = 100
+        image.placement = [0, 0, 0]
+        image.enabled = true
+        image.motionElapsedBeforeSpeedChange = 0
+        live.images[handle] = image
+        let commands = Data("\\scp,Picture\n\\sp,1,1\n\\clk\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: commands, relativePath: "cursor-clock.s"))
+        var machine = try XCTUnwrap(ScriptMachine.makeSavedExecutionMachine(program: program, index: 0,
+            storage: live, repository: nil, wait: nil, maximumSteps: 100, retainFullTrace: false,
+            imageLoader: nil, imageMemberLookup: nil, imageExtendedValues: nil, imageMotionNames: nil))
+        try machine.run()
+        machine.advanceVisualClock(ticks: 1500)
+        XCTAssertEqual(machine.staticImageLayers.first?.motionElapsedTicks, 15)
+    }
+
+    func testImageAlphaOnlyColorRequestSavesAndResumesOpacity() throws {
+        var live = ScriptStorage()
+        try live.declare("Picture", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(live.images.keys.first)
+        live.savedObjectBaseWords[handle] = 0
+        live.images[handle]?.colorTransitionActive = true
+        live.images[handle]?.colorTransitionChangesRGB = false
+        live.images[handle]?.opacityEndpoint = (value: 30, remaining: 750, duration: 1000, repeats: 0)
+        let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: live, repository: nil)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: live,
+            newBindingKeys: [Data("picture".utf8)], objectPayloads: [handle: payload])
+        let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        var restored = ScriptStorage()
+        XCTAssertEqual(try restored.stageSavedGlobalImageIdentities(arrays, savedState: encoded), 1)
+        let restoredHandle = try XCTUnwrap(restored.images.keys.first)
+        XCTAssertEqual(restored.images[restoredHandle]?.presentedOpacity, live.images[handle]?.presentedOpacity)
+        restored.images[restoredHandle]?.advanceOpacity(ticks: 750)
+        XCTAssertEqual(restored.images[restoredHandle]?.presentedOpacity, 30)
+
+        live.images[handle]?.colorTransitionChangesRGB = true
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: live, repository: nil))
+    }
+
     func testImageLinearPlacementSaveRestoresTransition() throws {
         var live = ScriptStorage()
         try live.declare("Picture", category: "gvar", type: "img")
@@ -805,6 +902,17 @@ final class SaveEnvelopeTests: XCTestCase {
         var wrongTemplate = clear
         wrongTemplate[39] = 0
         XCTAssertThrowsError(try SaveEnvelope.validatedSlotSeed(verifiedHeader, clearTemplate: wrongTemplate))
+    }
+
+    func testSlotEnvelopeRejectsNegativeHeaderVersion() throws {
+        let encoded = try SaveEnvelope.encodeSlot(state: Data("thread\0\0".utf8), metadata: Array(repeating: "", count: 8),
+            thumbnail: Data(), savedDays: 45_000.5)
+        var payload = Data(encoded.dropFirst(12))
+        withUnsafeBytes(of: Int32(-1).littleEndian) { payload.replaceSubrange(56..<60, with: $0) }
+
+        XCTAssertThrowsError(try SaveEnvelope(SaveEnvelope.wrapPayload(payload))) { error in
+            XCTAssertEqual(String(describing: error), "unsupported_slot_header_version")
+        }
     }
 
     func testNativeRunLengthSlotRoundTripAndHeaderVerification() throws {
@@ -1287,6 +1395,15 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(coupledPan.savedPanDelay?.targetBits, Int32(bitPattern: panTargetBits))
         XCTAssertEqual(coupledPan.savedPanDelay?.durationBits, Int32(bitPattern: panDurationBits))
         XCTAssertEqual(coupledPan.savedPanDelay?.delay, 550)
+        var stoppedStreamBytes = delayedStreamBytes
+        stoppedStreamBytes[0x10] = 1
+        let stoppedStream = stoppedStreamBytes.withUnsafeBytes {
+            SaveStatePrefix.StreamChannel(bytes: $0, start: 0)
+        }
+        XCTAssertNil(stoppedStream.resumeRepeatCount)
+        XCTAssertEqual(try stoppedStream.savedVolumeDelay()?.target, 32)
+        XCTAssertEqual(try stoppedStream.savedVolumeDelay()?.delay, 1000)
+        XCTAssertEqual(stoppedStream.savedPanDelay?.delay, 550)
         delayedStreamBytes.replaceSubrange(0x33..<0x37, with: repeatElement(UInt8(0), count: 4))
         let closedGate = delayedStreamBytes.withUnsafeBytes { SaveStatePrefix.StreamChannel(bytes: $0, start: 0) }
         XCTAssertNil(try closedGate.savedVolumeDelay())
@@ -1406,6 +1523,60 @@ final class SaveEnvelopeTests: XCTestCase {
             .streamChannel?.rawVolumeControlArgumentAt08, 0)
         let typedPrefix = try SaveStatePrefix(state: typedBank, after: reader)
         XCTAssertEqual(typedPrefix.ssndReferences[0].streamChannel?.rawVolumeType, 7)
+        var stoppedAudio = liveAudio
+        stoppedAudio.soundChannels[liveChannel]?.playing = false
+        stoppedAudio.soundChannels[liveChannel]?.stoppedStreamVolumeBaseline = 192
+        stoppedAudio.soundChannels[liveChannel]?.stoppedStreamVolumeDelayFrames = 22_050
+        stoppedAudio.soundChannels[liveChannel]?.volume = 32
+        stoppedAudio.soundChannels[liveChannel]?.volumeDuration = 0
+        stoppedAudio.soundChannels[liveChannel]?.volumeDelay = 500
+        stoppedAudio.soundChannels[liveChannel]?.volumeChangePending = true
+        stoppedAudio.requestStreamPan(liveChannel, position: -48, duration: 0, delay: 0)
+        stoppedAudio.requestStreamPan(liveChannel, position: -32, duration: 0, delay: 500)
+        let stoppedBank = try prefix.replacingLiveStreams(in: streamState, storage: stoppedAudio,
+            catalog: catalog, positions: [:], channelCount: 32)
+        let savedStopped = try XCTUnwrap(SaveStatePrefix(state: stoppedBank, after: reader)
+            .ssndReferences[0].streamChannel)
+        XCTAssertEqual(savedStopped.rawMode, 1)
+        XCTAssertEqual(savedStopped.resumeVolume, 192)
+        XCTAssertEqual(savedStopped.resumePan, -48)
+        XCTAssertEqual(savedStopped.rawPlayerStateWords510To524[2], 22_050)
+        XCTAssertEqual(savedStopped.rawPlayerStateWords510To524[5], 22_050)
+        XCTAssertEqual(try savedStopped.savedVolumeDelay()?.target, 32)
+        XCTAssertEqual(savedStopped.savedPanDelay?.targetBits, Int32(bitPattern: Float(-0.125).bitPattern))
+        XCTAssertEqual(savedStopped.savedPanDelay?.delay, 500)
+        let playSource = Data(("""
+        \\scp,snd[0]
+        \\v,192,0
+        \\pan,-48,0
+        \\v,32,0,500
+        \\pan,-32,0,500
+        \\p2,0
+        \\wait,1
+        """ + "\n").utf8)
+        let playProgram = try ScriptProgram(ScriptDocument(data: playSource, relativePath: "stopped-stream.s"))
+        let playIndex = try XCTUnwrap(playProgram.document.records.firstIndex { $0.kind == .command })
+        var playMachine = try XCTUnwrap(ScriptMachine.makeSavedExecutionMachine(program: playProgram,
+            index: playIndex, storage: stoppedAudio, repository: nil, wait: nil, maximumSteps: 100,
+            retainFullTrace: false, imageLoader: nil, imageMemberLookup: nil,
+            imageExtendedValues: nil, imageMotionNames: nil))
+        XCTAssertTrue(playMachine.takeSoundVolumeChanges().isEmpty)
+        XCTAssertTrue(playMachine.takeSoundPanChanges().isEmpty)
+        try playMachine.run()
+        XCTAssertEqual(playMachine.phase, .waitingForMedia)
+        XCTAssertEqual(playMachine.soundPlaybackInitialVolume, 192)
+        XCTAssertEqual(playMachine.immediateSoundPans[liveChannel], -48)
+        let startVolume = try XCTUnwrap(playMachine.takeSoundVolumeChanges()[liveChannel])
+        let startPan = try XCTUnwrap(playMachine.takeSoundPanChanges()[liveChannel])
+        XCTAssertEqual(startVolume.target, 32)
+        XCTAssertEqual(startVolume.delay, 500)
+        XCTAssertEqual(startPan.target, 32)
+        XCTAssertEqual(startPan.delay, 500)
+        stoppedAudio.soundChannels[liveChannel]?.savedPanBaseline = nil
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: stoppedAudio,
+            catalog: catalog, positions: [:], channelCount: 32)) { error in
+            XCTAssertTrue(String(describing: error).contains("saved_stream_live_control_outside_profile"))
+        }
         var restoredTypes = ScriptStorage()
         try restoredTypes.stageSavedStreamVolumeTypes([0: 7, 1: 3])
         guard case .object(let typeHandle) = try restoredTypes.readIndexed("snd", 0) else {
