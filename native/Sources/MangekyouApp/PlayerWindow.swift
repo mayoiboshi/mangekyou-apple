@@ -109,14 +109,17 @@ private struct PlayerCanvasClip: Shape {
     }
 }
 
-private struct PlayerLogPointerInput: NSViewRepresentable {
+private struct PlayerCanvasPointerInput: NSViewRepresentable {
     struct DragTarget {
         let track: CGRect
         let thumb: CGRect
     }
     let dragTarget: DragTarget?
-    let onWheel: (Int32) -> Void
-    let onDrag: (Int32) -> Void
+    let onWheel: ((Int32) -> Void)?
+    let onDrag: ((Int32) -> Void)?
+    let onRestoreDialogue: (() -> Void)?
+    let stopFastForwardTarget: CGRect?
+    let onStopFastForward: (() -> Void)?
 
     func makeNSView(context: Context) -> PointerView { PointerView(frame: .zero) }
 
@@ -124,6 +127,9 @@ private struct PlayerLogPointerInput: NSViewRepresentable {
         view.dragTarget = dragTarget
         view.onWheel = onWheel
         view.onDrag = onDrag
+        view.onRestoreDialogue = onRestoreDialogue
+        view.stopFastForwardTarget = stopFastForwardTarget
+        view.onStopFastForward = onStopFastForward
     }
 
     static func dismantleNSView(_ view: PointerView, coordinator: ()) { view.detach() }
@@ -132,6 +138,9 @@ private struct PlayerLogPointerInput: NSViewRepresentable {
         override var isFlipped: Bool { true }
         var onWheel: ((Int32) -> Void)?
         var onDrag: ((Int32) -> Void)?
+        var onRestoreDialogue: (() -> Void)?
+        var stopFastForwardTarget: CGRect?
+        var onStopFastForward: (() -> Void)?
         var dragTarget: DragTarget?
         private var monitor: Any?
         private var remainder: CGFloat = 0
@@ -143,7 +152,7 @@ private struct PlayerLogPointerInput: NSViewRepresentable {
             super.viewDidMoveToWindow()
             detach()
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseUp]) { [weak self] event in
                 let handled = MainActor.assumeIsolated { self?.handle(event) ?? false }
                 return handled ? nil : event
             }
@@ -165,6 +174,17 @@ private struct PlayerLogPointerInput: NSViewRepresentable {
             }
             let position = convert(event.locationInWindow, from: nil)
             let viewport = PlayerViewport(bounds.size)
+            if event.type == .rightMouseUp {
+                guard let onRestoreDialogue, visibleRect.contains(position),
+                      viewport.canvasPoint(position) != nil else { return false }
+                onRestoreDialogue()
+                return true
+            }
+            if event.type == .leftMouseDown, let onStopFastForward, visibleRect.contains(position),
+               let point = viewport.canvasPoint(position), stopFastForwardTarget?.contains(point) == true {
+                onStopFastForward()
+                return true
+            }
             if event.type != .scrollWheel {
                 if event.type == .leftMouseDown {
                     guard let dragTarget, visibleRect.contains(position), let point = viewport.canvasPoint(position),
@@ -219,6 +239,7 @@ private struct DialogueFrameTexture: Sendable {
 
 private struct PlayerLayer: Sendable, Identifiable {
     static let savedCaptureID = UInt64.max
+    static let openingWhiteOverlapID = UInt64.max - 2
     static let logScrollbarThumbID = UInt64.max - 3
     let id: UInt64
     var image: CGImage
@@ -245,6 +266,13 @@ private struct PlayerLayer: Sendable, Identifiable {
     var portraitTransfer: UInt8? = nil
     var dialogueFrameTextures: [DialogueFrameTexture]? = nil
     var titleSceneTick: Int32? = nil
+    var isLockedTitleLabel = false
+    var isUpperDialogueMenu = false
+    var isUpperScreenToggle = false
+    var isFastForwardButton = false
+    var messageSurfaceOrigin: CGPoint? = nil
+    var isDialogueCursor = false
+    var dialogueCursorAngle: Double?
 
     var bounds: CGRect {
         if let textures = dialogueFrameTextures { return textures.first?.bounds ?? .zero }
@@ -296,12 +324,14 @@ private struct PlayerState: Sendable {
     let windowLoadButton: UInt64?
     let windowSaveButton: UInt64?
     let dialogueWindowHidden: Bool
+    let dialogueFastForwardActive: Bool
     let isSystemLoadFrame: Bool
     let isSystemSaveTask: Bool
     let loadConfirmationButtons: [UInt64: Bool]
     let isWaitingForLoadConfirmation: Bool
     let isWaitingForStartupBackupConfirmation: Bool
     let isWaitingForTitleQuitConfirmation: Bool
+    let isWaitingForTitleResetConfirmation: Bool
     let titleQuitCompleted: Bool
     let titleQuitCleanupIssue: String?
     let displayConfigurationHostRequest: DisplayConfigurationHostRequest?
@@ -460,6 +490,7 @@ private actor PlayerSession {
         case titlePointer(x: Int32, y: Int32)
         case click
         case timerTick
+        case dialogueClock(Int32)
         case canvasClick(x: Int32, y: Int32, titleButton: Int32?)
         case scriptButtonClick(x: Int32, y: Int32, array: String, index: Int32)
         case scriptBarValueChange(handle: UInt64, value: Int32)
@@ -471,6 +502,7 @@ private actor PlayerSession {
         case dragDialogueLogScrollbar(Int32)
         case choice(Int32)
         case windowViewButton(UInt64)
+        case restoreDialogueWindow
         case openDialogueLog(playback: UUID, steps: Int)
         case windowTask(WindowTask, handle: UInt64, playback: UUID, steps: Int, phase: ScriptMachinePhase)
         case quickSave
@@ -478,6 +510,7 @@ private actor PlayerSession {
         case recoverAutosave(String)
     }
     private var machine: ScriptMachine
+    private var titleCheckpoint: ScriptMachine?
     private var lastSafeMacExceptionBackupMachine: ScriptMachine?
     private var lastSafeMacExceptionBackupSample: (identity: UUID, steps: Int, sample: PrimarySaveSample)?
     private var tracedComposedSaveThumbnail = false
@@ -698,6 +731,19 @@ private actor PlayerSession {
             }
             try catalog.select(sourceFile: entry.source_file)
         }
+        if (try? catalog.resolve("script/title/main.s").sourceFile.lowercased().hasPrefix("data8.pack/")) == true {
+            // Older local replay receipts omit the reset modules because the
+            // route used to start and play without entering the reset dialog.
+            for (logical, digest) in [
+                ("script/reset/main.s", "08697ca9808116d13d455f445e7eaeb855dbb6a12836121a29d74fd45a02100a"),
+                ("script/sequence/onreset.s", "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"),
+            ] where (try? catalog.resolve(logical)) == nil {
+                let source = "data8.pack/" + logical
+                if catalog.reference(forPhysical: source)?.sourceSHA256 == digest {
+                    try catalog.select(sourceFile: source)
+                }
+            }
+        }
         let directSoundSettings: (channelCount: Int32, lockMilliseconds: Int32)? = {
             guard let variants = try? catalog.variants(for: "system/etc/game.txt"), !variants.isEmpty else {
                 return nil
@@ -805,6 +851,11 @@ private actor PlayerSession {
             _ = try ResourceImage.savedBlurRaster(data, source: source, descriptor: descriptor)
         }
         if let directory = saveDirectory {
+            do {
+                machine.mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.load(from: directory))
+            } catch {
+                FileHandle.standardError.write(Data("player_dialogue_history_import_issue=\(error)\n".utf8))
+            }
             // Acquire the existing verification template before slot admission.
             // A failed lookup still permits the established clear-slot path.
             try Task.checkCancellation()
@@ -1037,7 +1088,10 @@ private actor PlayerSession {
                 }
             }
             if machine.phase == .waiting { try machine.completeIndefiniteClickWait() }
-            else { try machine.dispatchStopCallback(click: true) }
+            else {
+                acknowledgeVisibleDialogue()
+                try machine.dispatchStopCallback(click: true)
+            }
         case .canvasClick(let x, let y, let titleButton):
             if var task = systemLoadTask {
                 guard titleButton == nil, task.phase == .waitingForEvent else {
@@ -1072,6 +1126,7 @@ private actor PlayerSession {
                     traceTitleButtonRouting(
                         "player_title_button_core_dispatch=index:\(titleButton) handle:\(selectedHandle.map(String.init) ?? "none") target:\(selectedHandle.flatMap(machine.titleButtonTarget) ?? "none") pointer:\(x),\(y) phase:\(machine.phase.rawValue)")
                 }
+                if titleButton == nil { acknowledgeVisibleDialogue() }
                 try machine.dispatchStopCallback(pointer: (x, y),
                                                  buttonIndex: titleButton, click: true)
             }
@@ -1107,6 +1162,12 @@ private actor PlayerSession {
             if machine.phase == .waiting {
                 try machine.completeIndefiniteClickWait()
             } else {
+                if machine.stopCallbackButtons.contains(where: {
+                    $0.value.index == index && $0.value.array.caseInsensitiveCompare(array) == .orderedSame &&
+                        machine.titleButtons[$0.key] == index && machine.titleButtonTarget($0.key) == "@@!start"
+                }) {
+                    prepareTitleExit()
+                }
                 try machine.dispatchStopCallback(pointer: (x, y), buttonIndex: index,
                                                  buttonArray: array, click: false)
             }
@@ -1117,6 +1178,12 @@ private actor PlayerSession {
             }
         case .choice(let index): try machine.dispatchStoryChoice(index)
         case .windowViewButton(let handle): try machine.dispatchWindowViewButton(handle)
+        case .restoreDialogueWindow: machine.restoreDialogueWindow()
+        case .dialogueClock(let ticks):
+            if isAutomaticDialogueWait {
+                let elapsed = try machine.sampleLiveDialogueSkipClock(ticks: ticks)
+                try machine.dispatchStopCallback(elapsedTicks: elapsed)
+            }
         case .openDialogueLog(let playback, let steps):
             if playback == playbackIdentity, steps == machine.playbackStatus.steps,
                machine.canDispatchDialogueLogShortcut(keyCode: Self.dialogueLogKey) {
@@ -1145,6 +1212,12 @@ private actor PlayerSession {
         let traceStartup = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_STARTUP_TIMING"] == "1"
         var tracedWait: ScriptLocation?
         while true {
+            if machine.phase == .waitingForFrame {
+                if !accelerated { await presentTimedFrame(playbackSnapshot()) }
+                try await Task.sleep(for: .milliseconds(16))
+                try machine.advanceLiveDialogueSkipDrawFrame(ticks: 16)
+                continue
+            }
             if machine.phase == .stopped, machine.scriptStepFailure != nil {
                 if let failure = machine.scriptStepFailure,
                    var safe = lastSafeMacExceptionBackupMachine {
@@ -1311,7 +1384,8 @@ private actor PlayerSession {
                     await presentTimedFrame(playbackSnapshot())
                 }
                 sampledPreviousWait = sample
-                let ticks = try await waitTicks(request.duration, sampleAccelerated: sample, frameStart: frameStart)
+                let wallTicks = try await waitTicks(request.duration, sampleAccelerated: sample, frameStart: frameStart)
+                let ticks = try machine.sampleLiveDialogueSkipClock(ticks: wallTicks)
                 try machine.advanceTimedStop(ticks: ticks)
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
@@ -1492,6 +1566,7 @@ private actor PlayerSession {
     }
 
     private func playbackSnapshot(movie: PlayerMovie? = nil) async -> PlayerState {
+        if titleCheckpoint == nil, machine.canStartFromTitle { titleCheckpoint = machine }
         let candidates = movie == nil ? machine.staticImageLayers.filter {
             $0.isTheoraResource && $0.selectedMember == 0 && $0.motionElapsedTicks != nil &&
                 !$0.unappliedTransform && $0.boundRasterPreview == nil
@@ -1607,6 +1682,19 @@ private actor PlayerSession {
 
     private static let dialogueFrameDigest = "4cc07581ee78126b0bbbafb7dfd9dbbcdb78d025ec687f0d910e22f79fea9b5b"
     private static let selectionTransitionDigest = "fb5447fa373ecc9aef1718d2cb2ff5f4b44f77c5e302bf88ac526cadb38208bb"
+
+    private func dialogueSurfaceOrigin(_ layer: ScriptMachine.StaticImageLayer) -> CGPoint? {
+        guard layer.resource.sourceSHA256 == "4cc07581ee78126b0bbbafb7dfd9dbbcdb78d025ec687f0d910e22f79fea9b5b",
+              let member = layer.selectedMember, let ticks = layer.motionElapsedTicks,
+              let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
+              let entry = recipe.scopedTextureKeys(keys)?.first(where: {
+                  $0.texture.texture_numbers?.first == 1 && $0.states.isEmpty
+              }),
+              recipe.embeddedTexture(layer.resource, slot: 1)?.name.hasPrefix("*MesSurface") == true,
+              let bounds = recipe.fullTextureRectangle(entry.texture, size: CGSize(width: 300, height: 50),
+                  host: CGAffineTransform(translationX: CGFloat(layer.x), y: CGFloat(layer.y))) else { return nil }
+        return bounds.origin
+    }
 
     private func dialogueFrameTextures(_ layer: ScriptMachine.StaticImageLayer,
                                       replacingMessageSurface: Bool = false) throws -> [DialogueFrameTexture]? {
@@ -1819,6 +1907,16 @@ private actor PlayerSession {
             points[handle] = CGPoint(x: CGFloat(x), y: CGFloat(y))
         }
         let messages = machine.messageTextLayers
+        let openingWhite = layers.contains { $0.resource.sourceSHA256 == Self.openingWhiteDigest }
+        let openingBamboo = layers.first { $0.resource.sourceSHA256 == Self.openingBambooDigest }
+        let openingOverlap = openingPresentationPending ? machine.linearSceneOverlap : nil
+        let openingPresentation = openingPresentationPending && isDialoguePresentationWait &&
+            (openingWhite || openingBamboo != nil)
+        let openingDialogueReady = messages.contains { $0.isVisible && $0.canvasBounds != nil }
+        if openingPresentationPending, openingBamboo != nil, openingDialogueReady,
+           !isDialoguePresentationWait, openingOverlap == nil {
+            openingPresentationPending = false
+        }
         let windowAnimation = windowControlState
         var unavailableLayers: [String] = []
         var unavailableLayerFailures: [UInt64: String] = [:]
@@ -1829,6 +1927,15 @@ private actor PlayerSession {
         let centerTextMasks = sampledCenterTextMasks(layers, messages: messages)
         var rendered: [PlayerLayer] = []
         func resolveLayer(_ layer: ScriptMachine.StaticImageLayer) -> PlayerLayer? {
+            let path = layer.resource.sourceFile.lowercased()
+            let upperDialogueMenu = path.contains("/avg/uppermenu/")
+            if openingPresentation {
+                // The opening's unbound text motion exposes its embedded
+                // sample bars when treated as a static raster.
+                if openingWhite, textEffectTime(layer) != nil,
+                   layer.boundRasterPreview == nil, layer.boundTextureLocations.isEmpty { return nil }
+                if !openingDialogueReady, upperDialogueMenu || path.contains("/avg/window/") { return nil }
+            }
             if portraitExitIsFinished(layer) { return nil }
             if isSystemLoadFrame, layer.resource.sourceSHA256 == "2b51a5003ff1e0663da31d3e0ccd2ec43f4baa2d0b88ffe67c35a257746cf9c7",
                layer.selectedMember == 0 {
@@ -1851,10 +1958,9 @@ private actor PlayerSession {
                     alignmentXPercent: 0, alignmentYPercent: 0, textureFilter: nil,
                     usesVolumeButtonOffsets: false, isWindowControl: false, isDialogBlack: true)
             }
-            // The dialogue cursor's explicit None action also occurs before a click wait.
-            if layer.resource.sourceFile.lowercased().hasSuffix("/avg/window/click.b"),
-               let index = layer.selectedMember, let names = recipe.motionNames(layer.resource),
-               names.indices.contains(Int(index)), names[Int(index)] == "None" {
+            // The audited cursor's None and Skip actions contain no draw keys.
+            let isDialogueCursor = layer.resource.sourceSHA256 == Self.dialogueCursorDigest
+            if isDialogueCursor, layer.selectedMember == 0 || layer.selectedMember == 3 {
                 return nil
             }
             func layerIssue(_ source: ScriptLocation, _ reason: String) -> String {
@@ -2107,7 +2213,8 @@ private actor PlayerSession {
                     return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: layer.x, y: layer.y,
                         priority: layer.priority, opacity: layer.opacity, scaleXPercent: 100, scaleYPercent: 100,
                         alignmentXPercent: 0, alignmentYPercent: 0, textureFilter: nil,
-                        usesVolumeButtonOffsets: false, isWindowControl: false, dialogueFrameTextures: textures)
+                        usesVolumeButtonOffsets: false, isWindowControl: false, dialogueFrameTextures: textures,
+                        messageSurfaceOrigin: hasLiveMessageSurface ? dialogueSurfaceOrigin(layer) : nil)
                 }
                 if let member = layer.selectedMember, let time = layer.motionElapsedTicks,
                    recipe.hasNoActiveDrawKey(layer.resource, selectedMember: member, time: time) {
@@ -2130,11 +2237,12 @@ private actor PlayerSession {
                     blur = nil
                 }
                 let titleIdleTexture = titleButtonLabelTexture(layer)
+                let isLockedTitleLabel = titleIdleTexture != nil && layer.researchButtonLocked == true
                 let titleButtonHasBoundImages = titleIdleTexture != nil ||
                     (machine.titleButtons[layer.id] != nil && !layer.boundTextureLocations.isEmpty &&
                      Self.composedButtonRasterHashes.contains(layer.resource.sourceSHA256))
                 let preferredTitleButtonRaster: Raster?
-                if titleButtonHasBoundImages {
+                if titleButtonHasBoundImages && !isLockedTitleLabel {
                     do {
                         preferredTitleButtonRaster = try composedButtonRasterCandidate(layer, timeOverride: 500)
                     } catch {
@@ -2162,7 +2270,7 @@ private actor PlayerSession {
                         raster = try staticRaster(titleIdleTexture, selectedMember: nil)
                         if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_BUTTONS"] == "1" {
                             FileHandle.standardError.write(Data(
-                                "player_title_button_idle_bound=\(layer.id) phase=\(machine.phase.rawValue) sha256=\(titleIdleTexture.sourceSHA256)\n".utf8))
+                                "player_title_button_idle_bound=\(layer.id) phase=\(machine.phase.rawValue) locked=\(isLockedTitleLabel) sha256=\(titleIdleTexture.sourceSHA256)\n".utf8))
                         }
                     } else if let voiceCheckAction,
                               let check = try composedButtonRasterCandidate(layer, timeOverride: 0,
@@ -2253,7 +2361,7 @@ private actor PlayerSession {
                     } catch {
                         unavailableLayers.append(layerIssue(layer.resource, "悬停图层 · \(error)"))
                     }
-                } else if let hover = layer.hoverResource {
+                } else if !isLockedTitleLabel, let hover = layer.hoverResource {
                     do { hoverImage = try staticRaster(hover, selectedMember: nil).image }
                     catch { unavailableLayers.append(layerIssue(hover, "悬停图层 · \(error)")) }
                 } else if let hoverMember = loadButtonHoverMember(layer, menuButtons: systemTaskMenuButtons,
@@ -2296,9 +2404,9 @@ private actor PlayerSession {
                     alignmentX = 50
                     alignmentY = 100
                 }
-                let volumeButton = layer.resource.byteOffset > 0 && layer.resource.sourceSHA256 ==
+                let volumeButton = layer.resource.sourceSHA256 ==
                     "63215beb5843f6cf52577c8202e350e80baaa8fc6b808255e093e125084383fa"
-                let systemButton = layer.resource.byteOffset > 0 && layer.resource.sourceSHA256 ==
+                let systemButton = layer.resource.sourceSHA256 ==
                     "fbdc9326ec004de7c81fe0e38724ab16ec1564349a01543444d8773bddd35e7a"
                 if systemButton || volumeButton {
                     // The slot-0 and slot-1 texture keys both anchor at their center.
@@ -2327,6 +2435,16 @@ private actor PlayerSession {
                 }
                 var motionOffset = boundMotion?.offset ?? .zero
                 var opacity = dialogFrameOpacity.map { UInt8((Int(layer.opacity) * Int($0) + 127) / 255) } ?? layer.opacity
+                if openingPresentation, let overlap = openingOverlap,
+                   layer.resource.sourceSHA256 == Self.openingWhiteDigest {
+                    opacity = UInt8(Int(opacity) * (255 - Int(overlap.opacity)) / 255)
+                } else if openingPresentation, openingOverlap == nil, let ticks = layer.motionElapsedTicks {
+                    let duration: Int32? = layer.resource.sourceSHA256 == Self.openingWhiteDigest ? 1500 :
+                        (layer.id == openingBamboo?.id ? 750 : nil)
+                    if let duration {
+                        opacity = UInt8(clamping: Int64(opacity) * Int64(min(max(ticks, 0), duration)) / Int64(duration))
+                    }
+                }
                 if (systemButton || volumeButton), layer.priority == 1550, let windowAnimation {
                     motionOffset.y += windowAnimation.y
                     opacity = UInt8(Int(opacity) * Int(windowAnimation.alpha) / 255)
@@ -2338,7 +2456,14 @@ private actor PlayerSession {
                                    motionOffset: motionOffset,
                                    alignmentXPercent: alignmentX, alignmentYPercent: alignmentY,
                                    textureFilter: layer.textureFilter ?? boundMotion?.sampling, usesVolumeButtonOffsets: volumeButton,
-                                   isWindowControl: systemButton || volumeButton)
+                                   isWindowControl: systemButton || volumeButton,
+                                   isLockedTitleLabel: isLockedTitleLabel, isUpperDialogueMenu: upperDialogueMenu,
+                                   isUpperScreenToggle: upperDialogueMenu &&
+                                    layer.boundTextureLocations[0]?.sourceFile.hasSuffix("/画面の切り替え_off.png") == true,
+                                   isFastForwardButton: systemButton &&
+                                    layer.boundTextureLocations[0]?.sourceFile.hasSuffix("/スキップ_off.png") == true,
+                                   isDialogueCursor: isDialogueCursor,
+                                   dialogueCursorAngle: Self.dialogueCursorAngle(layer))
                 if isSystemLoadFrame, usesBoundRaster, opacity > 0,
                    layer.boundRasterPreview?.sourceFile.hasPrefix("save-slot/") == true,
                    renderedLayer.bounds.intersects(CGRect(x: 0, y: 0, width: PlayerViewport.width, height: PlayerViewport.height)) {
@@ -2400,6 +2525,14 @@ private actor PlayerSession {
                 alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false, isWindowControl: false))
             if opacity == 255 { titleExitLayers.removeAll() }
         }
+        if let openingBamboo, openingPresentation || openingOverlap != nil, let white = Self.whitePixel {
+            // The white capture overlaps the background. The dialogue is
+            // above it and can appear while the overlap is still active.
+            rendered.append(PlayerLayer(id: PlayerLayer.openingWhiteOverlapID, image: white, hoverImage: nil,
+                x: 0, y: 0, priority: openingOverlap == nil ? openingBamboo.priority - 1 : openingBamboo.priority,
+                opacity: openingOverlap?.opacity ?? 255, scaleXPercent: 128000, scaleYPercent: 72000,
+                alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false, isWindowControl: false))
+        }
         rendered.sort { ($0.priority, $0.id) < ($1.priority, $1.id) }
         let layerDiagnostics: [String] = ProcessInfo.processInfo.environment["MANGEKYOU_PLAYER_LAYER_TRACE"] == "1"
             ? layers.map { layer in
@@ -2419,7 +2552,7 @@ private actor PlayerSession {
                 let boundRaster = layer.boundRasterPreview.map { $0.sourceFile } ?? "none"
                 let messageAlpha = layer.resource.sourceSHA256 == Self.centerTextDigest
                     ? " centerTextMask=\(centerTextMasks[layer.id] != nil) messageSurfaceAlpha=\(fullTextAlphas[layer.id].map(String.init) ?? (centerTextMasks[layer.id] == nil ? "unsupported" : "masked"))" : ""
-                return "id=\(layer.id) resource=\(layer.resource.sourceFile)#\(layer.resource.sourceSHA256) offset=\(layer.resource.byteOffset) length=\(layer.resource.byteLength) load=\(loadLocation) member=\(member) origin=\(layer.x),\(layer.y) priority=\(layer.priority) opacity=\(layer.opacity) scale=\(layer.scaleXPercent),\(layer.scaleYPercent) alignment=\(layer.alignmentXPercent),\(layer.alignmentYPercent) motionTicks=\(motionTicks) sampledTypes=\(sampledTypes) noActiveDraw=\(noActiveDraw) motionAdvancing=\(layer.motionIsAdvancing) unapplied=\(layer.unappliedTransform) raster=\(raster) bounds=\(bounds.origin.x),\(bounds.origin.y),\(bounds.width),\(bounds.height) boundRaster=\(boundRaster)\(messageAlpha)"
+                return "id=\(layer.id) resource=\(layer.resource.sourceFile)#\(layer.resource.sourceSHA256) offset=\(layer.resource.byteOffset) length=\(layer.resource.byteLength) load=\(loadLocation) member=\(member) origin=\(layer.x),\(layer.y) priority=\(layer.priority) opacity=\(layer.opacity) scale=\(layer.scaleXPercent),\(layer.scaleYPercent) alignment=\(layer.alignmentXPercent),\(layer.alignmentYPercent) motionTicks=\(motionTicks) sampledTypes=\(sampledTypes) noActiveDraw=\(noActiveDraw) motionAdvancing=\(layer.motionIsAdvancing) unapplied=\(layer.unappliedTransform) raster=\(raster) bounds=\(bounds.origin.x),\(bounds.origin.y),\(bounds.width),\(bounds.height) boundRaster=\(boundRaster) drawnOpacity=\(visual?.opacity ?? 0)\(messageAlpha)"
             }
             : []
         var scrollbar: ScriptMachine.DialogueLogScrollbar?
@@ -2444,7 +2577,9 @@ private actor PlayerSession {
             }
         }
         let bottomWindowIDs = Set(layers.filter {
-            $0.priority == 1550 && $0.resource.sourceFile.lowercased().contains("/avg/window/")
+            // Controls parked below the canvas do not belong to the visible row.
+            $0.priority == 1550 && $0.resource.sourceFile.lowercased().contains("/avg/window/") &&
+                (0..<Int32(PlayerViewport.height)).contains($0.y)
         }.map(\.id))
         if let bottomEdge = rendered.filter({ bottomWindowIDs.contains($0.id) }).map({ $0.bounds.maxY }).max(),
            bottomEdge > PlayerViewport.height, bottomEdge - PlayerViewport.height <= 80 {
@@ -2526,10 +2661,12 @@ private actor PlayerSession {
         }
         return PlayerState(playbackIdentity: playbackIdentity, cutinSource: cutinSource, cutin: cutin, status: machine.playbackStatus, buttonSounds: buttonSounds, choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
                            choiceTextStyles: visibleChoiceButtons.keys.reduce(into: [:]) { $0[$1] = machine.storyChoiceTextStyle($1) },
-                           waitingForChoice: machine.isWaitingForStoryChoice, windowViewButton: machine.windowViewButton,
+                           waitingForChoice: machine.isWaitingForStoryChoice,
+                           windowViewButton: machine.windowViewButton,
                            windowLoadButton: machine.windowLoadButton,
                            windowSaveButton: machine.windowSaveButton,
                            dialogueWindowHidden: machine.isDialogueWindowHidden,
+                           dialogueFastForwardActive: !isSystemLoadFrame && machine.liveDialogueSkipIsActive,
                            isSystemLoadFrame: isSystemLoadFrame,
                            isSystemSaveTask: isSystemLoadFrame && isSystemSaveTask,
                            loadConfirmationButtons: (isSystemLoadFrame || machine.isWaitingForStartupBackupConfirmation)
@@ -2539,6 +2676,8 @@ private actor PlayerSession {
                            isWaitingForStartupBackupConfirmation: machine.isWaitingForStartupBackupConfirmation,
                            isWaitingForTitleQuitConfirmation: isSystemLoadFrame && isTitleQuitTask &&
                                 machine.isWaitingForLoadConfirmation,
+                           isWaitingForTitleResetConfirmation: isSystemLoadFrame &&
+                                systemLoadTaskEntryLabel?.lowercased() == "@@!reset" && machine.isWaitingForLoadConfirmation,
                            titleQuitCompleted: titleQuitCompleted,
                            titleQuitCleanupIssue: titleQuitCleanupIssue,
                            displayConfigurationHostRequest: machine.displayConfigurationHostRequest,
@@ -2559,7 +2698,8 @@ private actor PlayerSession {
                            waitingForClick: machine.phase == .waiting && machine.clickWaitRemaining == -1,
                            timedWaitRemaining: machine.phase == .waiting ? machine.clickWaitRemaining : nil,
                            fullTextAlphas: fullTextAlphas, centerTextMasks: centerTextMasks,
-                           messageLayers: messages, layers: rendered,
+                           messageLayers: openingPresentation ? messages.filter { $0.canvasBounds != nil } : messages,
+                           layers: rendered,
                            layerDiagnostics: layerDiagnostics,
                            pendingOpacityImages: machine.pendingOpacityImages,
                            unavailableLayers: unavailableLayers, unavailableLayerFailures: unavailableLayerFailures,
@@ -2722,6 +2862,7 @@ private actor PlayerSession {
         let otherEndpoints: [Int32: Int32] = [4: .max, 16: .max, 26: 400]
         return layers.contains { layer in
             if layer.motionIsAdvancing, isTitleSceneMotion(layer) { return true }
+            if layer.motionIsAdvancing, Self.dialogueCursorAngle(layer) != nil { return true }
             if layer.resource.sourceSHA256 == Self.dialogueFrameDigest {
                 // Enable repeats the same two draw keys. Disable reaches a
                 // non-drawing key at 250 ticks and stays there.
@@ -2754,6 +2895,7 @@ private actor PlayerSession {
 
     private var titleSceneSample: (id: UInt64, tick: Int32, frame: PlayerLayer?)?
     private var titleExitLayers: [PlayerLayer] = []
+    private var openingPresentationPending = false
     private static let startupStoryModule = "Scenario\\Root.s"
     private var storyModulePreparationStarted = false
     private var preparedStoryModule: ScriptProgram?
@@ -2784,6 +2926,16 @@ private actor PlayerSession {
         // The start handler clears the title objects before its 1000 ms fade.
         // Keep the outgoing surfaces available until that fade has finished.
         titleExitLayers = snapshot().layers
+        openingPresentationPending = true
+    }
+
+    private func acknowledgeVisibleDialogue() {
+        guard let key = machine.acknowledgeVisibleDialogueForReadHistory(), let saveDirectory else { return }
+        do {
+            machine.mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.record(key, in: saveDirectory))
+        } catch {
+            FileHandle.standardError.write(Data("player_dialogue_history_write_issue=\(error)\n".utf8))
+        }
     }
 
     private var isDialoguePresentationWait: Bool {
@@ -3157,14 +3309,23 @@ private actor PlayerSession {
             isAdditiveFlash: blend != 1, noiseMovieFrameIndex: frameIndex, noiseMovieTicks: ticks)
     }
 
-    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, timerDue: Bool, timedImageLayers: [PlayerLayer])? {
+    private var isAutomaticDialogueWait: Bool {
+        machine.isResearchMessageAutoWait && (2...5).contains(machine.researchMessageWaitPlayMode)
+    }
+
+    func stopDialogueFastForward() {
+        machine.cancelLiveDialogueSkip()
+    }
+
+    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, openingOverlapOpacity: UInt8?, timerDue: Bool, automaticDialogue: Bool, timedImageLayers: [PlayerLayer])? {
         // The load screen is rendered by a separate machine with its own layer IDs.
         guard !Task.isCancelled, !accelerated, systemLoadTask == nil, machine.moviePlaybackRequest == nil,
               machine.phase == .waitingForEvent || (machine.phase == .waiting && machine.clickWaitRemaining == -1),
               ticks > 0 else { return nil }
         guard hasActiveBoundMotion || machine.ticksUntilOpacityEndpoint != nil ||
                 machine.ticksUntilPlacementEndpoint != nil || machine.ticksUntilTimer != nil ||
-                machine.savedCaptureFade != nil else { return nil }
+                machine.savedCaptureFade != nil || isAutomaticDialogueWait ||
+                (openingPresentationPending && machine.linearSceneOverlap != nil) else { return nil }
         machine.advanceTimerClock(ticks: ticks)
         machine.advanceVisualClock(ticks: ticks)
         let layers = machine.staticImageLayers.filter { !portraitExitIsFinished($0) }
@@ -3232,7 +3393,8 @@ private actor PlayerSession {
                 }), windowControlState, machine.pendingOpacityImages,
                 Set(layers.filter { (textEffectTime($0) ?? 0) >= 1000 }.map(\.id)),
                 cutinID.flatMap { id in layers.first { $0.id == id }.flatMap(cutinLayer) },
-                machine.savedCaptureFade?.opacity, machine.ticksUntilTimer == 0, timedImageLayers)
+                machine.savedCaptureFade?.opacity, openingPresentationPending ? machine.linearSceneOverlap?.opacity : nil,
+                machine.ticksUntilTimer == 0, isAutomaticDialogueWait, timedImageLayers)
     }
 
     func reachChoiceTimerDeadline() throws -> Int32 {
@@ -3505,6 +3667,16 @@ private actor PlayerSession {
             titleQuitCleanupIssue = machine.lastSaveWriteIssue
             titleQuitCompleted = true
             FileHandle.standardError.write(Data("player_title_quit_finished=1 cleanup_issue=\(titleQuitCleanupIssue ?? "-")\n".utf8))
+        } else if task.linkedTitleResetRequested {
+            guard let titleCheckpoint else { throw ResourceError.rejected("title_checkpoint_unavailable") }
+            try machine.restartAfterLinkedTitleReset(task, titleCheckpoint: titleCheckpoint)
+            hostedAudioIDs.removeAll()
+            lastSafeMacExceptionBackupMachine = nil
+            lastSafeMacExceptionBackupSample = nil
+            restoredDisplay = nil
+            playbackIdentity = UUID()
+            openingPresentationPending = false
+            titleExitLayers.removeAll()
         } else {
             try machine.finishSystemLoadTask(task)
         }
@@ -3781,6 +3953,17 @@ private actor PlayerSession {
     }
 
     private static let titleButtonContainerDigest = "0f49b2d5f24def184da0c66b5facc9c4ee743e284fb4ef616d2fee6083ebdc77"
+    private static let openingWhiteDigest = "f367f2617668806504ae0ee370797a2adf39ba5afc72b78631bc249a09dcbbee"
+    private static let dialogueCursorDigest = "89f5846d3ab5b70e012456b625a27ddd9ae3146376651881b2d01082276e57e9"
+
+    fileprivate static func dialogueCursorAngle(_ layer: ScriptMachine.StaticImageLayer) -> Double? {
+        guard layer.resource.sourceSHA256 == dialogueCursorDigest,
+              layer.selectedMember == 1 || layer.selectedMember == 2,
+              let ticks = layer.motionElapsedTicks, ticks >= 0 else { return nil }
+        // Click and Auto share a texture key from 0° to −360° in 1000 ticks.
+        return -Double(ticks % 1000) * 0.36
+    }
+    private static let openingBambooDigest = "e45b5d2102f9a311a035625a4b2448abbb86787e8e9b5835d3234c7295f27416"
 
     private func titleButtonLabelTexture(_ layer: ScriptMachine.StaticImageLayer) -> ScriptLocation? {
         // Interactivity ends as soon as the callback starts, but the title
@@ -4025,7 +4208,9 @@ private actor PlayerSession {
         }
         switch layer.resource.sourceSHA256 {
         case "400cb4180e929809d3597d64f3264e1b12cf3dfa234683634115e7d027b9152e",
-             "02f7eb18b303fc76bf68c084933a8b8f18280965a91f899c16159ee704f1c7cd":
+             "02f7eb18b303fc76bf68c084933a8b8f18280965a91f899c16159ee704f1c7cd",
+             "fbdc9326ec004de7c81fe0e38724ab16ec1564349a01543444d8773bddd35e7a",
+             "fb2b39825a60370717f447cba91a1c08289c94f2d395cdf04f76020d552e3352":
             return layer.boundTextureLocations[0]
         default:
             return nil
@@ -4501,6 +4686,7 @@ struct PlayerWindow: View {
     private var playerMenuContext: PlayerMenuContext {
         var titleItems: [PlayerMenuItem] = []
         var playbackItems: [PlayerMenuItem] = []
+        var loadPages: [PlayerMenuItem] = []
         if let frame = state {
             if let start = frame.titleStartButton {
                 titleItems.append(.init(id: "player.start", title: "开始游戏", enabled: work == nil) {
@@ -4531,6 +4717,49 @@ struct PlayerWindow: View {
                     sendWindowTask(.load, handle: handle, from: frame)
                 })
             }
+            if !frame.dialogueWindowHidden, !frame.isSystemLoadFrame {
+                for layer in frame.layers where layer.isUpperDialogueMenu && layer.opacity > 0 {
+                    if layer.isUpperScreenToggle {
+                        playbackItems.append(.init(id: "player.upperScreenToggle",
+                                                   title: "窗口与全屏切换", enabled: work == nil) {
+                            NSApp.keyWindow?.toggleFullScreen(nil)
+                        })
+                    } else if let target = frame.stopCallbackButtons[layer.id], target.array == "uppermenu_button",
+                              (0...1).contains(target.index) {
+                        let title = target.index == 0 ? "退出游戏" : "返回标题"
+                        playbackItems.append(.init(id: "player.upperMenu.\(target.index)",
+                                                   title: title, enabled: work == nil) {
+                            playButtonAudio(frame.buttonSounds[layer.id]?[1])
+                            send(.scriptButtonClick(x: Int32(layer.bounds.midX), y: Int32(layer.bounds.midY),
+                                                    array: target.array, index: target.index))
+                        })
+                    }
+                }
+            }
+            if frame.dialogueFastForwardActive {
+                playbackItems.append(.init(id: "player.stopFastForward", title: "停止快进", enabled: true) {
+                    Task { await session?.stopDialogueFastForward() }
+                })
+            }
+            if frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation {
+                if let cancel = frame.layers.first(where: { frame.loadCancelButton == $0.id }) {
+                    playbackItems.append(.init(id: "player.load.back", title: "返回标题", enabled: work == nil) {
+                        playButtonAudio(frame.buttonSounds[cancel.id]?[1])
+                        send(.loadMenuButton(cancel.id, x: Int32(cancel.bounds.midX), y: Int32(cancel.bounds.midY)))
+                    })
+                }
+                loadPages = frame.loadPageIndices.sorted { ($0.value, $0.key) < ($1.value, $1.key) }.compactMap { page in
+                    let point = frame.layers.first(where: { $0.id == page.key }).map {
+                        CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)
+                    } ?? frame.loadPageButtonPoints[page.key]
+                    guard let point else { return nil }
+                    return .init(id: "player.load.page.\(page.value)", title: "第 \(Int64(page.value) + 1) 页",
+                                 enabled: work == nil, isSelected: frame.checkedLoadPageButtons.contains(page.key)) {
+                        playButtonAudio(frame.buttonSounds[page.key]?[1])
+                        send(.loadMenuButton(page.key, x: Int32(point.x), y: Int32(point.y)))
+                    }
+                }
+            }
         }
         playbackItems.append(.init(id: "player.history", title: "对话记录",
                                    enabled: work == nil && session != nil && video == nil, perform: openHistory))
@@ -4545,7 +4774,7 @@ struct PlayerWindow: View {
         })
         playbackItems.append(.init(id: "player.stop", title: "停止试玩",
                                    enabled: work != nil || session != nil, perform: stopSession))
-        return .init(titleItems: titleItems, playbackItems: playbackItems)
+        return .init(titleItems: titleItems, playbackItems: playbackItems, loadPages: loadPages)
     }
 
     var body: some View {
@@ -4586,8 +4815,8 @@ struct PlayerWindow: View {
                     .layoutPriority(1)
                     .background(.black)
                     .background {
-                        if state.isDialogueLogFrame {
-                            let dragTarget = state.dialogueLogScrollbar.flatMap { bar -> PlayerLogPointerInput.DragTarget? in
+                        if state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueFastForwardActive {
+                            let dragTarget = state.dialogueLogScrollbar.flatMap { bar -> PlayerCanvasPointerInput.DragTarget? in
                                 guard !bar.locked, bar.maximum > 0 else { return nil }
                                 let track = CGRect(x: Int(bar.x), y: Int(bar.y),
                                     width: Int(ScriptMachine.DialogueLogScrollbar.trackWidth),
@@ -4595,9 +4824,14 @@ struct PlayerWindow: View {
                                 guard let thumb = state.layers.first(where: { $0.id == PlayerLayer.logScrollbarThumbID }) else { return nil }
                                 return .init(track: track, thumb: thumb.bounds)
                             }
-                            PlayerLogPointerInput(dragTarget: dragTarget,
-                                onWheel: { send(.scrollDialogueLog($0)) },
-                                onDrag: { send(.dragDialogueLogScrollbar($0)) })
+                            PlayerCanvasPointerInput(dragTarget: dragTarget,
+                                onWheel: state.isDialogueLogFrame ? { send(.scrollDialogueLog($0)) } : nil,
+                                onDrag: state.isDialogueLogFrame ? { send(.dragDialogueLogScrollbar($0)) } : nil,
+                                onRestoreDialogue: state.dialogueWindowHidden && !state.isSystemLoadFrame
+                                    ? { send(.restoreDialogueWindow) } : nil,
+                                stopFastForwardTarget: state.layers.first(where: { $0.isFastForwardButton })?.bounds,
+                                onStopFastForward: state.dialogueFastForwardActive
+                                    ? { Task { await session?.stopDialogueFastForward() } } : nil)
                                     .allowsHitTesting(false)
                         }
                     }
@@ -4651,6 +4885,19 @@ struct PlayerWindow: View {
                                                     .accessibilityLabel(Text("读取存档"))
                                                     .accessibilityIdentifier("player.windowLoadButton")
                                                 }
+                                                if let handle = state.windowSaveButton {
+                                                    Button("保存存档") {
+                                                        sendWindowTask(.save, handle: handle, from: state)
+                                                    }
+                                                    .accessibilityIdentifier("player.windowSaveButton")
+                                                }
+                                                if !state.dialogueWindowHidden, let handle = state.windowViewButton {
+                                                    Button("隐藏对白") {
+                                                        playButtonAudio(state.buttonSounds[handle]?[1])
+                                                        send(.windowViewButton(handle))
+                                                    }
+                                                    .accessibilityIdentifier("player.windowViewButton")
+                                                }
                                                 ForEach(Array(menuHandles.enumerated()), id: \.element) { item in
                                                     let handle = item.element
                                                     let label = state.systemTaskSlotAccessibilityLabels[handle] ??
@@ -4694,6 +4941,21 @@ struct PlayerWindow: View {
                                         GeometryReader { hitGeometry in
                                             let canvasBounds = CGRect(x: 0, y: 0,
                                                 width: PlayerViewport.width, height: PlayerViewport.height)
+                                            if upperDialogueMenuVisible(state),
+                                               let layer = state.layers.first(where: { $0.isUpperScreenToggle && $0.opacity > 0 }) {
+                                                let bounds = PlayerViewport(hitGeometry.size).displayRect(layer.bounds)
+                                                Button {
+                                                    playButtonAudio(state.buttonSounds[layer.id]?[1])
+                                                    NSApp.keyWindow?.toggleFullScreen(nil)
+                                                } label: {
+                                                    Color.clear.contentShape(Rectangle())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .accessibilityLabel("窗口与全屏切换")
+                                                .accessibilityIdentifier("player.upperScreenToggle")
+                                                .frame(width: bounds.width, height: bounds.height)
+                                                .position(x: bounds.midX, y: bounds.midY)
+                                            }
                                             ForEach(state.soundmodeBarControls.filter { $0.knob != nil && !$0.locked }) { bar in
                                                 let bounds = PlayerViewport(hitGeometry.size).displayRect(CGRect(
                                                     x: Int(bar.origin.x), y: Int(bar.origin.y),
@@ -4717,7 +4979,9 @@ struct PlayerWindow: View {
                                             ForEach(state.stopCallbackButtons.keys.sorted(), id: \.self) { handle in
                                                 if let target = state.stopCallbackButtons[handle],
                                                    let layer = state.layers.last(where: { $0.id == handle }),
-                                                   layer.opacity > 0 {
+                                                   layer.opacity > 0,
+                                                   !state.dialogueWindowHidden || !layer.isWindowControl,
+                                                   !layer.isUpperDialogueMenu || upperDialogueMenuVisible(state) {
                                                     let hitBounds = layer.bounds.intersection(canvasBounds)
                                                     if !hitBounds.isNull, !hitBounds.isEmpty {
                                                         let bounds = PlayerViewport(hitGeometry.size).displayRect(hitBounds)
@@ -4729,6 +4993,21 @@ struct PlayerWindow: View {
                                                             case "thumbutton": return "CG 缩略图 \(target.index + 1)"
                                                             case "viewbutton": return "查看器按钮 \(target.index + 1)"
                                                             case "pagebutton": return "CG 页面按钮 \(target.index + 1)"
+                                                            case "textskipbutton": return target.index == 1 ? "仅快进已读文字" : "快进全部文字"
+                                                            case "sysbutton":
+                                                                switch target.index {
+                                                                case 2: return "自动模式"
+                                                                case 3: return "快进"
+                                                                case 8: return "设置"
+                                                                default: break
+                                                                }
+                                                                return "界面按钮 \(target.index + 1)"
+                                                            case "uppermenu_button":
+                                                                switch target.index {
+                                                                case 0: return "退出游戏"
+                                                                case 1: return "返回标题"
+                                                                default: return "窗口与全屏切换"
+                                                                }
                                                             default: return "界面按钮 \(target.index + 1)"
                                                             }
                                                         }()
@@ -4829,8 +5108,15 @@ struct PlayerWindow: View {
                                             }
                                             return
                                         }
-                                        // Window controls own their hit area even while their script callbacks are unavailable.
-                                        if let control = state.layers.last(where: { $0.isWindowControl && $0.containsInteractivePoint(point) }) {
+                                        if upperDialogueMenuVisible(state), state.layers.contains(where: {
+                                            $0.isUpperScreenToggle && $0.opacity > 0 && $0.containsInteractivePoint(point)
+                                        }) { return }
+                                        // These three controls have dedicated host routes. Other
+                                        // window buttons use the script callback hit areas above.
+                                        if let control = state.layers.last(where: {
+                                            ($0.id == state.windowViewButton || $0.id == state.windowLoadButton ||
+                                                $0.id == state.windowSaveButton) && $0.containsInteractivePoint(point)
+                                        }) {
                                             if control.id == state.windowViewButton {
                                                 playButtonAudio(state.buttonSounds[control.id]?[1])
                                                 send(.windowViewButton(control.id))
@@ -4851,7 +5137,8 @@ struct PlayerWindow: View {
                                             return
                                         }
                                         if state.layers.contains(where: {
-                                            state.stopCallbackButtons[$0.id] != nil && $0.containsInteractivePoint(point)
+                                            state.stopCallbackButtons[$0.id] != nil && $0.containsInteractivePoint(point) &&
+                                                (!$0.isUpperDialogueMenu || upperDialogueMenuVisible(state))
                                         }) {
                                             // A real transparent SwiftUI button sits over each callback hit region.
                                             // Do not also dispatch the canvas fallback for the same tap.
@@ -4879,12 +5166,14 @@ struct PlayerWindow: View {
                 }
                 if state.isWaitingForLoadConfirmation {
                     HStack {
-                        Button(state.isWaitingForTitleQuitConfirmation ? "退出" :
+                        Button(state.isWaitingForTitleResetConfirmation ? "返回标题" :
+                            state.isWaitingForTitleQuitConfirmation ? "退出" :
                             (state.isWaitingForSaveDeletionConfirmation ? "删除此存档" :
                                 (state.isSystemSaveTask ? "覆盖此存档" : "读取此存档"))) {
                             send(.loadConfirmation(true))
                         }
-                        Button(state.isWaitingForTitleQuitConfirmation ? "取消退出" :
+                        Button(state.isWaitingForTitleResetConfirmation ? "取消" :
+                            state.isWaitingForTitleQuitConfirmation ? "取消退出" :
                             (state.isWaitingForSaveDeletionConfirmation ? "取消删除" :
                                 (state.isSystemSaveTask ? "取消保存" : "取消读取"))) {
                             send(.loadConfirmation(false))
@@ -4892,40 +5181,7 @@ struct PlayerWindow: View {
                     }
                     .disabled(work != nil)
                 }
-                if state.isSystemLoadFrame {
-                    HStack {
-                        if let cancel = state.layers.first(where: { state.loadCancelButton == $0.id }) {
-                            Button("返回标题") {
-                                playButtonAudio(state.buttonSounds[cancel.id]?[1])
-                                send(.loadMenuButton(cancel.id, x: Int32(cancel.bounds.midX), y: Int32(cancel.bounds.midY)))
-                            }
-                            .disabled(work != nil)
-                        }
-                        if !state.loadPageIndices.isEmpty {
-                            let pages = state.loadPageIndices.sorted { ($0.value, $0.key) < ($1.value, $1.key) }
-                            Menu("读档页码") {
-                                ForEach(pages, id: \.key) { page in
-                                    let point = state.layers.first(where: { $0.id == page.key }).map {
-                                        CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)
-                                    } ?? state.loadPageButtonPoints[page.key]
-                                    if let point {
-                                        let selected = state.checkedLoadPageButtons.contains(page.key)
-                                        Button {
-                                            playButtonAudio(state.buttonSounds[page.key]?[1])
-                                            send(.loadMenuButton(page.key, x: Int32(point.x), y: Int32(point.y)))
-                                        } label: {
-                                            let name = "第 \(Int64(page.value) + 1) 页"
-                                            if selected { Label(name, systemImage: "checkmark") }
-                                            else { Text(name) }
-                                        }
-                                        .accessibilityAddTraits(selected ? .isSelected : [])
-                                    }
-                                }
-                            }
-                            .disabled(work != nil)
-                        }
-                    }
-                } else if !state.choices.isEmpty {
+                if !state.isSystemLoadFrame, !state.choices.isEmpty {
                     HStack {
                         ForEach(state.choices, id: \.self) { choice in
                             Button(state.choiceText[choice] ?? "选项 \(choice + 1)") {
@@ -5096,6 +5352,7 @@ struct PlayerWindow: View {
             state.layers.last {
                 (!state.isSystemLoadFrame || (state.isWaitingForLoadConfirmation
                     ? state.loadConfirmationButtons[$0.id] != nil : state.systemTaskMenuButtons.contains($0.id))) &&
+                    (!$0.isUpperDialogueMenu || upperDialogueMenuVisible(state)) &&
                     ($0.hoverImage != nil || state.buttonSounds[$0.id] != nil) && $0.containsInteractivePoint(location)
             }?.id
         }
@@ -5103,6 +5360,12 @@ struct PlayerWindow: View {
             hoveredButton = hovered
             if let hovered { playButtonAudio(state.buttonSounds[hovered]?[0]) }
         }
+    }
+
+    private func upperDialogueMenuVisible(_ state: PlayerState) -> Bool {
+        guard let point = canvasPointer, (0..<100).contains(point.y) else { return false }
+        return !state.dialogueWindowHidden && !state.isSystemLoadFrame &&
+            state.messageLayers.contains { $0.isVisible && $0.canvasBounds != nil }
     }
 
     private func updatePointer(_ point: CGPoint?, state: PlayerState) {
@@ -5208,7 +5471,7 @@ struct PlayerWindow: View {
             if (runningIdleTimer || (state?.isSystemLoadFrame == true && state?.status.phase == .waitingForEvent)),
                inputDuringIdleTimer == nil {
                 switch input {
-                case .scriptButtonClick, .canvasClick, .windowViewButton,
+                case .scriptButtonClick, .canvasClick, .windowViewButton, .restoreDialogueWindow, .windowTask,
                      .loadMenuButton, .loadConfirmation, .loadMenuEscape:
                     inputDuringIdleTimer = input
                     if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
@@ -5265,9 +5528,10 @@ struct PlayerWindow: View {
             guard state?.isSystemLoadFrame != true, state?.isWaitingForStartupBackupConfirmation != true else { return }
         }
         idleVisuals?.cancel()
-        if case .timerTick = input {
+        switch input {
+        case .timerTick, .dialogueClock:
             runningIdleTimer = true
-        } else {
+        default:
             issue = nil
         }
         let id = UUID()
@@ -5387,6 +5651,7 @@ struct PlayerWindow: View {
                 var loggedFrames = 0
                 var loggedSceneFrames = 0
                 var loggedMotionFrames = 0
+                var dialogueTicks: Int32 = 0
                 while !Task.isCancelled {
                     do {
                         if state?.canStartFromTitle == true {
@@ -5423,6 +5688,7 @@ struct PlayerWindow: View {
                             return true
                         }
                         if layer.id == PlayerLayer.savedCaptureID { return values.savedCaptureOpacity == nil }
+                        if layer.id == PlayerLayer.openingWhiteOverlapID { return values.openingOverlapOpacity == nil }
                         if values.layers[layer.id] == nil {
                             if launch != nil {
                                 FileHandle.standardError.write(Data("player_idle_layer_removed=\(layer.id)\n".utf8))
@@ -5438,7 +5704,15 @@ struct PlayerWindow: View {
                             next.layers[index].opacity = opacity
                             continue
                         }
+                        if next.layers[index].id == PlayerLayer.openingWhiteOverlapID,
+                           let opacity = values.openingOverlapOpacity {
+                            next.layers[index].opacity = opacity
+                            continue
+                        }
                         guard let layer = values.layers[next.layers[index].id] else { continue }
+                        if next.layers[index].isDialogueCursor {
+                            next.layers[index].dialogueCursorAngle = PlayerSession.dialogueCursorAngle(layer)
+                        }
                         if next.layers[index].isAdditiveParticleOverlay {
                             next.layers[index].priority = layer.priority
                             continue
@@ -5516,6 +5790,15 @@ struct PlayerWindow: View {
                     if values.timerDue, !showingHistory {
                         send(.timerTick)
                         return
+                    }
+                    if values.automaticDialogue, !showingHistory {
+                        dialogueTicks += min(ticks, 250)
+                        if dialogueTicks >= 50 {
+                            send(.dialogueClock(dialogueTicks))
+                            return
+                        }
+                    } else {
+                        dialogueTicks = 0
                     }
                     if launch?.advanceToOpacity == true, loggedFrames < 256 {
                         let translucent = next.layers.filter { (1..<255).contains($0.opacity) }.count
@@ -6924,9 +7207,15 @@ struct PlayerWindow: View {
                         show(restored)
                         let saving = ["@@!save", "@@!quicksave"].contains(task.entryLabel.lowercased())
                         let log = task.entryLabel.lowercased() == "@@!log"
-                        let message = task.entryLabel.lowercased() == "@@!quit" ? "无法启动退出，已返回标题。" :
-                            (saving ? "保存失败，已返回游戏。" :
-                                (log ? "无法打开日志，已返回游戏。" : "无法打开读档菜单，已返回游戏。"))
+                        let message: String
+                        switch task.entryLabel.lowercased() {
+                        case "@@!quit": message = "无法启动退出，已恢复游戏画面。"
+                        case "@@!reset": message = "无法返回标题，已恢复游戏画面。"
+                        case "@@!config": message = "无法打开设置，已恢复游戏画面。"
+                        default:
+                            message = saving ? "保存失败，已返回游戏。" :
+                                (log ? "无法打开日志，已返回游戏。" : "无法打开读档菜单，已返回游戏。")
+                        }
                         issue = restored.isTerminal ? reason : "\(message)\n\(reason)"
                         if launch != nil {
                             FileHandle.standardError.write(Data("player_load_startup_recovered phase=\(restored.status.phase) steps=\(restored.status.steps) cause=\(error) failed_at=\(failedAt?.sourceFile ?? "-"):\(failedAt?.lineNumber ?? 0):\(failedAt?.byteOffset ?? 0) save_write_issue=\(saveWriteIssue ?? "-")\n".utf8))
@@ -7218,8 +7507,8 @@ struct PlayerWindow: View {
         let scaleY = CGFloat(background?.scaleYPercent ?? layer.scaleYPercent) / 100
         guard let bounds = layer.canvasBounds, scaleX != 0, scaleY != 0 else { return nil }
         // Idle visual updates move the raster while message bounds retain their snapshot origin.
-        let offsetX = background.map { $0.bounds.minX - CGFloat(layer.x) } ?? 0
-        let offsetY = background.map { $0.bounds.minY - CGFloat(layer.y) } ?? 0
+        let offsetX = background.map { ($0.messageSurfaceOrigin?.x ?? $0.bounds.minX) - CGFloat(layer.x) } ?? 0
+        let offsetY = background.map { ($0.messageSurfaceOrigin?.y ?? $0.bounds.minY) - CGFloat(layer.y) } ?? 0
         let frame = viewport.displayRect(CGRect(x: CGFloat(bounds[0]) + offsetX, y: CGFloat(bounds[1]) + offsetY,
             width: CGFloat(bounds[2] - bounds[0]), height: CGFloat(bounds[3] - bounds[1])))
         guard !frame.isEmpty else { return nil }
@@ -7326,6 +7615,7 @@ struct PlayerWindow: View {
     private func sceneCanvas(_ state: PlayerState, showPointerHover: Bool = true,
                              includes: @escaping (Int32, UInt64) -> Bool) -> some View {
         let hoveredButton = showPointerHover ? self.hoveredButton : nil
+        let showUpperDialogueMenu = showPointerHover && upperDialogueMenuVisible(state)
         let traceTitleCanvas = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_CANVAS"] == "1"
         let traceDialogueCanvas = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DIALOGUE_CANVAS"] == "1"
         return Canvas { canvas, size in
@@ -7348,6 +7638,7 @@ struct PlayerWindow: View {
                 state.layers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
             )
             var nextMessage = 0
+            var dialogueEnd: CGPoint?
             func drawMessage(_ layer: ScriptMachine.MessageTextLayer) {
                 let background = backgrounds[layer.id]
                 // A message and its raster can share the same script image object.
@@ -7405,6 +7696,14 @@ struct PlayerWindow: View {
                 let typesetter = CTFramesetterCreateWithAttributedString(text)
                 let path = CGPath(rect: CGRect(origin: .zero, size: frame.size), transform: nil)
                 let textFrame = CTFramesetterCreateFrame(typesetter, CFRange(), path, nil)
+                if background?.messageSurfaceOrigin != nil, text.length > 0,
+                   let lines = CTFrameGetLines(textFrame) as? [CTLine], let lastLine = lines.last {
+                    var baseline = CGPoint.zero
+                    CTFrameGetLineOrigins(textFrame, CFRange(location: lines.count - 1, length: 1), &baseline)
+                    let lineWidth = CTLineGetTypographicBounds(lastLine, nil, nil, nil)
+                    dialogueEnd = CGPoint(x: frame.minX + baseline.x + lineWidth,
+                                          y: frame.maxY - baseline.y).applying(geometry.transform)
+                }
                 context.withCGContext { graphics in
                     graphics.saveGState()
                     defer { graphics.restoreGState() }
@@ -7437,8 +7736,9 @@ struct PlayerWindow: View {
                 if traceDialogueCanvas, layer.canvasBounds != nil, text.length > 0,
                    frame.intersects(viewport.canvasBounds), CFArrayGetCount(CTFrameGetLines(textFrame)) > 0 {
                     let uptime = ProcessInfo.processInfo.systemUptime
+                    let overlap = state.layers.first { $0.id == PlayerLayer.openingWhiteOverlapID }?.opacity ?? 0
                     FileHandle.standardError.write(Data(
-                        "player_dialogue_canvas id=\(layer.id) steps=\(state.status.steps) alpha=\(opacity) uptime=\(uptime)\n".utf8))
+                        "player_dialogue_canvas id=\(layer.id) steps=\(state.status.steps) alpha=\(opacity) uptime=\(uptime) opening_overlap=\(overlap) bounds=\(layer.canvasBounds ?? []) origin=\(layer.x),\(layer.y) directives=\(layer.unhandledDirectives.joined(separator: ","))\n".utf8))
                 }
             }
             let dialogueIDs = Set(state.messageLayers.map(\.id))
@@ -7453,7 +7753,9 @@ struct PlayerWindow: View {
                 albumViewerLayers = state.layers
             }
             for layer in albumViewerLayers where includes(layer.priority, layer.id) {
-                if state.dialogueWindowHidden && (layer.isWindowControl || dialogueIDs.contains(layer.id)) { continue }
+                if layer.isUpperDialogueMenu && !showUpperDialogueMenu { continue }
+                if state.dialogueWindowHidden &&
+                    (layer.isWindowControl || layer.isDialogueCursor || dialogueIDs.contains(layer.id)) { continue }
                 // Draw the message just above its own background, before later peers.
                 while !descendingAlbumViewerOrder, nextMessage < messages.count,
                       (messages[nextMessage].priority, messages[nextMessage].layer.id) < (layer.priority, layer.id) {
@@ -7488,7 +7790,25 @@ struct PlayerWindow: View {
                 if layer.isAdditiveParticleOverlay || layer.isAdditiveFlash { layerContext.blendMode = .plusLighter }
                 if layer.isScreenParticleOverlay { layerContext.blendMode = .screen }
                 layerContext.opacity = Double(layer.opacity) / 255
-                let frame = viewport.displayRect(bounds)
+                if layer.isLockedTitleLabel {
+                    // Button.b's *OnLockEnable settles at 63, also the
+                    // constant opacity of its *OnLockOffMouse action.
+                    layerContext.opacity *= 63.0 / 255.0
+                }
+                var frame = viewport.displayRect(bounds)
+                if layer.dialogueCursorAngle != nil {
+                    // Click and Auto use the authored 75% texture scale.
+                    frame = frame.insetBy(dx: frame.width / 8, dy: frame.height / 8)
+                }
+                if layer.isDialogueCursor, let dialogueEnd {
+                    frame.origin = CGPoint(x: dialogueEnd.x + 4 * viewport.scale,
+                                           y: dialogueEnd.y - frame.height * 0.5)
+                }
+                if let angle = layer.dialogueCursorAngle {
+                    layerContext.translateBy(x: frame.midX, y: frame.midY)
+                    layerContext.rotate(by: .degrees(angle))
+                    layerContext.translateBy(x: -frame.midX, y: -frame.midY)
+                }
                 if layer.scaleXPercent < 0 || layer.scaleYPercent < 0 {
                     // Keep the current 2D anchor while reflecting the raster within its frame.
                     layerContext.translateBy(x: frame.midX, y: frame.midY)
@@ -7710,6 +8030,8 @@ struct PlayerWindow: View {
     private func synchronizePlaybackIdentity(_ next: PlayerState) {
         guard displayedPlaybackIdentity != next.playbackIdentity else { return }
         if displayedPlaybackIdentity != nil {
+            titlePointerOnRight = nil
+            hoveredButton = nil
             let stoppedChannels = audio.count
             stopAudio()
             clearCutin()

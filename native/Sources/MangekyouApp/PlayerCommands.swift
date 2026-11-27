@@ -4,12 +4,14 @@ struct PlayerMenuItem: Identifiable {
     let id: String
     let title: String
     let enabled: Bool
+    var isSelected = false
     let perform: @MainActor () -> Void
 }
 
 struct PlayerMenuContext {
     let titleItems: [PlayerMenuItem]
     let playbackItems: [PlayerMenuItem]
+    let loadPages: [PlayerMenuItem]
 }
 
 private struct PlayerMenuContextKey: FocusedValueKey {
@@ -37,6 +39,11 @@ struct PlayerCommands: Commands {
                 if !menu.titleItems.isEmpty, !menu.playbackItems.isEmpty { Divider() }
                 ForEach(menu.playbackItems) { item in
                     menuButton(item)
+                }
+                if !menu.loadPages.isEmpty {
+                    Menu("读档页码") {
+                        ForEach(menu.loadPages) { item in menuButton(item) }
+                    }
                 }
             } else {
                 Button("请先打开游戏窗口") { }.disabled(true)
@@ -67,8 +74,12 @@ struct PlayerCommands: Commands {
     }
 
     private func menuButton(_ item: PlayerMenuItem) -> some View {
-        Button(item.title, action: item.perform)
+        Button(action: item.perform) {
+            if item.isSelected { Label(item.title, systemImage: "checkmark") }
+            else { Text(item.title) }
+        }
             .accessibilityIdentifier(item.id)
+            .accessibilityAddTraits(item.isSelected ? .isSelected : [])
             .disabled(!item.enabled)
     }
 

@@ -407,6 +407,32 @@ public struct ScriptMachine: Sendable {
     package private(set) var researchSkipFrameSamples = 0
     package private(set) var researchPlacementConflict: ResearchPlacementConflict?
     package var allowResearchSkipTimeCandidate = false
+    private var usesLiveDialogueSkipClock = false
+
+    package var liveDialogueSkipIsActive: Bool {
+        usesLiveDialogueSkipClock && storage.systemPlayMode == 3 && storage.linkedPrimaryPlayMode == nil
+    }
+
+    package mutating func cancelLiveDialogueSkip() {
+        guard liveDialogueSkipIsActive else { return }
+        storage.systemPlayMode = 0
+        storage.researchSystemSkip = false
+    }
+
+    package mutating func sampleLiveDialogueSkipClock(ticks: Int32) throws -> Int32 {
+        guard usesLiveDialogueSkipClock else { return ticks }
+        let elapsed = try consumeResearchWaitZeroClock(hostTicks: ticks, allowObservedStreams: true,
+                                                       allowFreshTimedWait: true,
+                                                       allowUntimedEventFrame: true)
+        storage.researchSystemSkip = (3...5).contains(storage.systemPlayMode)
+        return elapsed
+    }
+
+    package mutating func advanceLiveDialogueSkipDrawFrame(ticks: Int32) throws {
+        guard usesLiveDialogueSkipClock else { throw ResourceError.rejected("dialogue_skip_draw_frame_unavailable") }
+        try advanceResearchDrawFrame(ticks: ticks, allowObservedStreams: true,
+                                     consumePendingSkipTime: true, allowObservedDirectSounds: true)
+    }
     package var researchStopAtDrawBoundary = false
     package var researchPendingDrawCount: Int32? { storage.drawRequestCount }
     package private(set) var researchDrawZeroClockFrames = 0
@@ -858,9 +884,15 @@ public struct ScriptMachine: Sendable {
     private var replayEffectSurface: Data?
     package var savedCaptureIsBound: Bool { replayEffectSurface != nil }
     package var savedCaptureFade: (priority: Int32, opacity: UInt8)? {
-        guard savedOverlapPreviewSurface != nil, let priority = storage.effectCapturePriority,
-              storage.fadeInPriority == priority, storage.fadeTiming?.mode == 1,
-              storage.fadeTiming?.power == 100, let duration = storage.fadeInDuration,
+        guard savedOverlapPreviewSurface != nil else { return nil }
+        return linearSceneOverlap
+    }
+    package var linearSceneOverlap: (priority: Int32, opacity: UInt8)? {
+        guard storage.fadeInMode == 0, let duration = storage.fadeInDuration, duration > 0,
+              storage.fadeInRule == nil, storage.fadeInAnimation == nil,
+              storage.fadeTransform == [0, 0, 100, 100, 0],
+              let priority = storage.effectCapturePriority, storage.fadeInPriority == priority,
+              storage.fadeTiming?.mode == 1, storage.fadeTiming?.power == 100,
               let start = storage.fadeInStartTick else { return nil }
         let remaining = Int64(duration) - (storage.visualTicks - start)
         guard remaining > 0 else { return nil }
@@ -1632,6 +1664,54 @@ public struct ScriptMachine: Sendable {
             timedStopRequest == nil && !isWaitingForStoryChoice
     }
 
+    private var allowsDialogueSkipAtCurrentWait: Bool {
+        guard let mode = try? storage.read("#SkipMode").integer else { return false }
+        if mode == 0 { return true }
+        guard mode == 1, isResearchMessageAutoWait else { return false }
+        if currentStoryDialogueWasRead {
+            return true
+        }
+        let line = labelHistoryProbe.frames.first {
+            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
+                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
+        }
+        return line?.uniqueLabel == true && line?.logicalPathAvailable == true && line?.candidateReadStatus == 1
+    }
+
+    // Mac playback tracks acknowledged dialogue separately from the original
+    // reader's inferred label-log key mapping.
+    private var observedReadDialogueKeys: Set<String> = []
+
+    private var currentStoryDialogueWasRead: Bool {
+        guard !observedReadDialogueKeys.isEmpty, let position = currentStoryDialoguePosition else { return false }
+        return observedReadDialogueKeys.contains(ObservedDialogueReadHistory.key(for: position))
+    }
+
+    package mutating func mergeObservedDialogueReadHistory(_ keys: Set<String>) {
+        for key in keys.sorted() {
+            guard observedReadDialogueKeys.count < ObservedDialogueReadHistory.maximumCount else { return }
+            observedReadDialogueKeys.insert(key)
+        }
+    }
+
+    private var currentStoryDialoguePosition: ScriptLocation? {
+        for frame in storage.frames.reversed() {
+            guard let caller = frame.returnProgram, let index = frame.returnIndex, index > 0,
+                  caller.document.records.indices.contains(index - 1) else { continue }
+            let position = caller.document.records[index - 1].location
+            if position.sourceFile.lowercased().contains("/scenario/本編/") { return position }
+        }
+        return nil
+    }
+
+    package mutating func acknowledgeVisibleDialogueForReadHistory() -> String? {
+        guard isResearchMessageAutoWait, storage.systemPlayMode == 0, hasVisibleMessageSurface,
+              let position = currentStoryDialoguePosition,
+              observedReadDialogueKeys.count < ObservedDialogueReadHistory.maximumCount else { return nil }
+        let key = ObservedDialogueReadHistory.key(for: position)
+        return observedReadDialogueKeys.insert(key).inserted ? key : nil
+    }
+
     package var isResearchMessageClickTimedWait: Bool {
         phase == .waitingForEvent && stopCallbackFrameDepth == nil && timedStopRequest != nil &&
             stopCallback == (try? program.label("@@!Imo_ClickWait")) && !isWaitingForStoryChoice
@@ -2268,7 +2348,11 @@ public struct ScriptMachine: Sendable {
             }
         }
         // Do not guess which array a callback expects when an object is aliased.
-        return candidates.compactMapValues { matches in matches.count == 1 ? matches[0] : nil }
+        return candidates.compactMapValues { matches in
+            guard matches.count == 1, let button = matches.first else { return nil }
+            if button.array == "sysbutton", button.index == 3, !allowsDialogueSkipAtCurrentWait { return nil }
+            return button
+        }
     }
 
     public var loadMenuButtons: Set<UInt64> {
@@ -2881,17 +2965,17 @@ public struct ScriptMachine: Sendable {
 
     package mutating func dispatchQuickSave() throws {
         guard canDispatchQuickSave else { throw ResourceError.rejected("quick_save_unavailable") }
-        try beginQuickSystemTask("@@!QuickSave")
+        try beginSuspendedSystemTask("@@!QuickSave")
     }
 
     package mutating func dispatchQuickLoad() throws {
         guard canDispatchQuickLoad else { throw ResourceError.rejected("quick_load_unavailable") }
-        try beginQuickSystemTask("@@!QuickLoad")
+        try beginSuspendedSystemTask("@@!QuickLoad")
     }
 
-    private mutating func beginQuickSystemTask(_ label: String) throws {
+    private mutating func beginSuspendedSystemTask(_ label: String) throws {
         guard let source = playbackStatus.currentLocation else {
-            throw ResourceError.rejected("quick_system_task_location_unavailable")
+            throw ResourceError.rejected("system_task_location_unavailable")
         }
         // Native 0x6d5a59/0x6d5a80 pass the default label through the
         // shared system-thread launcher at 0x6d5528.
@@ -2991,13 +3075,25 @@ public struct ScriptMachine: Sendable {
                   case .object(let handle) = try storage.readIndexed(buttonArray,buttonIndex),
                   storage.enabledButtons.contains(handle), storage.buttonIsKnownUnlocked(handle),
                   !hostManagedWindowButtonHandles.contains(handle),
-                  stopCallbackTarget(handle) != nil else {
+                  let target = stopCallbackTarget(handle) else {
                 throw ResourceError.rejected("stop_button_not_selectable")
             }
+            let array = asciiLower(buttonArray)
+            if array == "sysbutton", buttonIndex == 3, !allowsDialogueSkipAtCurrentWait { return }
+            if array == "sysbutton", buttonIndex == 3, asciiLower(target) == "@@!avg_onsysbutton_skip" {
+                usesLiveDialogueSkipClock = true
+                allowResearchSkipFrameCandidate = true
+                allowResearchSkipTimeCandidate = true
+                storage.researchSystemSkip = false
+            }
+            switch (array, buttonIndex, asciiLower(target)) {
+            case ("sysbutton", 8, "@@!config"): try beginSuspendedSystemTask("@@!Config"); return
+            case ("uppermenu_button", 0, "@@!quit"): try beginSuspendedSystemTask("@@!Quit"); return
+            case ("uppermenu_button", 1, "@@!reset"): try beginSuspendedSystemTask("@@!Reset"); return
+            default: break
+            }
             pendingButton = handle
-            if asciiLower(buttonArray) == "sysbutton",
-               let target = stopCallbackTarget(handle),
-               asciiLower(target).hasPrefix("@@!avg_onsysbutton_") {
+            if array == "sysbutton", asciiLower(target).hasPrefix("@@!avg_onsysbutton_") {
                 try dispatchWindowSystemButtonCallback(target)
                 return
             }
@@ -3074,6 +3170,8 @@ public struct ScriptMachine: Sendable {
     public private(set) var systemTaskRequest: SystemTaskRequest?
     public private(set) var systemTaskExitRequested = false
     private var systemTaskEntryLabel: String?
+    private var allowsLinkedTitleReset = false
+    package private(set) var linkedTitleResetRequested = false
     private var systemLoadTaskID: UUID?
     package var retainExperimentalSaveCandidate = false
     private struct SavedExecutionCandidate: Sendable {
@@ -3505,6 +3603,7 @@ public struct ScriptMachine: Sendable {
         // Explicit label-research options belong to the host session, not to
         // the serialized slot. Preserve them without enabling either by default.
         restored.allowLabelHistoryCandidate = allowLabelHistoryCandidate
+        restored.observedReadDialogueKeys = observedReadDialogueKeys
         restored.allowLabelProgressCandidate = allowLabelProgressCandidate
         restored.allowImageFileLogCandidate = allowImageFileLogCandidate
         restored.allowAudioFileLogCandidate = allowAudioFileLogCandidate
@@ -3551,6 +3650,10 @@ public struct ScriptMachine: Sendable {
               !task.completedLinkedLogJump else {
             throw ResourceError.rejected("system_task_exit_required")
         }
+        if systemTaskEntryLabel.map(asciiLower) == "@@!config",
+           let mode = try? task.storage.read("#SkipMode").integer, (0...1).contains(mode) {
+            try storage.write("#SkipMode", .integer(mode))
+        }
         storage.configDisplayOverrides = task.storage.configDisplayOverrides
         storage.configDisplayNeedsHostUpdate = task.storage.configDisplayNeedsHostUpdate
         storage.configDisplayRefreshRequested = task.storage.configDisplayRefreshRequested
@@ -3568,6 +3671,46 @@ public struct ScriptMachine: Sendable {
         }
         systemTaskResumeState = nil
         returnsToDialogueAfterLoad = false
+    }
+
+    package mutating func restartAfterLinkedTitleReset(_ task: ScriptMachine,
+                                                     titleCheckpoint: ScriptMachine) throws {
+        guard systemTaskEntryLabel.map(asciiLower) == "@@!reset", task.linkedTitleResetRequested,
+              titleCheckpoint.canStartFromTitle else {
+            throw ResourceError.rejected("confirmed_title_reset_requires_title_checkpoint")
+        }
+        var previous = self
+        try previous.finishSystemLoadTask(task)
+        var restored = titleCheckpoint
+        // Restore the actual title wait and its caller context. Only copy
+        // persistent data across the boundary, leaving scene handles behind.
+        restored.systemDataSaveTarget = previous.systemDataSaveTarget
+        restored.saveSources = previous.saveSources
+        restored.storage.sessionSaveNames = previous.storage.sessionSaveNames
+        restored.storage.sessionSaveMetadata = previous.storage.sessionSaveMetadata
+        restored.storage.sessionSaveThumbnails = previous.storage.sessionSaveThumbnails
+        restored.storage.systemNameSlots = previous.storage.systemNameSlots
+        restored.storage.lineLogValues = previous.storage.lineLogValues
+        restored.storage.fileLogValues = previous.storage.fileLogValues
+        restored.storage.importedLabelHistory = previous.storage.importedLabelHistory
+        restored.observedReadDialogueKeys = previous.observedReadDialogueKeys
+        restored.storage.fontOverrides = previous.storage.fontOverrides
+        restored.storage.configMessageOverrides = previous.storage.configMessageOverrides
+        restored.storage.configMessageAlphaNeedsRendering = previous.storage.configMessageAlphaNeedsRendering
+        restored.storage.configDisplayOverrides = previous.storage.configDisplayOverrides
+        restored.storage.configDisplayNeedsHostUpdate = previous.storage.configDisplayNeedsHostUpdate
+        restored.storage.configDisplayRefreshRequested = previous.storage.configDisplayRefreshRequested
+        restored.storage.configDisplayRevision = previous.storage.configDisplayRevision
+        restored.storage.configDisplayHostApplied = previous.storage.configDisplayHostApplied
+        restored.storage.configDisplayHostAppliedKeys = previous.storage.configDisplayHostAppliedKeys
+        restored.storage.actorVolumeOverrides = previous.storage.actorVolumeOverrides
+        restored.storage.actorMuteOverrides = previous.storage.actorMuteOverrides
+        restored.storage.configVoiceValues = previous.storage.configVoiceValues
+        restored.storage.configVoiceModes = previous.storage.configVoiceModes
+        if let skipMode = try? previous.storage.read("#SkipMode").integer {
+            try restored.storage.write("#SkipMode", .integer(skipMode))
+        }
+        self = restored
     }
 
     /// Host recovery for a failed save restore. The failed guest task
@@ -3698,6 +3841,7 @@ public struct ScriptMachine: Sendable {
             task.storage.global[Data(name.utf8)] = .init(elements: [.string(value)])
         }
         task.allowTitleQuit = allowTitleQuit && asciiLower(request.entryLabel) == "@@!quit"
+        task.allowsLinkedTitleReset = asciiLower(request.entryLabel) == "@@!reset"
         task.storage.linkedPrimaryPlayMode = storage.systemPlayMode
         task.storage.linkedPrimaryInputMask = storage.systemInputMask
         task.storage.linkedPrimaryOutputMask = storage.systemOutputMask
@@ -8744,6 +8888,13 @@ public struct ScriptMachine: Sendable {
                     guard candidate.frames.last!.tableScope == [ScriptStorage.lineLogHandle] else {
                         throw ResourceError.rejected("read_status_query_requires_line_log_scope")
                     }
+                    if currentStoryDialogueWasRead {
+                        candidate.clearResultBindings()
+                        try candidate.resultInteger(1)
+                        labelHistoryReadOutcome = 1
+                        action = "label_read_status_observed_macos_dialogue"
+                        break
+                    }
                     // A missing entry has a native-backed result regardless
                     // of unrelated label-log entries: TLabelLog.Get returns
                     // -1, and the reader comparison yields unread (0). The
@@ -13788,6 +13939,15 @@ public struct ScriptMachine: Sendable {
                     guard candidate.frames.last!.tableScope == [ScriptStorage.systemHandle],
                           candidateRepository != nil else {
                         throw ResourceError.rejected("system_restart_requires_repository")
+                    }
+                    if allowsLinkedTitleReset, candidate.linkedPrimaryPlayMode != nil,
+                       asciiLower(record.location.sourceFile) == "data8.pack/script/sequence/onreset.s",
+                       record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
+                        linkedTitleResetRequested = true
+                        systemTaskExitRequested = true
+                        phase = .finished
+                        action = "linked_title_reset_request_candidate"
+                        break
                     }
                     // Deferred opcode 8 reaches 0x6d505c and defaults to
                     // startup.s / @@reset before issuing a module transfer.
