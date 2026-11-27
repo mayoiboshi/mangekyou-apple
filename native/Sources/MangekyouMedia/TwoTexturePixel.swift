@@ -261,10 +261,18 @@ package enum SingleTextureScanBounds {
     /// Candidate axis-aligned scan interpolation from 0x533fba–0x534034.
     /// The caller must establish the original vertices and texture coordinates.
     package static func coordinateSpan(start: Float, end: Float, sourceStart: Float,
-                                       sourceEnd: Float, limit: Int) -> CoordinateSpan? {
+                                       sourceEnd: Float, limit: Int,
+                                       clippingNegativeStart: Bool = false) -> CoordinateSpan? {
+        let first: Float?
+        if clippingNegativeStart, (-65536..<0).contains(start) {
+            first = Float((Double(start) * 1024 + 0.5).rounded(.down) / 1024)
+        } else {
+            first = quantized(start)
+        }
         guard sourceStart.isFinite, sourceEnd.isFinite,
-              let first = quantized(start), let last = quantized(end),
-              let pixels = inclusiveRange(start: start, end: end, limit: limit) else { return nil }
+              let first, let last = quantized(end),
+              let pixels = inclusiveRange(start: clippingNegativeStart ? max(0, start) : start,
+                                          end: end, limit: limit) else { return nil }
         let extent = max(Float(1), last - first)
         let step = Float((Double(sourceEnd) - Double(sourceStart)) / Double(extent))
         let offset = max(Float(0), Float(pixels.lowerBound) - first)

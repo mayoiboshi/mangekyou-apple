@@ -914,6 +914,11 @@ final class ResourceTests: XCTestCase {
         XCTAssertEqual(SingleTextureScanBounds.inclusiveRange(start: 0.25, end: 200.25, limit: 128), 1...127)
         XCTAssertNil(SingleTextureScanBounds.inclusiveRange(start: 0, end: 0, limit: 128))
         XCTAssertNil(SingleTextureScanBounds.inclusiveRange(start: -.infinity, end: 1, limit: 128))
+        let clipped = try XCTUnwrap(SingleTextureScanBounds.coordinateSpan(start: -2, end: 6,
+            sourceStart: 0, sourceEnd: 4, limit: 4, clippingNegativeStart: true))
+        XCTAssertEqual(clipped.pixels, 0...3)
+        XCTAssertEqual(clipped.firstFixed, 65536)
+        XCTAssertEqual(clipped.stepFixed, 32768)
         let span = try XCTUnwrap(SingleTextureScanBounds.coordinateSpan(start: 0.25, end: 2.25,
             sourceStart: 0, sourceEnd: 2, limit: 8))
         XCTAssertEqual(span.pixels, 1...2)

@@ -260,6 +260,15 @@ public struct ScriptRepository: Sendable {
         try store(program); return program
     }
 
+    package mutating func cachePreparedModule(_ program: ScriptProgram, logical: String) throws {
+        let reference = try catalog.resolve(logical)
+        let source = program.document.source
+        guard reference.sourceFile == source.relativePath, reference.sourceSHA256 == source.sha256 else {
+            throw ResourceError.rejected("prepared_module_identity_mismatch")
+        }
+        try store(program)
+    }
+
     private mutating func store(_ program: ScriptProgram) throws {
         let key = Data(program.document.source.relativePath.utf8)
         if cache[key] != nil { return }
@@ -379,7 +388,7 @@ public struct ScriptRepository: Sendable {
         let program: ScriptProgram
         if document.records.contains(where: { $0.kind == .include }) {
             var state = ScriptIncludeState()
-            let records = try expand(entry,state: &state,depth: 0)
+            let records = try expand(entry,document: document,state: &state,depth: 0)
             program = try ScriptProgram(ScriptDocument(expandedSource: document.source,records: records),
                 sources: state.sources,includesExpanded: true)
         } else { program = try ScriptProgram(document) }
@@ -387,15 +396,21 @@ public struct ScriptRepository: Sendable {
         try store(program); pendingVariants = []; return program
     }
 
-    private mutating func expand(_ entry: ScriptModuleReference, state: inout ScriptIncludeState, depth: Int) throws -> [ScriptRecord] {
+    private mutating func expand(_ entry: ScriptModuleReference, document preparedDocument: ScriptDocument? = nil,
+                                 state: inout ScriptIncludeState, depth: Int) throws -> [ScriptRecord] {
         guard depth < 16, state.visits < 100 else { throw ResourceError.rejected("include_depth_or_file_limit") }
         guard ContinuousClock.now < state.deadline else { throw ResourceError.rejected("include_expansion_time_limit") }
         let key = try ScriptModuleCatalog.key(entry.logicalPath)
         guard !state.active.contains(key) else { throw ResourceError.rejected("include_cycle_outside_profile") }
         state.visits += 1; state.seen.insert(key); state.active.insert(key)
         defer { state.active.remove(key) }
-        let (_,data) = try readResource(entry.logicalPath)
-        let document = try ScriptDocument(data: data,relativePath: entry.sourceFile)
+        let document: ScriptDocument
+        if let preparedDocument {
+            document = preparedDocument
+        } else {
+            let (_,data) = try readResource(entry.logicalPath)
+            document = try ScriptDocument(data: data,relativePath: entry.sourceFile)
+        }
         state.sources[Data(entry.sourceFile.utf8)] = document.source
         var output: [ScriptRecord] = []
         for record in document.records {

@@ -158,7 +158,8 @@ public struct ScriptDocument: Sendable {
             }
             let a = r.lowerBound < source.scalars.count ? source.scalars[r.lowerBound].bytes.lowerBound : source.data.count
             let b = r.isEmpty ? a : source.scalars[r.upperBound-1].bytes.upperBound
-            let value = source.string((colon.map { $0+1 } ?? r.lowerBound)..<r.upperBound).replacingOccurrences(of: "\"", with: "")
+            let value = (colon.map { source.string(($0 + 1)..<r.upperBound) } ?? raw)
+                .replacingOccurrences(of: "\"", with: "")
             return ScriptField(raw: raw, key: colon.map { source.string(r.lowerBound..<$0) }, value: value,
                 location: source.location(a..<b, line: line))
         }

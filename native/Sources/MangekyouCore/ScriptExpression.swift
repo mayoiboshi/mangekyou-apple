@@ -17,11 +17,38 @@ public indirect enum ScriptExpression: Sendable {
     case unary(String, ScriptExpression)
     case binary(String, ScriptExpression, ScriptExpression)
 
+    // Entries only hold immutable syntax. Names and values are still resolved
+    // against the current script storage on every evaluation.
+    private final class ParseCache: @unchecked Sendable {
+        final class Entry: NSObject {
+            let expression: ScriptExpression
+            init(_ expression: ScriptExpression) { self.expression = expression }
+        }
+
+        let entries = NSCache<NSData, Entry>()
+
+        init() {
+            entries.countLimit = 4096
+            entries.totalCostLimit = 2 * 1024 * 1024
+        }
+    }
+
+    private static let parseCache = ParseCache()
+
     public static func parse(_ text: String) throws -> Self {
+        let size = text.utf8.count
+        let cacheKey = size <= 1024 ? Data(text.utf8) as NSData : nil
+        if let cacheKey, let cached = parseCache.entries.object(forKey: cacheKey) {
+            return cached.expression
+        }
         var parser = try ExpressionParser(text)
         let value = try parser.expression(0, depth: 0)
         guard parser.index == parser.tokens.count else { throw ResourceError.rejected("unsupported_expression_tail") }
         try value.validate(root: true, depth: 0)
+        if let cacheKey {
+            parseCache.entries.setObject(ParseCache.Entry(value), forKey: cacheKey,
+                                         cost: 64 + size * 8)
+        }
         return value
     }
 

@@ -157,6 +157,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         fileprivate var sampledNestedColors: (additive: UInt32, multiplier: UInt32)?
         fileprivate var sampledNestedMotionTick: Int32?
         fileprivate var sampledTranslation: (x: Double, y: Double)?
+        fileprivate var sampledTranslationZ: Double?
+        fileprivate var sampledMaskScale: SIMD2<Double>?
         fileprivate var translationUnsupported = false
         fileprivate var sampledOpacity: UInt8?
         /// The first source rectangle after supported literal sampling; nil means unresolved.
@@ -365,6 +367,11 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             omittedDrawKeys.count + (children?.reduce(0) { $0 + $1.unresolvedCount } ?? 0)
         }
 
+        package var unresolvedReasons: [String] {
+            omittedDrawKeys.map { "\($0.offset):\($0.reason)" } +
+                (children?.flatMap(\.unresolvedReasons) ?? [])
+        }
+
         var hasCoverage: Bool {
             !compositedDrawKeyOffsets.isEmpty || children?.contains(where: \.hasCoverage) == true
         }
@@ -378,6 +385,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     private struct DirectNestedDrawState {
         let origin: SIMD2<Int>
+        var fractionalOrigin: SIMD2<Double> = .zero
+        var usesTitleProjection = false
         let scale: SIMD2<Double>
         let depth: Int64
         let opacity: UInt8
@@ -388,6 +397,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         enum Draw {
             case texture(MotionKey, DirectNestedDrawState, Data)
             case particle(Int, Type20Motion.Raster)
+            case titleFade(SIMD4<UInt8>)
         }
         let childIndex: Int
         let depth: Int64
@@ -408,13 +418,45 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     package static let screenParticleDigest = "03128957ebe27935b7189549f42e8300e4184c8bb72ee38b0bf948b5c80c3bbc"
 
+    package final class TexturePixelsCache {
+        private final class Entry: NSObject {
+            let pixels: [[SIMD4<UInt8>]]
+            init(_ pixels: [[SIMD4<UInt8>]]) { self.pixels = pixels }
+        }
+
+        private let entries = NSCache<NSString, Entry>()
+
+        package init() {
+            entries.totalCostLimit = 24 * 1024 * 1024
+            entries.countLimit = 64
+        }
+
+        fileprivate func pixels(key: String, decode: () throws -> [[SIMD4<UInt8>]]) rethrows -> [[SIMD4<UInt8>]] {
+            let key = key as NSString
+            if let entry = entries.object(forKey: key) { return entry.pixels }
+            let pixels = try decode()
+            let cost = pixels.count * (pixels.first?.count ?? 0) * MemoryLayout<SIMD4<UInt8>>.stride
+            if cost > 0, cost <= entries.totalCostLimit {
+                entries.setObject(Entry(pixels), forKey: key, cost: cost)
+            }
+            return pixels
+        }
+    }
+
     package func particleOverlay(_ layer: ScriptMachine.StaticImageLayer, data: Data, screen: Bool,
-                                  particleTable: () throws -> Data?) throws -> CGImage? {
+                                  particleTable: () throws -> Data?,
+                                  textureCache: TexturePixelsCache? = nil,
+                                  onPreview: ((DirectNestedMotionPreview) throws -> Void)? = nil) throws -> CGImage? {
         let width = 1280, height = 720
         var pixels = Array(repeating: Array(repeating: SIMD4<UInt8>.zero, count: width), count: height)
-        let preview = try drawDirectNestedMotionPreview(layer, data: data, particleTable: particleTable, canvas: &pixels)
-        guard preview.isComplete else {
-            throw ResourceError.rejected("particle_overlay_incomplete")
+        let preview = try drawDirectNestedMotionPreview(layer, data: data, particleTable: particleTable,
+                                                        textureCache: textureCache, canvas: &pixels)
+        if let onPreview {
+            try onPreview(preview)
+        } else {
+            guard preview.isComplete else {
+                throw ResourceError.rejected("particle_overlay_incomplete")
+            }
         }
         guard preview.hasCoverage else { return nil }
         var bytes = Data(count: width * height * 4)
@@ -446,6 +488,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     package func drawDirectNestedMotionPreview(_ layer: ScriptMachine.StaticImageLayer, data: Data,
                                                particleTable: () throws -> Data?,
+                                               textureCache: TexturePixelsCache? = nil,
                                                canvas: inout [[SIMD4<UInt8>]]) throws -> DirectNestedMotionPreview {
         let container = layer.resource
         guard container.byteOffset == 0, container.byteLength == data.count,
@@ -489,7 +532,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                 randomTable = tableResult
                 let (track, draws, resolved) = try prepareType20Track(input, key: key, slot: textureSlot, sprite: sprite,
                     parentData: payload, parentLocation: location, table: tableResult.get(),
-                    state: state, opacity: UInt8(Int(opacity) * Int(state.opacity) / 255), childIndex: index)
+                    state: state, opacity: UInt8(Int(opacity) * Int(state.opacity) / 255),
+                    childIndex: index, textureCache: textureCache)
                 guard track.samples.count <= 1024 - particleCount else {
                     throw ResourceError.rejected("type20_instance_budget")
                 }
@@ -518,11 +562,28 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                 throw ResourceError.rejected("nested_motion_child_unresolved")
             }
             let childData = try child.boundPayload(payload, location: location)
-            let ticks = try child.wrappedTick(rawTick)
-            guard let active = sampleMotion(layers, container: container, selectedMember: action,
-                                            time: Double(ticks)) else {
+            // Host playback candidate for the audited title scenery. Keep its
+            // authored emitter curves and the two lamp phase offsets running
+            // while the title composition remains on screen.
+            let titleScenery = parent == nil && slot == 0 &&
+                location.rangeSHA256 == "e3ef4e84d81ebcb0b3d2c3e9773146d034111937c9f3a66d4a8fbe1533eaf4bc" &&
+                child.sha256 == "524b59b2d784bec22c21afe04135ddc24c318b0097c509189e6722015d09a3d1"
+            let titleLamp = (slot == 1 || slot == 2) &&
+                location.rangeSHA256 == "524b59b2d784bec22c21afe04135ddc24c318b0097c509189e6722015d09a3d1"
+            let hostTick = titleScenery ? max(0, time) % 40_000 : max(0, time) % 2_000
+            let titleFog = slot == 6 &&
+                location.rangeSHA256 == "524b59b2d784bec22c21afe04135ddc24c318b0097c509189e6722015d09a3d1" &&
+                child.sha256 == "451a92eacd3572c9882a1d61983504c39634af1415dd6e1f86cb825fc133c9c6"
+            let ticks = try child.wrappedTick(titleScenery ? hostTick :
+                titleLamp ? Int32(clamping: Int64(rawTick) + Int64(hostTick)) : titleFog ? 0 : rawTick)
+            let samples = titleScenery ? layers.map { track in
+                sampleMotion([track], container: container, selectedMember: action,
+                             time: track.first?.type == 20 ? Double(ticks) : 0)
+            } : [sampleMotion(layers, container: container, selectedMember: action, time: Double(ticks))]
+            guard samples.allSatisfy({ $0 != nil }) else {
                 throw ResourceError.rejected("nested_motion_child_clock_unresolved")
             }
+            let active = samples.compactMap { $0 }.flatMap { $0 }
             let childLocation = ScriptLocation(sourceFile: location.sourceFile, sourceSHA256: location.sourceSHA256,
                 byteOffset: location.byteOffset + child.offset, byteLength: child.length,
                 rangeSHA256: child.sha256, lineNumber: 1)
@@ -531,28 +592,50 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             nodes.append((parent, DirectNestedMotionSample(slot: slot, resource: childLocation, action: action,
                 ticks: ticks, drawTypes: activeKeys.map(\.type), parentDrawKeyOffset: key.offset)))
             guard !activeKeys.isEmpty else { return }
+            let titleProjection = parent == nil && slot == 0 && key.offset == 3989 &&
+                location.rangeSHA256 == "e3ef4e84d81ebcb0b3d2c3e9773146d034111937c9f3a66d4a8fbe1533eaf4bc" &&
+                key.position_mode_input == 3 && key.position_strength_input == 50 &&
+                (key.sampledNestedDrawStateIsLiteral || key.sampledTranslationZ != nil)
             // The child inherits the parent's matrix and depth in the same
             // queue (0x5866aa/0x5866b9/0x586702), with inherited alpha and sampling
             // (0x587d3c–0x587d7b). The anchor uses the child's declared canvas.
             guard let state, let childCanvas = child.canvas,
                (0...8192).contains(childCanvas.width), (0...8192).contains(childCanvas.height),
-               child.image_anchor_words == [0, 0, 0], key.sampledNestedDrawStateIsLiteral,
+               child.image_anchor_words == [0, 0, 0], key.sampledNestedDrawStateIsLiteral || titleProjection,
                key.blend == 0, let sampling = key.sampling, sampling == 0 || sampling == 2,
                let opacity = key.sampledOpacity,
                key.source_areas?.first == [0, 0, 0, 0], let anchor = key.literalAnchorRatio,
-               let local = axisAlignedState([key]), local.scaleX > 0, local.scaleY > 0,
-               let depth = key.transform_fields?["0xa8"],
-               let x = Int(exactly: Double(state.origin.x) + state.scale.x *
-                   (local.x - anchor.x * Double(childCanvas.width) * local.scaleX)),
-               let y = Int(exactly: Double(state.origin.y) + state.scale.y *
-                   (local.y - anchor.y * Double(childCanvas.height) * local.scaleY)) else {
+               let local = axisAlignedState([key], acceptingTitleDepth: titleProjection),
+               local.scaleX > 0, local.scaleY > 0,
+               let depth = key.transform_fields?["0xa8"] else {
                 nodes[index].sample.omittedDrawKeys = activeKeys.map {
                     .init(type: $0.type, offset: $0.offset, reason: "nested_parent_draw_state_unsupported")
                 }
                 return
             }
+            var worldOrigin = SIMD2(Double(state.origin.x), Double(state.origin.y)) + state.fractionalOrigin +
+                state.scale * SIMD2(local.x - anchor.x * Double(childCanvas.width) * local.scaleX,
+                                    local.y - anchor.y * Double(childCanvas.height) * local.scaleY)
+            var perspective = 1.0
+            if titleProjection {
+                // 0x584baa negates authored Z before 0x581cdc subtracts it from 1000.
+                let z = key.sampledTranslationZ ?? Double(key.transform_fields?["0x8c"] ?? 0)
+                let center = SIMD2(Double(canvas.first?.count ?? 0), Double(canvas.count)) * 0.5
+                perspective = 1000 / max(1000 + z, 10)
+                worldOrigin = center + (worldOrigin - center) * perspective
+            }
+            let retainsFraction = titleProjection || state.usesTitleProjection
+            guard let x = Int(exactly: retainsFraction ? worldOrigin.x.rounded(.down) : worldOrigin.x),
+                  let y = Int(exactly: retainsFraction ? worldOrigin.y.rounded(.down) : worldOrigin.y) else {
+                nodes[index].sample.omittedDrawKeys = activeKeys.map {
+                    .init(type: $0.type, offset: $0.offset, reason: "nested_parent_origin_unsupported")
+                }
+                return
+            }
             let childState = DirectNestedDrawState(origin: SIMD2(x, y),
-                scale: state.scale * SIMD2(local.scaleX, local.scaleY), depth: state.depth + Int64(depth),
+                fractionalOrigin: worldOrigin - SIMD2(Double(x), Double(y)),
+                usesTitleProjection: retainsFraction,
+                scale: state.scale * SIMD2(local.scaleX, local.scaleY) * perspective, depth: state.depth + Int64(depth),
                 opacity: UInt8(Int(opacity) * Int(state.opacity) / 255),
                 sampling: state.sampling == 0 ? sampling : state.sampling)
             guard childState.opacity != 0 else { return }
@@ -607,6 +690,20 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             rootDrawState = nil
         }
         for key in keys where requiresDraw(key) {
+            if container.rangeSHA256 == "e3ef4e84d81ebcb0b3d2c3e9773146d034111937c9f3a66d4a8fbe1533eaf4bc",
+               key.type == 1, [403, 843].contains(key.offset),
+               let rootDrawState, rootDrawState.origin == .zero, rootDrawState.scale == SIMD2(1, 1),
+               let colors = key.sampledNestedColors, let alpha = key.sampledOpacity {
+                if alpha == 0 { continue }
+                let blue = UInt8(clamping: Int(colors.additive & 255) + Int(colors.multiplier & 255))
+                let green = UInt8(clamping: Int(colors.additive >> 8 & 255) + Int(colors.multiplier >> 8 & 255))
+                let red = UInt8(clamping: Int(colors.additive >> 16 & 255) + Int(colors.multiplier >> 16 & 255))
+                let index = nodes.count
+                nodes.append((nil, DirectNestedMotionSample(slot: -1, resource: container,
+                    action: selectedMember, ticks: time, drawTypes: [key.type], parentDrawKeyOffset: key.offset)))
+                submissions.append(.init(childIndex: index, depth: 20, draw: .titleFade(SIMD4(blue, green, red, alpha))))
+                continue
+            }
             if key.type == 20, let slot = key.texture_numbers?.first {
                 guard nodes.count < 64 else { throw ResourceError.rejected("nested_motion_draw_limit") }
                 let index = nodes.count
@@ -655,6 +752,20 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         for (_, submission) in ordered {
             let index = submission.childIndex
             switch submission.draw {
+            case .titleFade(let color):
+                let alpha = SIMD4<Int32>(repeating: Int32(color.w))
+                let foreground = SIMD4<Int32>(Int32(color.x), Int32(color.y), Int32(color.z), 255) &* alpha
+                for y in canvas.indices {
+                    for x in canvas[y].indices {
+                        let pixel = canvas[y][x]
+                        let background = SIMD4<Int32>(truncatingIfNeeded: pixel) &* (SIMD4(repeating: 255) &- alpha)
+                        canvas[y][x] = SIMD4<UInt8>(truncatingIfNeeded:
+                            (foreground &+ background &+ SIMD4(repeating: 127)) / SIMD4(repeating: 255))
+                    }
+                }
+                if let offset = nodes[index].sample.parentDrawKeyOffset {
+                    nodes[index].sample.compositedDrawKeyOffsets.append(offset)
+                }
             case .particle(let offset, let raster):
                 if raster.draw(canvas: &canvas), !nodes[index].sample.compositedDrawKeyOffsets.contains(offset) {
                     nodes[index].sample.compositedDrawKeyOffsets.append(offset)
@@ -662,9 +773,12 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             case .texture(let key, let state, let data):
                 do {
                     let covered = key.type == 10
-                        ? try drawDirectNestedMask(key, data: data, state: state, canvas: &canvas)
+                        ? try drawDirectNestedMask(key, data: data, state: state, textureCache: textureCache, canvas: &canvas)
                         : try drawFullTexturePreview(key, container: data, origin: state.origin,
                             hostScale: state.scale, layerOpacity: state.opacity, inheritedSampling: state.sampling,
+                            fractionalHostOrigin: state.fractionalOrigin,
+                            projectedTitleRaster: state.usesTitleProjection,
+                            textureCache: textureCache,
                             canvas: &canvas)
                     if covered { nodes[index].sample.compositedDrawKeyOffsets.append(key.offset) }
                 } catch {
@@ -691,7 +805,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     private func prepareType20Track(_ input: Type20Motion.Input, key: MotionKey, slot: Int32,
                                     sprite: ImageMemberRecipe.DirectNestedMotion, parentData: Data,
                                     parentLocation: ScriptLocation, table: Type20Motion.RandomTable,
-                                    state: DirectNestedDrawState, opacity: UInt8, childIndex: Int)
+                                    state: DirectNestedDrawState, opacity: UInt8, childIndex: Int,
+                                    textureCache: TexturePixelsCache?)
         throws -> (DirectNestedMotionSample.Type20Track, [DirectNestedSubmission], Bool) {
         guard let size = sprite.canvas,
               sprite.timelines.keys.sorted() == Array(0..<sprite.timelines.count),
@@ -706,7 +821,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             childSize: SIMD2(size.width, size.height), opacity: opacity)
         var textures: [Int: [[SIMD4<UInt8>]]] = [:]
         var draws: [DirectNestedSubmission] = []
-        let hostOrigin = SIMD2(Float(state.origin.x), Float(state.origin.y))
+        let hostOrigin = SIMD2(Float(Double(state.origin.x) + state.fractionalOrigin.x),
+                               Float(Double(state.origin.y) + state.fractionalOrigin.y))
         let hostScale = SIMD2(Float(state.scale.x), Float(state.scale.y))
         let emitter = key.sampledParticlePose
         let blend: Type20Motion.Raster.Blend?
@@ -747,7 +863,10 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             if let cached = textures[Int(slot)] {
                 pixels = cached
             } else {
-                pixels = try ResourceImage.straightPNGPixels(member.payload(spriteData))
+                func decode() throws -> [[SIMD4<UInt8>]] {
+                    try ResourceImage.straightPNGPixels(member.payload(spriteData))
+                }
+                pixels = try textureCache?.pixels(key: "png:" + member.sha256, decode: decode) ?? decode()
                 textures[Int(slot)] = pixels
             }
             guard let width = pixels.first?.count, (1...512).contains(width), (1...512).contains(pixels.count) else {
@@ -799,9 +918,14 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     private static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
         switch mode {
         case 1: return fraction
-        case 3, 4:
+        case 3, 4, 8:
             guard let strength, (0...255).contains(strength) else { return nil }
             let exponent = Float(1 + 1.4 * Double(strength) / 100)
+            if mode == 8 {
+                // 0x50bb9c applies the two power curves on either side of the midpoint.
+                return fraction < 0.5 ? 0.5 * pow(fraction * 2, exponent)
+                    : 1 - 0.5 * pow((1 - fraction) * 2, exponent)
+            }
             return mode == 3 ? 1 - pow(1 - fraction, exponent) : pow(fraction, exponent)
         default: return nil
         }
@@ -999,6 +1123,20 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                    [x0, y0, x1, y1].allSatisfy({ (-32768...32767).contains($0) }) {
                     key.sampledTranslation = (Double(Float(x0) * (1 - progress) + Float(x1) * progress),
                                               Double(Float(y0) * (1 - progress) + Float(y1) * progress))
+                    if let z0 = key.transform_fields?["0x8c"], let z1 = next.transform_fields?["0x8c"],
+                       (-32768...32767).contains(z0), (-32768...32767).contains(z1) {
+                        key.sampledTranslationZ = Double(Float(z0) * (1 - progress) + Float(z1) * progress)
+                    }
+                    let titleMaskScale = key.type == 10 && mode == 8 && key.offset == 3510
+                    let titleLampScale = key.type == 4 && (mode == 3 || mode == 4) &&
+                        [843, 845, 1283, 1285].contains(key.offset) && key.nested_color_curve != nil
+                    if titleMaskScale || titleLampScale,
+                       let sx0 = key.transform_fields?["0x90"], let sy0 = key.transform_fields?["0x94"],
+                       let sx1 = next.transform_fields?["0x90"], let sy1 = next.transform_fields?["0x94"],
+                       [sx0, sy0, sx1, sy1].allSatisfy({ (50...100).contains($0) }) {
+                        key.sampledMaskScale = SIMD2(Double(Float(sx0) * (1 - progress) + Float(sx1) * progress),
+                                                     Double(Float(sy0) * (1 - progress) + Float(sy1) * progress))
+                    }
                 } else {
                     key.translationUnsupported = true
                 }
@@ -1080,10 +1218,16 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     /// Axis-aligned state only. Keep references and nonzero angles outside this profile.
     public func axisAlignedState(_ states: [MotionKey]) -> (x: Double, y: Double, scaleX: Double, scaleY: Double)? {
+        axisAlignedState(states, acceptingTitleDepth: false)
+    }
+
+    private func axisAlignedState(_ states: [MotionKey], acceptingTitleDepth: Bool)
+        -> (x: Double, y: Double, scaleX: Double, scaleY: Double)? {
         var result = (x: 0.0, y: 0.0, scaleX: 1.0, scaleY: 1.0)
         for state in states {
             guard !state.translationUnsupported, let fields = state.transform_fields,
-                  fields["0x8c"] == 0, fields["0x98"] == 100,
+                  let z = fields["0x8c"], acceptingTitleDepth || (state.sampledTranslationZ ?? Double(z)) == 0,
+                  fields["0x98"] == 100,
                   fields["0x9c"] == 0, fields["0xa0"] == 0,
                   fields["0xa4"] == 0, let order = fields["0xa8"],
                   // Type 4 submits this field with the host depth at 0x58573d–0x585749.
@@ -1093,8 +1237,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                   [x, y, scaleX, scaleY].allSatisfy({ (-32768...32767).contains($0) }) else { return nil }
             result.x += state.sampledTranslation?.x ?? Double(x)
             result.y += state.sampledTranslation?.y ?? Double(y)
-            result.scaleX *= Double(scaleX) / 100
-            result.scaleY *= Double(scaleY) / 100
+            result.scaleX *= (state.sampledMaskScale?.x ?? Double(scaleX)) / 100
+            result.scaleY *= (state.sampledMaskScale?.y ?? Double(scaleY)) / 100
         }
         return result.scaleX.isFinite && result.scaleY.isFinite ? result : nil
     }
@@ -1222,6 +1366,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                                         sampling2CandidateSlot: Int32? = nil,
                                         inheritedSampling: UInt8? = nil,
                                         allowTinyAnchorCandidate: Bool = false,
+                                        fractionalHostOrigin: SIMD2<Double> = .zero,
+                                        projectedTitleRaster: Bool = false,
+                                        textureCache: TexturePixelsCache? = nil,
                                         canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         guard key.type == 4 else { throw ResourceError.rejected("unsupported_texture_preview_key") }
         guard key.blend != nil, key.sampling != nil,
@@ -1236,8 +1383,11 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let sampling2Candidate = sampling == 2 && modes.blend == 1 &&
             sampling2CandidateSlot != nil && key.texture_numbers?.first == sampling2CandidateSlot &&
             sampling2CandidateSlot.flatMap { boundTextures[$0] } != nil
+        let animatedLamp = key.type == 4 && key.nested_color_curve != nil &&
+            [843, 845, 1283, 1285].contains(key.offset) &&
+            (key.position_mode_input == 3 || key.position_mode_input == 4)
         let embeddedBilinear = sampling == 2 && modes.blend == 1 &&
-            key.sampledNestedDrawStateIsLiteral && states.isEmpty && boundTextures.isEmpty
+            (key.sampledNestedDrawStateIsLiteral || animatedLamp) && states.isEmpty && boundTextures.isEmpty
         guard sampling == 0 || sampling2Candidate || embeddedBilinear else {
             throw ResourceError.rejected("unsupported_texture_preview_raster_modes")
         }
@@ -1248,6 +1398,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             throw ResourceError.rejected("screen_texture_preview_opacity_unsupported")
         }
         let payload: Data
+        var textureDigest: String?
         var decodedRaster: ResourceImage?
         if let slot = key.texture_numbers?.first, let bound = boundTextures[slot] {
             payload = bound
@@ -1260,6 +1411,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                 throw ResourceError.rejected("unsupported_texture_preview_member_or_anchor")
             }
             payload = try member.payload(data)
+            textureDigest = member.sha256
             // Keep the existing straight-PNG and opaque-JPEG sampling paths.
             let signature = InventoryScanner.signature(payload)
             decodedRaster = ["DPNG", "BMP", "ARGB"].contains(signature)
@@ -1276,11 +1428,25 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             pixels = []
             size = CGSize(width: decodedRaster.image.width, height: decodedRaster.image.height)
         } else if InventoryScanner.signature(payload) == "JPEG" {
-            pixels = try ResourceImage.decode(payload).opaqueCanvas(over: CGColor(gray: 0, alpha: 1))
+            func decode() throws -> [[SIMD4<UInt8>]] {
+                try ResourceImage.decode(payload).opaqueCanvas(over: CGColor(gray: 0, alpha: 1))
+            }
+            if let textureDigest, let textureCache {
+                pixels = try textureCache.pixels(key: "jpeg:" + textureDigest, decode: decode)
+            } else {
+                pixels = try decode()
+            }
             size = CGSize(width: pixels[0].count, height: pixels.count)
         } else {
             do {
-                let straight = try ResourceImage.straightPNGPixels(payload)
+                let straight: [[SIMD4<UInt8>]]
+                if let textureDigest, let textureCache {
+                    straight = try textureCache.pixels(key: "png:" + textureDigest) {
+                        try ResourceImage.straightPNGPixels(payload)
+                    }
+                } else {
+                    straight = try ResourceImage.straightPNGPixels(payload)
+                }
                 pixels = straight
                 size = CGSize(width: straight[0].count, height: straight.count)
             } catch ResourceError.rejected("unsupported_straight_texture_layout") {
@@ -1358,7 +1524,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         guard (fullArea && modes.blend == 1) || decodedRaster == nil else {
             throw ResourceError.rejected("unsupported_texture_preview_pixel_format")
         }
-        let host = CGAffineTransform(translationX: CGFloat(origin.x), y: CGFloat(origin.y))
+        let host = CGAffineTransform(translationX: Double(origin.x) + fractionalHostOrigin.x,
+                                     y: Double(origin.y) + fractionalHostOrigin.y)
             .scaledBy(x: hostScale.x, y: hostScale.y)
         let localRect: CGRect?
         if fullArea {
@@ -1425,11 +1592,13 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         }
         if embeddedBilinear {
             guard fullArea, decodedRaster == nil, hostScale.x > 0, hostScale.y > 0,
-                  rect.minX >= 0, rect.minY >= 0, rect.size == size,
-                  Int(exactly: rect.minX * 2) != nil, Int(exactly: rect.minY * 2) != nil else {
+                  projectedTitleRaster || animatedLamp ||
+                    (rect.minX >= 0 && rect.minY >= 0 && rect.size == size &&
+                     Int(exactly: rect.minX * 2) != nil && Int(exactly: rect.minY * 2) != nil) else {
                 throw ResourceError.rejected("embedded_bilinear_geometry_unsupported")
             }
-            return Self.drawUnitBilinearRaster(pixels, bounds: rect, opacityScale: opacityScale, canvas: &canvas)
+            return Self.drawBilinearRaster(pixels, bounds: rect, opacityScale: opacityScale,
+                                           clippingNegativeStart: projectedTitleRaster || animatedLamp, canvas: &canvas)
         }
         let xStart = max(0, -left)
         let yStart = max(0, -top)
@@ -1466,14 +1635,17 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         return coveredPixels
     }
 
-    private static func drawUnitBilinearRaster(_ pixels: [[SIMD4<UInt8>]], bounds: CGRect,
+    private static func drawBilinearRaster(_ pixels: [[SIMD4<UInt8>]], bounds: CGRect,
                                                opacityScale: UInt8,
+                                               clippingNegativeStart: Bool,
                                                canvas: inout [[SIMD4<UInt8>]]) -> Bool {
         guard let sourceWidth = pixels.first?.count, let targetWidth = canvas.first?.count,
               let columns = SingleTextureScanBounds.coordinateSpan(start: Float(bounds.minX), end: Float(bounds.maxX),
-                sourceStart: 0, sourceEnd: Float(sourceWidth), limit: targetWidth),
+                sourceStart: 0, sourceEnd: Float(sourceWidth), limit: targetWidth,
+                clippingNegativeStart: clippingNegativeStart),
               let rows = SingleTextureScanBounds.coordinateSpan(start: Float(bounds.minY), end: Float(bounds.maxY),
-                sourceStart: 0, sourceEnd: Float(pixels.count), limit: canvas.count) else { return false }
+                sourceStart: 0, sourceEnd: Float(pixels.count), limit: canvas.count,
+                clippingNegativeStart: clippingNegativeStart) else { return false }
         // 0x536df8 subtracts half a texel and uses the top seven fractional
         // bits. Texels outside the image come from its replicated padding.
         func indices(_ position: Int, length: Int) -> (Int, Int, Int16) {
@@ -1503,13 +1675,19 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                 source.w = (source.w * Int16(opacityScale)) >> 7
                 guard source.w != 0 else { continue }
                 covered = true
-                canvas[y][x] = TwoTexturePixel.blendOntoTarget(source: source, target: canvas[y][x])
+                if source.w == 255 {
+                    // Default blend at alpha 255 reduces to an exact source copy.
+                    canvas[y][x] = SIMD4<UInt8>(truncatingIfNeeded: source)
+                } else {
+                    canvas[y][x] = TwoTexturePixel.blendOntoTarget(source: source, target: canvas[y][x])
+                }
             }
         }
         return covered
     }
 
     private func drawDirectNestedMask(_ key: MotionKey, data: Data, state: DirectNestedDrawState,
+                                      textureCache: TexturePixelsCache?,
                                       canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         guard key.blend == 0, key.sampling == 0, state.sampling == 0, state.scale == SIMD2(1, 1),
               key.source_areas == [[0, 0, 0, 0], [0, 0, 0, 0]],
@@ -1524,17 +1702,24 @@ public struct ScriptImageRecipe: Decodable, Sendable {
               let width = canvas.first?.count else {
             throw ResourceError.rejected("nested_mask_inputs_unsupported")
         }
-        let source = try ResourceImage.straightPNGPixels(first.payload(data))
+        let sourcePayload = try first.payload(data)
+        let source = try textureCache?.pixels(key: "png:" + first.sha256) {
+            try ResourceImage.straightPNGPixels(sourcePayload)
+        } ?? ResourceImage.straightPNGPixels(sourcePayload)
         let maskData = try second.payload(data)
-        let mask: [[SIMD4<UInt8>]]
-        do {
-            mask = try ResourceImage.straightPNGPixels(maskData)
-        } catch ResourceError.rejected("unsupported_straight_texture_layout") {
-            let raster = try ResourceImage.decode(maskData)
-            guard raster.image.alphaInfo == .none || raster.image.alphaInfo == .noneSkipLast ||
-                  raster.image.alphaInfo == .noneSkipFirst else { throw ResourceError.rejected("nested_mask_layout_unsupported") }
-            mask = try raster.opaqueCanvas(over: CGColor(gray: 0, alpha: 1))
+        func decodeMask() throws -> [[SIMD4<UInt8>]] {
+            do {
+                return try ResourceImage.straightPNGPixels(maskData)
+            } catch ResourceError.rejected("unsupported_straight_texture_layout") {
+                let raster = try ResourceImage.decode(maskData)
+                guard raster.image.alphaInfo == .none || raster.image.alphaInfo == .noneSkipLast ||
+                      raster.image.alphaInfo == .noneSkipFirst else {
+                    throw ResourceError.rejected("nested_mask_layout_unsupported")
+                }
+                return try raster.opaqueCanvas(over: CGColor(gray: 0, alpha: 1))
+            }
         }
+        let mask = try textureCache?.pixels(key: "mask:" + second.sha256, decode: decodeMask) ?? decodeMask()
         guard let sourceWidth = source.first?.count, let maskWidth = mask.first?.count,
               sourceWidth > 0, maskWidth > 0, !source.isEmpty, !mask.isEmpty,
               sourceWidth != maskWidth || source.count != mask.count else {
@@ -1542,9 +1727,13 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         }
         let size = CGSize(width: sourceWidth, height: source.count)
         let host = CGAffineTransform(translationX: CGFloat(state.origin.x), y: CGFloat(state.origin.y))
+        let titleMaskScale = ImageMemberRecipe.digest(data) ==
+            "81989a64c16842b1924f17b05bacc467d8db6462373fc58ae41d5f5de2a911c8" &&
+            key.offset == 3510 && key.position_mode_input == 8
         guard let bounds = fullTextureRectangle(key, size: size, host: host, anchorOverride: nil),
-              bounds.size == size, bounds.minX >= 0, bounds.minY >= 0,
-              Int(exactly: bounds.minX * 2) != nil, Int(exactly: bounds.minY * 2) != nil else {
+              bounds.size == size || titleMaskScale,
+              bounds.minX >= 0, bounds.minY >= 0,
+              titleMaskScale || (Int(exactly: bounds.minX * 2) != nil && Int(exactly: bounds.minY * 2) != nil) else {
             throw ResourceError.rejected("nested_mask_geometry_unsupported")
         }
         guard let columns = SingleTextureScanBounds.coordinateSpan(start: Float(bounds.minX), end: Float(bounds.maxX),
@@ -1559,8 +1748,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         // 0x53a870 advances Y in the edge table as Float; 0x53ac94
         // converts each row's values, and the per-pixel X steps, to 16.16.
         let topOffset = Float(rows.lowerBound) - Float(bounds.minY)
+        let sourceStepY = Float(source.count) / Float(bounds.height)
         let maskStepY = Float(mask.count) / Float(bounds.height)
-        var sourceY = topOffset, maskY = topOffset * maskStepY
+        var sourceY = topOffset * sourceStepY, maskY = topOffset * maskStepY
         var covered = false
         for y in rows {
             let row = source[min(Int((Double(sourceY) * 65536 + 0.5).rounded(.down)) >> 16, source.count - 1)]
@@ -1580,7 +1770,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                     target: canvas[y][x], multiplier: tint.multiplier, additive: tint.additive)
                 covered = true
             }
-            sourceY += 1
+            sourceY += sourceStepY
             maskY += maskStepY
         }
         return covered

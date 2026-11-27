@@ -487,22 +487,53 @@ public struct ScriptMachine: Sendable {
         package let value: Int32
         package let maximum: Int32
         package let locked: Bool
+        package let track: ScriptLocation
+        package let knob: ScriptLocation?
+        package let priority: Int32
         package var id: UInt64 { handle }
     }
+
+    private static let configurationBarTracks: [String: Int32] = [
+        "0a5c07bb6ed69a5048230ecfa4993963731578ea74e73961d30c2a83f0476f91": 480,
+        "c92a80445f881fd2434e3bb9477b7df29a3947e1b2f14a04670c3ab8af6f6b81": 256
+    ]
+    private static let configurationBarCallbacks: Set<String> = [
+        "@@!autospeed", "@@!bgmvolume", "@@!mastervolume", "@@!movievolume",
+        "@@!sevolume", "@@!syssevolume", "@@!windowalpha", "@@!textspeed", "@@!voicevolume"
+    ]
+    private static let configurationBarKnob =
+        "2291eefbba8f51633dd3103351034d53869c089154a5c02aa606e8bcb5dbc541"
+    package static let configurationFontPreviewDigest =
+        "04fcfea49473ef8d2be54d184a299a5a0e5f94fb3e3641b0d345de1e98257f69"
+    package static let configurationOpacityPreviewDigest =
+        "1577f50ad29921099456c3bc2f659ad2a686a65724bfa3752da5c2e6288c423f"
+
+    package var configurationMessageAlpha: UInt8? {
+        guard let control = soundmodeBarControls.first(where: { $0.callbackName == "@@!windowalpha" })
+        else { return nil }
+        return UInt8(clamping: Int64(control.value) * 255 / Int64(control.maximum))
+    }
+
     package var soundmodeBarControls: [SoundmodeBarControl] {
         unrenderedBarSnapshots.compactMap { bar in
             guard let callback = bar.callbackName, let size = bar.hitTrackSize,
-                  bar.placementSet, bar.placement.count >= 2,
+                  bar.placementSet, bar.placement.count >= 3,
                   size.x > 0, size.y > 0,
                   bar.resources.count == 3, let track = bar.resources[1],
-                  SoundmodeBarPointerCandidate.supports(callback: callback,
-                      trackSHA256: track.sourceSHA256, trackSize: size),
                   bar.maximum > 0 else { return nil }
+            let knob = bar.resources[0]
+            let isConfiguration = knob?.sourceSHA256 == Self.configurationBarKnob &&
+                Self.configurationBarTracks[track.sourceSHA256] == size.x && size.y == 32 &&
+                Self.configurationBarCallbacks.contains(asciiLower(callback))
+            guard isConfiguration || SoundmodeBarPointerCandidate.supports(callback: callback,
+                trackSHA256: track.sourceSHA256, trackSize: size) else { return nil }
             return .init(handle: bar.handle, callbackName: asciiLower(callback),
                          origin: SIMD2(bar.placement[0], bar.placement[1]), trackSize: size, value: bar.value,
-                         maximum: bar.maximum, locked: bar.locked)
+                         maximum: bar.maximum, locked: bar.locked, track: track,
+                         knob: isConfiguration ? knob : nil, priority: bar.placement[2])
         }
     }
+
     package var unrenderedBarSnapshots: [UnrenderedBarSnapshot] {
         storage.bars.keys.sorted().compactMap { handle in
             guard let bar = storage.bars[handle], bar.enabled else { return nil }
@@ -1061,6 +1092,12 @@ public struct ScriptMachine: Sendable {
     }
     package private(set) var saveResumeBoundary: SaveResumeBoundary?
     private var repository: ScriptRepository?
+
+    package var repositoryForPreparation: ScriptRepository? { repository }
+
+    package mutating func cachePreparedModule(_ program: ScriptProgram, logical: String) throws {
+        try repository?.cachePreparedModule(program, logical: logical)
+    }
     private var calculationExpressions: [Data: ScriptExpression] = [:]
 
     private mutating func calculationExpression(_ text: String) throws -> ScriptExpression {
@@ -1923,6 +1960,8 @@ public struct ScriptMachine: Sendable {
             guard message.enabled, let resource = message.background,
                   let placement = message.placement, placement.count >= 3 else { return nil }
             let anchor = visualAnchorOffset(handle, sampleTitlePlacement: sampleTitlePlacement)
+            let isConfigurationPreview = resource.sourceSHA256 == Self.configurationFontPreviewDigest ||
+                resource.sourceSHA256 == Self.configurationOpacityPreviewDigest
             return StaticImageLayer(id: handle, resource: resource,
                                     x: Int32(clamping: Int64(placement[0]) + anchor.x),
                                     y: Int32(clamping: Int64(placement[1]) + anchor.y),
@@ -1934,7 +1973,8 @@ public struct ScriptMachine: Sendable {
                                     boundRasterPreview: message.backgroundBoundImages[0],
                                     hasExplicitAlignment: message.alignment != nil, alignmentXPercent: message.alignment?.0 ?? 0, alignmentYPercent: message.alignment?.1 ?? 0, textureFilter: nil,
                                     unappliedTransform: anchor.unappliedTransform || hasUnappliedTransform(message.transform) ||
-                                        storage.configMessageAlphaNeedsRendering || storage.configDisplayNeedsHostUpdate, drawChannel: message.drawChannel,
+                                        (storage.configMessageAlphaNeedsRendering && !isConfigurationPreview) ||
+                                        storage.configDisplayNeedsHostUpdate, drawChannel: message.drawChannel,
                                     boundTextureLocations: message.backgroundBoundImages)
         }
         return (images + buttons + backgrounds).sorted { ($0.priority, $0.id) < ($1.priority, $1.id) }
@@ -2981,10 +3021,7 @@ public struct ScriptMachine: Sendable {
               storage.frames.count < maximumFrames,
               let bar = storage.bars[handle], bar.enabled, !bar.locked, bar.placementSet,
               value >= 0, value <= bar.maximum, value != bar.value,
-              let callback = bar.userStrings[0], let size = bar.hitTrackSize,
-              bar.resources.count == 3, let track = bar.resources[1],
-              SoundmodeBarPointerCandidate.supports(callback: callback,
-                  trackSHA256: track.sourceSHA256, trackSize: size) else {
+              soundmodeBarControls.contains(where: { $0.handle == handle }) else {
             throw ResourceError.rejected("soundmode_bar_value_change_outside_profile")
         }
         try dispatchStopCallback()
@@ -4595,6 +4632,15 @@ public struct ScriptMachine: Sendable {
         } else {
             clickWaitRemaining = remaining-ticks
         }
+    }
+
+    package var isMakerLogoPlaybackWait: Bool {
+        let records = program.document.records
+        guard phase == .waiting, pc > 0, pc <= records.count else { return false }
+        let location = records[pc - 1].location
+        return location.sourceFile == "data8.pack/script/makerlogo/main.s" &&
+            location.sourceSHA256 == "3857a5781b82dabaf8e845959de233d1a113b801e32b49d9ac483d37e36d6818" &&
+            location.lineNumber == 29
     }
     public mutating func completeIndefiniteClickWait() throws {
         guard phase == .waiting, clickWaitRemaining == -1 else {

@@ -1962,6 +1962,17 @@ final class ScriptTests: XCTestCase {
         try ScriptExpression.parse(text).evaluate(read: reads,write: { _,_ in throw ResourceError.rejected("unexpected_write") })
     }
 
+    func testRepeatedExpressionParsingPreservesCurrentValuesAndLiteralBytes() throws {
+        XCTAssertEqual(try value("count + 1", reads: { _ in .integer(2) }), .integer(3))
+        XCTAssertEqual(try value("count + 1", reads: { _ in .integer(7) }), .integer(8))
+        for spelling in ["\u{00e9}", "e\u{0301}", "\u{00e9}"] {
+            guard case .string(let result) = try value("\"\(spelling)\"") else {
+                return XCTFail("Expected a string literal")
+            }
+            XCTAssertEqual(Array(result.utf8), Array(spelling.utf8))
+        }
+    }
+
     func testCP932AliasOriginalByteSpansAndSingleByteExtensions() throws {
         let bytes = Data([0xfa,0x40,0x81,0x60,0x80,0xa0,0xfd,0xfe,0xff])
         let source = try ScriptSource(data: bytes,relativePath: "owned.s")
