@@ -698,6 +698,10 @@ final class ResourceTests: XCTestCase {
             try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: actual)
             XCTAssertThrowsError(try SafeDirectory(alias))
             XCTAssertThrowsError(try SafeDirectory(alias.appendingPathComponent("nested")))
+            let directory = try SafeDirectory(root)
+            XCTAssertEqual(try directory.subdirectory("actual").root.path, actual.path)
+            XCTAssertThrowsError(try directory.subdirectory("alias"))
+            XCTAssertThrowsError(try directory.subdirectory("actual/../alias"))
         }
     }
     func testScannerDepthCountAndReadLimitsAreExplicit() throws {

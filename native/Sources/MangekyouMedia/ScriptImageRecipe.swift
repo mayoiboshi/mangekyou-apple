@@ -443,6 +443,28 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         }
     }
 
+    /// The same audited nested-motion compositor used by the Mac player's title.
+    /// Each playback host keeps its own cache.
+    public final class FourthTitleRenderer {
+        private let textures = TexturePixelsCache()
+
+        public init() {}
+
+        public func draw(_ layer: ScriptMachine.StaticImageLayer, data: Data,
+                         recipe: ScriptImageRecipe, machine: ScriptMachine) throws -> CGImage? {
+            guard layer.resource.sourceSHA256 == "e3ef4e84d81ebcb0b3d2c3e9773146d034111937c9f3a66d4a8fbe1533eaf4bc",
+                  layer.selectedMember == 0, layer.x == 0, layer.y == 0,
+                  layer.opacity == 255, layer.scaleXPercent == 100, layer.scaleYPercent == 100 else { return nil }
+            return try recipe.particleOverlay(layer, data: data, screen: true,
+                                              particleTable: machine.particleRandomTable, textureCache: textures) { preview in
+                guard preview.isComplete else {
+                    let reasons = preview.children.flatMap(\.unresolvedReasons)
+                    throw ResourceError.rejected("particle_overlay_incomplete: " + reasons.joined(separator: ", "))
+                }
+            }
+        }
+    }
+
     package func particleOverlay(_ layer: ScriptMachine.StaticImageLayer, data: Data, screen: Bool,
                                   particleTable: () throws -> Data?,
                                   textureCache: TexturePixelsCache? = nil,
@@ -2231,6 +2253,12 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         }
         let decoded = try ResourceImage.decode(data)
         return (decoded.image.width, decoded.image.height, 1)
+    }
+
+    public func memberLocation(_ container: ScriptLocation, named name: String) throws -> ScriptLocation? {
+        guard let texture = try member(container, name) else { return nil }
+        return ScriptLocation(sourceFile: container.sourceFile, sourceSHA256: container.sourceSHA256,
+            byteOffset: texture.offset, byteLength: texture.length, rangeSHA256: texture.sha256, lineNumber: 1)
     }
 
     public func member(_ container: ScriptLocation, _ name: String) throws -> (offset: Int, length: Int, sha256: String)? {

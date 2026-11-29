@@ -626,6 +626,23 @@ struct ScriptStorage: Sendable {
     var actorVolumeOverrides: [Int32: Int32] = [:]
     var actorMuteOverrides: [Int32: Int32] = [:]
     var researchExpectedActorAliasSHA256: String?
+    mutating func copyConfigurationValues(from source: Self) {
+        configMessageOverrides = source.configMessageOverrides
+        configMessageAlphaNeedsRendering = source.configMessageAlphaNeedsRendering
+        configDisplayOverrides = source.configDisplayOverrides
+        configDisplayNeedsHostUpdate = source.configDisplayNeedsHostUpdate
+        configDisplayRefreshRequested = source.configDisplayRefreshRequested
+        configDisplayRevision = source.configDisplayRevision
+        configDisplayHostApplied = source.configDisplayHostApplied
+        configDisplayHostAppliedKeys = source.configDisplayHostAppliedKeys
+        actorVolumeOverrides = source.actorVolumeOverrides
+        actorMuteOverrides = source.actorMuteOverrides
+        researchExpectedActorAliasSHA256 = source.researchExpectedActorAliasSHA256
+        configVoiceValues = source.configVoiceValues
+        configVoiceModes = source.configVoiceModes
+        fontOverrides = source.fontOverrides
+    }
+
     var configVoiceValues: [Int32: Int32] = [:]
     var configVoiceModes: [Int32: Int32] = [:]
 

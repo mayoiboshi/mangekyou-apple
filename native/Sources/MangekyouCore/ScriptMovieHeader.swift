@@ -32,7 +32,7 @@ public enum ScriptMovieHeader {
 
     /// A bounded loop period for complete, single-stream Theora 3.2.1.
     /// Count frame packets and cross-check their page granules (Theora I, A.2).
-    package static func standaloneTheoraDuration(_ data: Data) throws -> Int32 {
+    public static func standaloneTheoraDuration(_ data: Data) throws -> Int32 {
         let failure = ResourceError.rejected("standalone_theora_timing_outside_profile")
         guard data.count <= 16 * 1024 * 1024 else { throw failure }
         let identification = try packetOffset(data, identification: Data([0x80]) + Data("theora".utf8),

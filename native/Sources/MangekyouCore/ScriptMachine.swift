@@ -397,7 +397,7 @@ public struct ScriptMachine: Sendable {
     public private(set) var program: ScriptProgram
     public private(set) var phase: ScriptMachinePhase = .ready
     private let retainFullTrace: Bool
-    package var allowLabelHistoryCandidate = false
+    public var allowLabelHistoryCandidate = false
     package var allowResearchVideoImageDimensions = false
     package private(set) var labelHistoryReadOutcomes: [String: Int] = [:]
     package private(set) var researchUnreadLabelQueries: [ResearchUnreadLabelQuery] = []
@@ -409,7 +409,7 @@ public struct ScriptMachine: Sendable {
     package var allowResearchSkipTimeCandidate = false
     private var usesLiveDialogueSkipClock = false
 
-    package var liveDialogueSkipIsActive: Bool {
+    public var liveDialogueSkipIsActive: Bool {
         usesLiveDialogueSkipClock && storage.systemPlayMode == 3 && storage.linkedPrimaryPlayMode == nil
     }
 
@@ -428,7 +428,7 @@ public struct ScriptMachine: Sendable {
         return elapsed
     }
 
-    package mutating func advanceLiveDialogueSkipDrawFrame(ticks: Int32) throws {
+    public mutating func advanceLiveDialogueSkipDrawFrame(ticks: Int32) throws {
         guard usesLiveDialogueSkipClock else { throw ResourceError.rejected("dialogue_skip_draw_frame_unavailable") }
         try advanceResearchDrawFrame(ticks: ticks, allowObservedStreams: true,
                                      consumePendingSkipTime: true, allowObservedDirectSounds: true)
@@ -473,6 +473,7 @@ public struct ScriptMachine: Sendable {
     private var sourceCoverageTruncated = false
     public private(set) var lastResult: ScriptValue?
     public private(set) var stopReason: String?
+    public private(set) var retryableResourceIssue: ResourceError?
     package private(set) var unboundScalarNameSHA256: String?
     public private(set) var pc: Int
     package private(set) var scriptStepFailure: ScriptStepFailure?
@@ -505,18 +506,19 @@ public struct ScriptMachine: Sendable {
         let rendering: EvidenceStatus = .unsupported
         let pointerInput: EvidenceStatus = .unsupported
     }
-    package struct SoundmodeBarControl: Sendable, Identifiable {
-        package let handle: UInt64
-        package let callbackName: String
-        package let origin: SIMD2<Int32>
-        package let trackSize: SIMD2<Int32>
-        package let value: Int32
-        package let maximum: Int32
-        package let locked: Bool
-        package let track: ScriptLocation
-        package let knob: ScriptLocation?
-        package let priority: Int32
-        package var id: UInt64 { handle }
+    public struct SoundmodeBarControl: Sendable, Identifiable {
+        public let handle: UInt64
+        public let callbackName: String
+        public let origin: SIMD2<Int32>
+        public let trackSize: SIMD2<Int32>
+        public let value: Int32
+        public let maximum: Int32
+        public let locked: Bool
+        public let track: ScriptLocation
+        public let knob: ScriptLocation?
+        public let progress: ScriptLocation?
+        public let priority: Int32
+        public var id: UInt64 { handle }
     }
 
     private static let configurationBarTracks: [String: Int32] = [
@@ -540,7 +542,7 @@ public struct ScriptMachine: Sendable {
         return UInt8(clamping: Int64(control.value) * 255 / Int64(control.maximum))
     }
 
-    package var soundmodeBarControls: [SoundmodeBarControl] {
+    public var soundmodeBarControls: [SoundmodeBarControl] {
         unrenderedBarSnapshots.compactMap { bar in
             guard let callback = bar.callbackName, let size = bar.hitTrackSize,
                   bar.placementSet, bar.placement.count >= 3,
@@ -556,7 +558,7 @@ public struct ScriptMachine: Sendable {
             return .init(handle: bar.handle, callbackName: asciiLower(callback),
                          origin: SIMD2(bar.placement[0], bar.placement[1]), trackSize: size, value: bar.value,
                          maximum: bar.maximum, locked: bar.locked, track: track,
-                         knob: isConfiguration ? knob : nil, priority: bar.placement[2])
+                         knob: isConfiguration ? knob : nil, progress: bar.resources[2], priority: bar.placement[2])
         }
     }
 
@@ -574,24 +576,24 @@ public struct ScriptMachine: Sendable {
         }
     }
 
-    package struct DialogueLogScrollbar: Encodable, Sendable {
-        package static let trackWidth: Int32 = 34
-        package static let trackHeight: Int32 = 528
-        package static let knobWidth: Int32 = 24
-        package static let knobHeight: Int32 = 47
+    public struct DialogueLogScrollbar: Encodable, Sendable {
+        public static let trackWidth: Int32 = 34
+        public static let trackHeight: Int32 = 528
+        public static let knobWidth: Int32 = 24
+        public static let knobHeight: Int32 = 47
         fileprivate let handle: UInt64
-        package let track: ScriptLocation
-        package let knob: ScriptLocation
-        package let x: Int32
-        package let y: Int32
-        package let priority: Int32
-        package let value: Int32
-        package let maximum: Int32
-        package let locked: Bool
-        package let knobOffset: Int32
+        public let track: ScriptLocation
+        public let knob: ScriptLocation
+        public let x: Int32
+        public let y: Int32
+        public let priority: Int32
+        public let value: Int32
+        public let maximum: Int32
+        public let locked: Bool
+        public let knobOffset: Int32
     }
 
-    package var dialogueLogScrollbar: DialogueLogScrollbar? {
+    public var dialogueLogScrollbar: DialogueLogScrollbar? {
         guard isWaitingInDialogueLog, case .object(let handle) = try? storage.read("ScrollBar"),
               let bar = storage.bars[handle], bar.enabled, bar.resourceLoadMode == 1,
               bar.userStrings[0].map(asciiLower) == "@@!bar", bar.resources.count == 3,
@@ -611,7 +613,7 @@ public struct ScriptMachine: Sendable {
     }
 
     @discardableResult
-    package mutating func dispatchDialogueLogScrollbar(y: Int32) throws -> Bool {
+    public mutating func dispatchDialogueLogScrollbar(y: Int32) throws -> Bool {
         guard let scrollbar = dialogueLogScrollbar else {
             throw ResourceError.rejected("dialogue_log_scrollbar_unavailable")
         }
@@ -700,6 +702,7 @@ public struct ScriptMachine: Sendable {
         fileprivate let resumeIndex: Int
     }
     package var allowPrimarySave = false
+    public var allowTemporaryLogCheckpoints = false
     package private(set) var primarySaveRequest: PrimarySaveRequest?
     var saveWriteHandler: (@Sendable (String, [String], ScriptStorage, String?) throws -> SlotPublication)?
     private struct SystemDataSaveTarget: Sendable {
@@ -840,7 +843,7 @@ public struct ScriptMachine: Sendable {
     }
 
     private var savedDisplayPreview: SavedDisplayPreview?
-    package func savedTextureBytes(_ source: ScriptLocation) -> Data? { storage.savedTextureData[source] }
+    public func savedTextureBytes(_ source: ScriptLocation) -> Data? { storage.savedTextureData[source] }
 
     package var savedCapturedDisplay: Data? {
         if case .capturedSurface(let bytes) = savedDisplayPreview { return bytes }
@@ -887,7 +890,7 @@ public struct ScriptMachine: Sendable {
         guard savedOverlapPreviewSurface != nil else { return nil }
         return linearSceneOverlap
     }
-    package var linearSceneOverlap: (priority: Int32, opacity: UInt8)? {
+    public var linearSceneOverlap: (priority: Int32, opacity: UInt8)? {
         guard storage.fadeInMode == 0, let duration = storage.fadeInDuration, duration > 0,
               storage.fadeInRule == nil, storage.fadeInAnimation == nil,
               storage.fadeTransform == [0, 0, 100, 100, 0],
@@ -1664,6 +1667,33 @@ public struct ScriptMachine: Sendable {
             timedStopRequest == nil && !isWaitingForStoryChoice
     }
 
+    public var dialoguePlaybackClockActive: Bool {
+        isResearchMessageAutoWait && (2...5).contains(researchMessageWaitPlayMode)
+    }
+
+    public mutating func advanceDialoguePlaybackClock(ticks: Int32) throws {
+        guard dialoguePlaybackClockActive else { return }
+        let elapsed = try sampleLiveDialogueSkipClock(ticks: ticks)
+        try dispatchStopCallback(elapsedTicks: elapsed)
+    }
+
+    public mutating func stopDialoguePlaybackMode() {
+        restoreDialogueWindow()
+        cancelDialogueAuto()
+        cancelLiveDialogueSkip()
+    }
+
+    public var isDialogueAutoActive: Bool { storage.systemPlayMode == 2 }
+
+    package mutating func cancelDialogueAuto() {
+        if isDialogueAutoActive { storage.systemPlayMode = 0 }
+    }
+
+    public var hidesUnreadDialogueSkipButton: Bool {
+        isResearchMessageAutoWait && (try? storage.read("#SkipMode").integer) == 1 &&
+            !allowsDialogueSkipAtCurrentWait
+    }
+
     private var allowsDialogueSkipAtCurrentWait: Bool {
         guard let mode = try? storage.read("#SkipMode").integer else { return false }
         if mode == 0 { return true }
@@ -1687,6 +1717,15 @@ public struct ScriptMachine: Sendable {
         return observedReadDialogueKeys.contains(ObservedDialogueReadHistory.key(for: position))
     }
 
+    public mutating func loadLocalDialogueHistory(from directory: SafeDirectory) throws {
+        mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.load(from: directory))
+    }
+
+    public mutating func recordLocalDialogueRead(in directory: SafeDirectory) throws {
+        guard let key = acknowledgeVisibleDialogueForReadHistory() else { return }
+        mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.record(key, in: directory))
+    }
+
     package mutating func mergeObservedDialogueReadHistory(_ keys: Set<String>) {
         for key in keys.sorted() {
             guard observedReadDialogueKeys.count < ObservedDialogueReadHistory.maximumCount else { return }
@@ -1705,7 +1744,8 @@ public struct ScriptMachine: Sendable {
     }
 
     package mutating func acknowledgeVisibleDialogueForReadHistory() -> String? {
-        guard isResearchMessageAutoWait, storage.systemPlayMode == 0, hasVisibleMessageSurface,
+        guard isResearchMessageAutoWait, storage.systemPlayMode == 0 || isDialogueAutoActive,
+              hasVisibleMessageSurface,
               let position = currentStoryDialoguePosition,
               observedReadDialogueKeys.count < ObservedDialogueReadHistory.maximumCount else { return nil }
         let key = ObservedDialogueReadHistory.key(for: position)
@@ -1715,6 +1755,25 @@ public struct ScriptMachine: Sendable {
     package var isResearchMessageClickTimedWait: Bool {
         phase == .waitingForEvent && stopCallbackFrameDepth == nil && timedStopRequest != nil &&
             stopCallback == (try? program.label("@@!Imo_ClickWait")) && !isWaitingForStoryChoice
+    }
+
+    /// Host presentation candidate for the audited dialogue text wait. The
+    /// interpreter's output remains pending until the host completes the wait.
+    public func pendingDialoguePresentation() throws
+        -> (messages: [MessageTextLayer], millisecondsPerStep: Int32, canCompleteWithTap: Bool)? {
+        guard isResearchMessageTextWait, (0...2).contains(researchMessageWaitPlayMode) else { return nil }
+        let configured = try storage.configuration?.value(for: "MessageSpeed")
+        let speed = storage.configMessageOverrides["MessageSpeed"] ??
+            configured.flatMap(ScriptExpression.integerTextCache) ?? 10
+        guard speed > 0 else { return nil }
+        let messages = try storage.messages.keys.sorted().compactMap { handle -> MessageTextLayer? in
+            guard var message = storage.messages[handle], message.enabled, !message.pendingOutput.isEmpty else { return nil }
+            try message.commitOutput()
+            return projectedMessageTextLayer(handle: handle, message: message)
+        }
+        guard !messages.isEmpty else { return nil }
+        let canComplete = (try? storage.read("Imo_SentenceClickLock").integer) != 1
+        return (messages, min(speed, 100), canComplete)
     }
 
     /// Consume queued message operations for headless execution.
@@ -1771,10 +1830,12 @@ public struct ScriptMachine: Sendable {
         public var fractionalScalePercent: SIMD2<Float>? = nil
         public var isTheoraResource = false
         package var researchVideoLayerTicks: Int32? = nil
-        package var standaloneVideoLayerTicks: Int32? = nil
-        package var researchButtonChecked: Bool? = nil
+        public package(set) var standaloneVideoLayerTicks: Int32? = nil
+        public package(set) var researchButtonChecked: Bool? = nil
         package var researchButtonLocked: Bool? = nil
         package var boundTextureLocations: [Int32: ScriptLocation] = [:]
+
+        public func boundTexture(at slot: Int32) -> ScriptLocation? { boundTextureLocations[slot] }
         package var savedLayerTimeCandidate: [Int32]? = nil
         package var savedLayerAuxiliaryCandidate: [Int32]? = nil
         package var filterOverrides: [Int32: String] = [:]
@@ -1814,7 +1875,7 @@ public struct ScriptMachine: Sendable {
     // default to 0xff on the audited native construction path; message masks
     // must be explicit until their default is independently established. The
     // native system draw path can override its output mask per invocation.
-    package func researchSceneOutputVisibility(_ handle: UInt64) -> Bool? {
+    public func researchSceneOutputVisibility(_ handle: UInt64) -> Bool? {
         let output = storage.selectsPrimaryScriptSource ? (storage.linkedPrimaryOutputMask ?? storage.systemOutputMask) : storage.systemOutputMask
         let mask: Int32
         if let image = storage.images[handle] { mask = image.outputMask ?? 0xff }
@@ -2130,7 +2191,7 @@ public struct ScriptMachine: Sendable {
         }
     }
 
-    package func researchButtonTextLayer(_ handle: UInt64) -> (layer: MessageTextLayer, leadingVerticalOffset: Int32)? {
+    public func researchButtonTextLayer(_ handle: UInt64) -> (layer: MessageTextLayer, leadingVerticalOffset: Int32)? {
         guard storage.enabledButtons.contains(handle), var message = storage.buttonText[handle],
               let bounds = storage.buttonTextBounds[handle], bounds.count == 4,
               message.pendingOutput.isEmpty, !message.committedOutput.isEmpty else { return nil }
@@ -2377,7 +2438,7 @@ public struct ScriptMachine: Sendable {
         })
     }
 
-    package var isWaitingInDialogueLog: Bool {
+    public var isWaitingInDialogueLog: Bool {
         isLinkedLogTask && phase == .waitingForEvent && stopCallbackFrameDepth == nil &&
             stopCallback != nil && stopCallback == (try? program.label("@@!OnStopEvent")) &&
             pc > 0 && asciiLower(program.document.records[pc - 1].location.sourceFile).hasSuffix("/script/log/main.s")
@@ -2387,7 +2448,7 @@ public struct ScriptMachine: Sendable {
         guard isWaitingInDialogueLog else { return [] }
         return Set(storage.enabledButtons.filter {
             storage.buttonIsKnownUnlocked($0) &&
-                ["@@!logjump", "@@!cancel"].contains(storage.buttonUserStrings[$0]?[0].map(asciiLower) ?? "")
+                ["@@!logjump", "@@!voice", "@@!cancel"].contains(storage.buttonUserStrings[$0]?[0].map(asciiLower) ?? "")
         })
     }
 
@@ -2395,7 +2456,7 @@ public struct ScriptMachine: Sendable {
         dialogueLogButtons.filter { storage.buttonUserStrings[$0]?[0].map(asciiLower) == "@@!logjump" }
     }
 
-    package var systemTaskMenuButtons: Set<UInt64> { loadMenuButtons.union(saveMenuButtons).union(dialogueLogButtons) }
+    public var systemTaskMenuButtons: Set<UInt64> { loadMenuButtons.union(saveMenuButtons).union(dialogueLogButtons) }
 
     package func logJumpButton(named name: String) throws -> UInt64? {
         let matches = logJumpButtons.filter { storage.buttonUserStrings[$0]?[1].map(asciiLower) == asciiLower(name) }
@@ -2410,12 +2471,12 @@ public struct ScriptMachine: Sendable {
     public var systemTaskSlotAccessibilityLabels: [UInt64: String] {
         let buttons = systemTaskMenuButtons.filter {
             let action = storage.buttonUserStrings[$0]?[0].map(asciiLower)
-            return action == "@@!data" || action == "@@!delete" || action == "@@!logjump"
+            return action == "@@!data" || action == "@@!delete" || action == "@@!logjump" || action == "@@!voice"
         }
         return buttons.reduce(into: [:]) { labels, handle in
             let action = storage.buttonUserStrings[handle]?[0].map(asciiLower)
-            if action == "@@!logjump" {
-                labels[handle] = "回到这条对白"
+            if action == "@@!logjump" || action == "@@!voice" {
+                labels[handle] = action == "@@!voice" ? "重播语音" : "回到这条对白"
                 return
             }
             let verb = action == "@@!delete" ? "删除" : (saveMenuButtons.contains(handle) ? "保存" : "读取")
@@ -2573,7 +2634,7 @@ public struct ScriptMachine: Sendable {
         pendingSlotDeletion != nil && isWaitingForLoadConfirmation
     }
 
-    package var loadConfirmationButtons: [UInt64: Bool] {
+    public var loadConfirmationButtons: [UInt64: Bool] {
         guard isWaitingForLoadConfirmation else { return [:] }
         var buttons: [UInt64: Bool] = [:]
         for handle in storage.enabledButtons where storage.buttonIsKnownUnlocked(handle) {
@@ -2586,7 +2647,7 @@ public struct ScriptMachine: Sendable {
         return buttons
     }
 
-    package mutating func dispatchLoadConfirmation(accept: Bool) throws -> Bool {
+    public mutating func dispatchLoadConfirmation(accept: Bool) throws -> Bool {
         guard isWaitingForLoadConfirmation else { return false }
         let buttons = loadConfirmationButtons
         let matches = staticImageLayers.filter { buttons[$0.id] == accept }
@@ -2657,7 +2718,7 @@ public struct ScriptMachine: Sendable {
         pendingButton = handle
     }
 
-    package mutating func dispatchSystemTaskMenuButton(_ handle: UInt64, x: Int32, y: Int32) throws {
+    public mutating func dispatchSystemTaskMenuButton(_ handle: UInt64, x: Int32, y: Int32) throws {
         guard systemTaskMenuButtons.contains(handle) else {
             throw ResourceError.rejected("system_task_menu_button_not_selectable")
         }
@@ -2879,7 +2940,7 @@ public struct ScriptMachine: Sendable {
         phase = .ready
     }
 
-    package var windowLoadButton: UInt64? {
+    public var windowLoadButton: UInt64? {
         let canOpenMenu = (phase == .waitingForEvent && stopCallback != nil) ||
             (phase == .waiting && liveSaveWait != nil)
         guard canOpenMenu, stopCallbackFrameDepth == nil,
@@ -2891,7 +2952,7 @@ public struct ScriptMachine: Sendable {
         return handle
     }
 
-    package var windowSaveButton: UInt64? {
+    public var windowSaveButton: UInt64? {
         let canOpenMenu = (phase == .waitingForEvent && stopCallback != nil) ||
             (phase == .waiting && liveSaveWait != nil)
         guard canOpenMenu, stopCallbackFrameDepth == nil,
@@ -2923,7 +2984,7 @@ public struct ScriptMachine: Sendable {
         return nil
     }
 
-    package mutating func dispatchWindowSaveButton(_ handle: UInt64) throws {
+    public mutating func dispatchWindowSaveButton(_ handle: UInt64) throws {
         guard windowSaveButton == handle, let source = playbackStatus.currentLocation else {
             throw ResourceError.rejected("window_save_button_not_selectable")
         }
@@ -2985,7 +3046,7 @@ public struct ScriptMachine: Sendable {
         phase = .waitingForSystemTask
     }
 
-    package mutating func dispatchWindowLoadButton(_ handle: UInt64) throws {
+    public mutating func dispatchWindowLoadButton(_ handle: UInt64) throws {
         guard windowLoadButton == handle, let source = playbackStatus.currentLocation else {
             throw ResourceError.rejected("window_load_button_not_selectable")
         }
@@ -2996,7 +3057,7 @@ public struct ScriptMachine: Sendable {
         phase = .waitingForSystemTask
     }
 
-    package func canDispatchDialogueLogShortcut(keyCode: Int32) -> Bool {
+    public func canDispatchDialogueLogShortcut(keyCode: Int32) -> Bool {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
               isResearchMessageTextWait || isResearchMessageAutoWait,
               !isDialogueWindowHidden, storage.systemKeyEnabled == true,
@@ -3006,7 +3067,7 @@ public struct ScriptMachine: Sendable {
         return storage.systemLockMask & 0x10 == 0
     }
 
-    package mutating func dispatchDialogueLogShortcut(keyCode: Int32) throws {
+    public mutating func dispatchDialogueLogShortcut(keyCode: Int32) throws {
         guard canDispatchDialogueLogShortcut(keyCode: keyCode), let source = playbackStatus.currentLocation else {
             throw ResourceError.rejected("dialogue_log_shortcut_unavailable")
         }
@@ -3112,7 +3173,7 @@ public struct ScriptMachine: Sendable {
         phase = .ready
     }
 
-    package mutating func dispatchSoundmodeBarValueChange(handle: UInt64, value: Int32) throws {
+    public mutating func dispatchSoundmodeBarValueChange(handle: UInt64, value: Int32) throws {
         guard phase == .waitingForEvent, stopCallback != nil, stopCallbackFrameDepth == nil,
               storage.frames.count < maximumFrames,
               let bar = storage.bars[handle], bar.enabled, !bar.locked, bar.placementSet,
@@ -3171,7 +3232,7 @@ public struct ScriptMachine: Sendable {
     public private(set) var systemTaskExitRequested = false
     private var systemTaskEntryLabel: String?
     private var allowsLinkedTitleReset = false
-    package private(set) var linkedTitleResetRequested = false
+    public private(set) var linkedTitleResetRequested = false
     private var systemLoadTaskID: UUID?
     package var retainExperimentalSaveCandidate = false
     private struct SavedExecutionCandidate: Sendable {
@@ -3328,7 +3389,7 @@ public struct ScriptMachine: Sendable {
 
     package var isLinkedLogTask: Bool { linkedLogJumpCheckpoints != nil }
 
-    package var completedLinkedLogJump: Bool {
+    public var completedLinkedLogJump: Bool {
         phase == .finished && systemTaskExitRequested && isLinkedLogTask &&
             pendingMemoryCheckpointRestore == .temporary && savedExecutionCandidate != nil
     }
@@ -3378,6 +3439,14 @@ public struct ScriptMachine: Sendable {
         updated.storage = restored.storage
         updated.repository = restored.repository
         return updated
+    }
+
+    public mutating func resumeFourthTitleLogCheckpoint(from task: ScriptMachine) throws -> Int {
+        var staged = self
+        let audio = try staged.adoptLinkedLogJump(from: task, directBufferBytes: nil)
+        guard audio.gaps.isEmpty else { throw ResourceError.rejected(audio.gaps[0].reason) }
+        self = staged
+        return audio.scheduledStreams + audio.scheduledDirectSounds
     }
 
     package mutating func adoptLinkedLogJump(
@@ -3586,6 +3655,7 @@ public struct ScriptMachine: Sendable {
         restored.replayEffectSurface = capturedDisplay
         restored.saveDirectory = saveDirectory
         restored.allowPrimarySave = allowPrimarySave
+        restored.allowTemporaryLogCheckpoints = allowTemporaryLogCheckpoints
         restored.allowTitleQuit = allowTitleQuit
         if boundary?.engineState == nil {
             restored.storage.formCloseSaveFilename = storage.formCloseSaveFilename
@@ -3650,9 +3720,11 @@ public struct ScriptMachine: Sendable {
               !task.completedLinkedLogJump else {
             throw ResourceError.rejected("system_task_exit_required")
         }
-        if systemTaskEntryLabel.map(asciiLower) == "@@!config",
-           let mode = try? task.storage.read("#SkipMode").integer, (0...1).contains(mode) {
-            try storage.write("#SkipMode", .integer(mode))
+        if systemTaskEntryLabel.map(asciiLower) == "@@!config" {
+            if let mode = try? task.storage.read("#SkipMode").integer, (0...1).contains(mode) {
+                try storage.write("#SkipMode", .integer(mode))
+            }
+            storage.copyConfigurationValues(from: task.storage)
         }
         storage.configDisplayOverrides = task.storage.configDisplayOverrides
         storage.configDisplayNeedsHostUpdate = task.storage.configDisplayNeedsHostUpdate
@@ -3673,7 +3745,7 @@ public struct ScriptMachine: Sendable {
         returnsToDialogueAfterLoad = false
     }
 
-    package mutating func restartAfterLinkedTitleReset(_ task: ScriptMachine,
+    public mutating func restartAfterLinkedTitleReset(_ task: ScriptMachine,
                                                      titleCheckpoint: ScriptMachine) throws {
         guard systemTaskEntryLabel.map(asciiLower) == "@@!reset", task.linkedTitleResetRequested,
               titleCheckpoint.canStartFromTitle else {
@@ -3759,7 +3831,7 @@ public struct ScriptMachine: Sendable {
     }
     public private(set) var screenCaptureRequest: ScreenCaptureRequest?
 
-    package func systemTaskCaptureScene(for task: ScriptMachine) throws -> ScriptMachine {
+    public func systemTaskCaptureScene(for task: ScriptMachine) throws -> ScriptMachine {
         guard phase == .waitingForSystemTask, let rollback = systemLoadRollback, rollback.id == task.systemLoadTaskID,
               let request = task.screenCaptureRequest else {
             throw ResourceError.rejected("game_thread_capture_scene_unavailable")
@@ -3833,6 +3905,7 @@ public struct ScriptMachine: Sendable {
             imageLayerClockAdvance: imageLayerClockAdvance,
             saveTextureJPEGEncoder: saveTextureJPEGEncoder,
             retainFullTrace: retainFullTrace)
+        task.storage.copyConfigurationValues(from: storage)
         // FUN_006bca4c initializes these names in each native script thread;
         // the regular load menu also references _SelectSaveFilename.
         for (name, value) in [("_selectsavefilename", "SelectSaveData.svd"),
@@ -4052,7 +4125,8 @@ public struct ScriptMachine: Sendable {
 
     private func makePrimaryTemporarySaveRequest(record: ScriptRecord, next: Int, name: String,
                                                  options: Int32, mode: Int32, candidate: ScriptStorage) -> PrimarySaveRequest? {
-        guard allowPrimarySave, saveHeaderTemplate != nil, candidate.linkedPrimaryPlayMode == nil,
+        guard allowPrimarySave || allowTemporaryLogCheckpoints,
+              saveHeaderTemplate != nil, candidate.linkedPrimaryPlayMode == nil,
               options == 14, (1...2).contains(mode), logJumpLimit > 0,
               candidate.frames.last?.entryLabel.map(asciiLower) == "@@!avg_logjumpgamesave",
               record.location.lineNumber == 106,
@@ -4133,6 +4207,29 @@ public struct ScriptMachine: Sendable {
               resume.location.sourceFile == record.location.sourceFile,
               resume.location.lineNumber == line + 1 else { return nil }
         return .init(priority: priority, name: name, metadata: metadata, resumeIndex: resumeIndex)
+    }
+
+    /// Commit only the in-memory jump checkpoint requested by the verified log script.
+    public mutating func capturePendingLogCheckpoint(streamPositions: [Int32: Int32]) throws {
+        guard primarySaveRequest?.temporary == true else {
+            throw ResourceError.rejected("temporary_checkpoint_not_pending")
+        }
+        try publishPrimarySave(streamPositions: streamPositions, streamPans: [:], streamVolumes: [:],
+                               streamRepeats: [:], thumbnail: Data())
+    }
+
+    public mutating func declinePendingLogCheckpoint(_ error: Error) throws {
+        guard primarySaveRequest?.temporary == true else {
+            throw ResourceError.rejected("temporary_checkpoint_not_pending")
+        }
+        try failPrimarySave(error)
+    }
+
+    public func canUseDialogueLogJump(_ handle: UInt64) -> Bool {
+        guard let strings = storage.buttonUserStrings[handle],
+              strings[0].map(asciiLower) == "@@!logjump", let name = strings[1] else { return false }
+        let key = Data(asciiLower(name).utf8)
+        return linkedLogJumpCheckpoints?.contains { $0.key == key && $0.stream != nil } == true
     }
 
     package mutating func publishPrimarySave(streamPositions: [Int32: Int32],
@@ -4256,20 +4353,20 @@ public struct ScriptMachine: Sendable {
     public private(set) var soundPlaybackRequest: ScriptLocation?
     public private(set) var soundPlaybackChannel: UInt64?
     public private(set) var soundPlaybackPreservesPosition = false
-    package struct SoundPositionRequest: Sendable {
-        package let channel: UInt64
-        package let source: ScriptLocation
-        package let playbackStep: Int
+    public struct SoundPositionRequest: Sendable {
+        public let channel: UInt64
+        public let source: ScriptLocation
+        public let playbackStep: Int
     }
-    package struct SoundSeekRequest: Sendable {
-        package let channel: UInt64
-        package let source: ScriptLocation
-        package let playbackStep: Int
-        package let milliseconds: Int32
+    public struct SoundSeekRequest: Sendable {
+        public let channel: UInt64
+        public let source: ScriptLocation
+        public let playbackStep: Int
+        public let milliseconds: Int32
     }
-    package struct SoundSwapRequest: Sendable, Equatable {
-        package let first: UInt64
-        package let second: UInt64
+    public struct SoundSwapRequest: Sendable, Equatable {
+        public let first: UInt64
+        public let second: UInt64
     }
     package struct SoundFilterRequest: Sendable {
         package let channel: UInt64
@@ -4279,13 +4376,13 @@ public struct ScriptMachine: Sendable {
         package let updated: StreamVolumeFilterCandidate?
         package let previousChain: String?
     }
-    package var allowLiveSoundPositionQuery = false
-    package var allowLiveSoundSwapHandoff = false
+    public var allowLiveSoundPositionQuery = false
+    public var allowLiveSoundSwapHandoff = false
     package var allowLiveSoundFilterHandoff = false
     package var allowLiveSoundFilterChainHandoff = false
-    package private(set) var soundPositionRequest: SoundPositionRequest?
-    package private(set) var soundSeekRequest: SoundSeekRequest?
-    package private(set) var soundSwapRequest: SoundSwapRequest?
+    public private(set) var soundPositionRequest: SoundPositionRequest?
+    public private(set) var soundSeekRequest: SoundSeekRequest?
+    public private(set) var soundSwapRequest: SoundSwapRequest?
     package private(set) var soundFilterRequest: SoundFilterRequest?
     package mutating func acknowledgeSoundFilter(_ request: SoundFilterRequest) throws {
         guard phase == .waitingForSoundFilter, let pending = soundFilterRequest,
@@ -4302,14 +4399,14 @@ public struct ScriptMachine: Sendable {
         soundFilterRequest = nil
         phase = .ready
     }
-    package mutating func acknowledgeSoundSwap(_ request: SoundSwapRequest) throws {
+    public mutating func acknowledgeSoundSwap(_ request: SoundSwapRequest) throws {
         guard phase == .waitingForSoundSwap, soundSwapRequest == request else {
             throw ResourceError.rejected("sound_swap_request_mismatch")
         }
         soundSwapRequest = nil
         phase = .ready
     }
-    package mutating func acknowledgeSoundSeek(_ request: SoundSeekRequest) throws {
+    public mutating func acknowledgeSoundSeek(_ request: SoundSeekRequest) throws {
         guard phase == .waitingForSoundSeek, let pending = soundSeekRequest,
               pending.channel == request.channel, pending.source == request.source,
               pending.playbackStep == request.playbackStep, pending.milliseconds == request.milliseconds,
@@ -4321,7 +4418,7 @@ public struct ScriptMachine: Sendable {
         soundSeekRequest = nil
         phase = .ready
     }
-    package mutating func acknowledgeSoundPosition(_ position: Int32, for request: SoundPositionRequest) throws {
+    public mutating func acknowledgeSoundPosition(_ position: Int32, for request: SoundPositionRequest) throws {
         guard phase == .waitingForSoundPosition, position >= 0,
               let pending = soundPositionRequest, pending.channel == request.channel,
               pending.source == request.source, pending.playbackStep == request.playbackStep,
@@ -4334,6 +4431,11 @@ public struct ScriptMachine: Sendable {
         soundPositionRequest = nil
         phase = .ready
     }
+    public var pendingSoundPlaybackStartStep: Int? {
+        guard let channel = soundPlaybackChannel, soundPlaybackRequest != nil else { return nil }
+        return storage.soundChannels[channel]?.playbackStartStep
+    }
+
     public var activeSoundChannels: Set<UInt64> {
         Set(storage.soundChannels.compactMap { $0.value.playing ? $0.key : nil })
     }
@@ -4515,9 +4617,9 @@ public struct ScriptMachine: Sendable {
         public let duration: Int32
         public let delay: Int32
         public let token: UUID
-        package var savedVolumeRampTarget: Int32? = nil
+        public package(set) var savedVolumeRampTarget: Int32? = nil
 
-        package func sample(initial: Float, target: Float, elapsedMilliseconds: Double) -> (value: Float, completed: Bool) {
+        public func sample(initial: Float, target: Float, elapsedMilliseconds: Double) -> (value: Float, completed: Bool) {
             let remainingDelay = Double(delay)
             let delayedStart: Float
             if let savedVolumeRampTarget {
@@ -4690,14 +4792,14 @@ public struct ScriptMachine: Sendable {
         return seek
     }
 
-    package mutating func takePendingPlaybackSeekSeconds() -> Double? {
+    public mutating func takePendingPlaybackSeekSeconds() -> Double? {
         guard let channel = soundPlaybackChannel,
               let seek = storage.soundChannels[channel]?.seekSecondsRequest else { return nil }
         storage.soundChannels[channel]?.seekSecondsRequest = nil
         return seek
     }
 
-    package var soundPlaybackInitialVolume: Int32? {
+    public var soundPlaybackInitialVolume: Int32? {
         guard let channel = soundPlaybackChannel, let sound = storage.soundChannels[channel] else { return nil }
         if let baseline = sound.stoppedStreamVolumeBaseline { return baseline }
         guard phaseAfterSavedAudioStarts != nil,
@@ -5915,6 +6017,50 @@ public struct ScriptMachine: Sendable {
     package func encodeResearchSystemData(_ source: SaveSystemData) throws -> Data {
         try source.replacingScalars(from: storage)
     }
+    /// Configure host-owned fourth-title saves from a verified executable used
+    /// only as a read-only source of format verification constants.
+    public mutating func configureFourthTitleSaveDirectory(
+        _ directory: SafeDirectory, reference: SafeDirectory, executable: String,
+        validateThumbnail: ((Data) throws -> Void)? = nil
+    ) throws {
+        let slotTemplate = try SaveEnvelope.slotHeaderTemplate(from: reference, executable: executable)
+        let systemTemplate = try SaveSystemData.headerTemplate(from: reference, executable: executable)
+        var configured = self
+        try SaveTransaction.withRecoveredDirectory(directory) { _ in
+            let entries = try SaveSlotInventory.scanForPlayback(directory, headerTemplate: slotTemplate,
+                                                                validateThumbnail: validateThumbnail)
+            let slots = entries.filter { $0.status == .verified && $0.envelope?.slot?.savedLocalTime != nil }
+            let systemName = "SystemData.dat"
+            let matching = entries.filter { asciiLower($0.name) == asciiLower(systemName) }
+            guard matching.count <= 1 else { throw ResourceError.rejected("system_data_name_ambiguous") }
+            let name = matching.first?.name ?? systemName
+            let bytes = try directory.readIfPresent(name, limit: SaveEnvelope.maxFileBytes)
+            if let bytes {
+                let source = try SaveSystemData(data: bytes, headerTemplate: systemTemplate)
+                _ = try configured.stageSystemDataScalars(source)
+            }
+            try configured.configureSystemDataSave(name: name, headerTemplate: systemTemplate,
+                                                   expectedSHA256: bytes?.sha256Hex)
+            try configured.setReadOnlySaveSlots(slots, directory: directory, headerTemplate: slotTemplate)
+        }
+        configured.retainExperimentalSaveCandidate = true
+        self = configured
+    }
+
+    public mutating func resumeFourthTitleSlot(from task: ScriptMachine) throws -> Int {
+        var staged = self
+        let audio = try staged.adoptExperimentalSaveCandidate(from: task)
+        guard audio.gaps.isEmpty else {
+            throw ResourceError.rejected(audio.gaps[0].reason)
+        }
+        staged.storage.copyConfigurationValues(from: storage)
+        if let mode = try? storage.read("#SkipMode").integer, (0...1).contains(mode) {
+            try staged.storage.write("#SkipMode", .integer(mode))
+        }
+        self = staged
+        return audio.scheduledStreams + audio.scheduledDirectSounds
+    }
+
     package mutating func setReadOnlySaveSlots(_ entries: [SaveSlotInventory.Entry], directory: SafeDirectory? = nil,
                                                inferStateSeed: Bool = false, headerTemplate: Data? = nil,
                                                verifyUntransformedHeaders: Bool = true) throws {
@@ -6460,6 +6606,33 @@ public struct ScriptMachine: Sendable {
         let data = try encoder.encode(overlay)
         guard data.count <= 64 * 1024 else { throw ResourceError.rejected("research_config_overlay_size_limit") }
         return data
+    }
+
+    public mutating func restoreFourthTitleConfiguration(from directory: SafeDirectory) throws -> String? {
+        guard let bytes = try directory.readIfPresent("Configuration.json", limit: 64 * 1024) else { return nil }
+        try applyResearchConfigurationOverlay(bytes)
+        return bytes.sha256Hex
+    }
+
+    public mutating func finishFourthTitleConfiguration(_ task: ScriptMachine, in directory: SafeDirectory,
+                                                        expectedSHA256: String?) throws -> String {
+        guard systemTaskEntryLabel.map(asciiLower) == "@@!config" else {
+            throw ResourceError.rejected("configuration_system_task_required")
+        }
+        var updated = self
+        try updated.finishSystemLoadTask(task)
+        let bytes = try updated.encodeResearchConfigurationOverlay()
+        let digest = bytes.sha256Hex
+        if digest != expectedSHA256 {
+            let expectation = expectedSHA256.map(SafeDirectory.AtomicDestinationExpectation.sha256) ?? .absent
+            let receipt = try directory.replaceAtomically("Configuration.json", data: bytes, limit: 64 * 1024,
+                                                          expectedDestination: expectation)
+            updated.lastSaveWriteIssue = receipt.directorySyncError.map {
+                "configuration_committed_directory_sync_unconfirmed_errno_\($0)"
+            }
+        }
+        self = updated
+        return digest
     }
 
     package mutating func applyResearchConfigurationOverlay(_ data: Data) throws {
@@ -7032,7 +7205,7 @@ public struct ScriptMachine: Sendable {
     /// one empty metadata field. `\n2` writes these slots from system tasks.
     package var nativeSaveMetadata: [String] { storage.systemNameSlots + [""] }
 
-    package static func streamSaveChannelIndex(_ playbackHandle: UInt64) -> Int32? {
+    public static func streamSaveChannelIndex(_ playbackHandle: UInt64) -> Int32? {
         ScriptStorage.streamChannelIndex(playbackHandle)
     }
 
@@ -7389,6 +7562,20 @@ public struct ScriptMachine: Sendable {
         }
         storage.configDisplayNeedsHostUpdate = pendingKeys || storage.configDisplayRefreshRequested
         if !storage.configDisplayNeedsHostUpdate { storage.configDisplayHostApplied = true }
+    }
+
+    /// Retry a failed audited resource-load command at its original reader position.
+    public mutating func retryLocalResourceLoad() throws {
+        guard phase == .stopped, retryableResourceIssue != nil, macExceptionBackupContinuation == nil,
+              let failed = scriptStepFailure, pc == failed.programCounter,
+              program.document.source.relativePath == failed.programSourceFile,
+              program.document.source.sha256 == failed.programSourceSHA256 else {
+            throw ResourceError.rejected("local_resource_retry_not_pending")
+        }
+        retryableResourceIssue = nil
+        scriptStepFailure = nil
+        stopReason = nil
+        phase = .ready
     }
 
     public mutating func run(stepQuota: Int = 10_000) throws {
@@ -9345,9 +9532,15 @@ public struct ScriptMachine: Sendable {
                     action = pendingClick ? "input_click_consumed_candidate" : "input_click_empty_cycle_candidate"
                     pendingClick = false
                 case "k2":
-                    if !isLinkedLogTask { try arity(2) }
+                    let albumPointerCycle =
+                        record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s" &&
+                        record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
+                        record.location.lineNumber == 299
+                    if !isLinkedLogTask && !albumPointerCycle { try arity(2) }
                     let keys = try record.fields.indices.map { try field($0) }
                     let standardKeys = keys == ["$10002", "$1001B"]
+                    let albumKeys = albumPointerCycle && pointerPosition != nil &&
+                        keys == ["$10002", "$1001B", "$400F0", "$400F1"]
                     let logKeys = isLinkedLogTask && keys == ["$10002", "$1001B", "$10009"]
                     let logWheel = isLinkedLogTask && keys == ["$400F0", "$400F1"]
                     let logNavigation = isLinkedLogTask && keys == ["$00026", "$00028", "$00021", "$00022",
@@ -9356,7 +9549,7 @@ public struct ScriptMachine: Sendable {
                           stopCallbackFrameDepth != nil,
                           (pointerPosition != nil || pendingLoadEscape || pendingDialogueLogNavigation != nil ||
                            pendingDialogueLogWheel != nil || syntheticBarCallbackActive),
-                          !pendingClick, standardKeys || logKeys || logWheel || logNavigation else {
+                          !pendingClick, standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
                         throw ResourceError.rejected("input_key_range_outside_pointer_profile")
                     }
                     // 0x6ca240 dispatches k2 to 0x6ca068. The inclusive key scan
@@ -9915,10 +10108,17 @@ public struct ScriptMachine: Sendable {
                     try arity(0)
                     guard allowLiveSoundPositionQuery, candidate.frames.last!.tableScope.count == 1,
                           let channel = candidate.frames.last!.tableScope.first, ScriptStorage.isStreamHandle(channel),
-                          let sound = candidate.soundChannels[channel], sound.playing,
+                          let sound = candidate.soundChannels[channel],
                           let source = sound.resource, let playbackStep = sound.playbackStartStep else {
                         throw ResourceError.rejected("sound_position_observation_unavailable")
                     }
+                    if !sound.playing, sound.naturalCompletionStep == playbackStep {
+                        candidate.clearResultBindings()
+                        try candidate.resultInteger(0)
+                        action = "sound_position_observed_eof"
+                        break
+                    }
+                    guard sound.playing else { throw ResourceError.rejected("sound_position_observation_unavailable") }
                     soundPositionRequest = .init(channel: channel, source: source, playbackStep: playbackStep)
                     phase = .waitingForSoundPosition
                     action = "sound_position_observation_request_candidate"
@@ -12870,6 +13070,8 @@ public struct ScriptMachine: Sendable {
                                                 }
                                                 let bytes: Data
                                                 let location: ScriptLocation
+                                                var bindingName = path
+                                                var usesEmbeddedBytes = slot.embeddedLength > 0
                                                 if slot.embeddedLength > 0 {
                                                     let suffix = asciiLower((path as NSString).pathExtension)
                                                     let expected = SaveStatePrefix.imageDecoder(for: path)
@@ -12885,10 +13087,30 @@ public struct ScriptMachine: Sendable {
                                                         return .init(objectOffset: offset, slot: slot.index, status: .unsupported,
                                                                      issue: "saved_embedded_texture_signature_mismatch")
                                                     }
-                                                    let digest = bytes.sha256Hex
-                                                    location = ScriptModuleReference(logicalPath: "saved-texture/\(digest).\(suffix)",
-                                                        sourceFile: "saved-texture/\(digest).\(suffix)", sourceSHA256: digest)
-                                                        .wholeFileLocation(byteLength: bytes.count)
+                                                    let originalPath = (path as NSString).deletingPathExtension + ".png"
+                                                    // Recover the original alpha only when recreating the
+                                                    // cached JPEG proves the exact source for the audited
+                                                    // portrait binding. Leave unmatched embedded data intact.
+                                                    if suffix == "jpg", slot.index == 0,
+                                                       savedVisualResources[offset]?.location.sourceSHA256 ==
+                                                        "5b0f2bc31cc6b14311642df53590c1efd3edec3b6a032e13b90424ce70e99b03",
+                                                       var repository = candidateRepository,
+                                                       let (reference, original) = try? repository.readResource(originalPath,
+                                                            byteLimit: min(max(0, remaining - bytes.count), 4 * 1024 * 1024)),
+                                                       ["PNG", "DPNG"].contains(InventoryScanner.signature(Data(original.prefix(16)))),
+                                                       let encoded = try? SaveVisualObjectEncoder.jpegRepresentation(original,
+                                                            fallback: saveTextureJPEGEncoder), encoded == bytes {
+                                                        location = reference.wholeFileLocation(byteLength: original.count)
+                                                        bindingName = originalPath
+                                                        usesEmbeddedBytes = false
+                                                        remaining -= original.count
+                                                    } else {
+                                                        let digest = bytes.sha256Hex
+                                                        let savedPath = "saved-texture/\(digest).\(suffix)"
+                                                        location = ScriptModuleReference(logicalPath: savedPath,
+                                                            sourceFile: savedPath, sourceSHA256: digest)
+                                                            .wholeFileLocation(byteLength: bytes.count)
+                                                    }
                                                 } else {
                                                     guard var repository = candidateRepository,
                                                           let (reference, resource) = try? repository.readResource(path,
@@ -12907,8 +13129,8 @@ public struct ScriptMachine: Sendable {
                                                                  issue: "saved_texture_raster_unsupported")
                                                 }
                                                 savedVisualResources[offset]?.boundTextures[Int32(slot.index)] = location
-                                                savedVisualResources[offset]?.boundTextureNames[Int32(slot.index)] = path
-                                                if slot.embeddedLength > 0 { savedTextureData[location] = bytes }
+                                                savedVisualResources[offset]?.boundTextureNames[Int32(slot.index)] = bindingName
+                                                if usesEmbeddedBytes { savedTextureData[location] = bytes }
                                                 return .init(objectOffset: offset, slot: slot.index, status: .inferred, issue: nil)
                                             }
                                         }
@@ -14431,6 +14653,15 @@ public struct ScriptMachine: Sendable {
             if let resourceError = error as? ResourceError,
                case .unboundScalarNameSHA256(let digest) = resourceError {
                 unboundScalarNameSHA256 = digest
+            }
+            if let resourceError = error as? ResourceError,
+               let resource = resourceError.localResourceRecovery,
+               resource.expectedSHA256 != nil, resource.relativePath.hasPrefix("assets/"),
+               ["l", "li", "ls"].contains(asciiLower(raw ?? "")),
+               macExceptionBackupContinuation == nil {
+                // The pinned file read occurs before these commands publish
+                // their candidate storage, program or repository.
+                retryableResourceIssue = resourceError
             }
             if let failure = error as? ScriptTableFailure { resourceLocation = failure.location }
             let failureReason = String(describing: error)

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 
@@ -59,3 +60,4 @@ package struct LocalResourceProvider: Sendable {
         return try emitReceipt(reference)
     }
 }
+#endif

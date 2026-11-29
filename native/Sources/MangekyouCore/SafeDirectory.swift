@@ -10,11 +10,26 @@ public enum ResourceError: Error, CustomStringConvertible, Sendable {
     case rejected(String)
     case system(String, Int32)
     case unboundScalarNameSHA256(String)
+    case missingLocalResource(relativePath: String, expectedSHA256: String?)
+    case localResourceDigestMismatch(relativePath: String, expectedSHA256: String)
+
+    public var localResourceRecovery: (relativePath: String, expectedSHA256: String?)? {
+        switch self {
+        case .missingLocalResource(let path, let digest): return (path, digest)
+        case .localResourceDigestMismatch(let path, let digest): return (path, digest)
+        default: return nil
+        }
+    }
+
     public var description: String {
         switch self {
         case .rejected(let reason): return reason
         case .system(let operation, let code): return "\(operation): errno \(code)"
         case .unboundScalarNameSHA256: return "undefined_or_unbound_scalar"
+        case .missingLocalResource(let path, let sha256):
+            return "缺少资源 \(path)" + (sha256.map { "\nSHA-256 \($0)" } ?? "")
+        case .localResourceDigestMismatch(let path, let sha256):
+            return "资源校验失败 \(path)\n预期 SHA-256 \(sha256)"
         }
     }
 }
@@ -43,12 +58,56 @@ public struct SafeDirectory: Sendable {
     }
 
     public let root: URL
+    private let directOpenAnchor: URL?
+
     public init(_ root: URL) throws {
+        try self.init(root, directOpenAnchor: nil)
+    }
+
+    private init(_ root: URL, directOpenAnchor: URL?) throws {
         guard root.isFileURL, root.path.hasPrefix("/"),
               !root.pathComponents.contains("..") else { throw ResourceError.rejected("invalid_root") }
         self.root = root
+        self.directOpenAnchor = directOpenAnchor
         let fd = try openPath([], directory: true)
         close(fd)
+    }
+
+    #if os(iOS)
+    /// Open only the OS-provided container anchor directly. iPadOS does
+    /// not permit opening every ancestor for enumeration inside the sandbox.
+    public static func appDocuments() throws -> Self {
+        let documents = URL.documentsDirectory
+        guard let path = documents.path.withCString({ realpath($0, nil) }) else {
+            throw ResourceError.system("app_documents_canonical_path", errno)
+        }
+        defer { free(path) }
+        let anchor = URL(fileURLWithPath: String(cString: path), isDirectory: true)
+        return try Self(anchor, directOpenAnchor: anchor)
+    }
+    /// Files providers grant access to the selected directory rather than
+    /// its ancestors. The caller keeps that grant open for this directory's lifetime.
+    public static func selectedFilesDirectory(_ folder: URL) throws -> Self {
+        try Self(folder, directOpenAnchor: folder)
+    }
+    #endif
+
+    public func subdirectory(_ relative: String) throws -> Self {
+        let parts = try Self.components(relative)
+        let child = parts.reduce(root) { url, part in url.appendingPathComponent(part, isDirectory: true) }
+        return try Self(child, directOpenAnchor: directOpenAnchor)
+    }
+
+    public func ensureSubdirectory(_ name: String) throws -> Self {
+        guard try Self.components(name).count == 1 else {
+            throw ResourceError.rejected("unsafe_relative_path")
+        }
+        let fd = try openPath([], directory: true)
+        defer { close(fd) }
+        if name.withCString({ mkdirat(fd, $0, 0o700) }) != 0, errno != EEXIST {
+            throw ResourceError.system("create_directory", errno)
+        }
+        return try subdirectory(name)
     }
 
     public static func components(_ relative: String, allowEmpty: Bool = false) throws -> [String] {
@@ -63,10 +122,13 @@ public struct SafeDirectory: Sendable {
     private func openPath(_ tail: [String], directory: Bool) throws -> Int32 {
         let base = root.path.split(separator: "/").map(String.init)
         guard !base.contains("."), !base.contains("..") else { throw ResourceError.rejected("unsafe_root_component") }
-        var fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let anchor = directOpenAnchor?.path ?? "/"
+        let anchorComponents = directOpenAnchor?.path.split(separator: "/").map(String.init) ?? []
+        guard base.starts(with: anchorComponents) else { throw ResourceError.rejected("outside_container_anchor") }
+        var fd = open(anchor, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw ResourceError.system("open_root", errno) }
         do {
-            let parts = base + tail
+            let parts = base.dropFirst(anchorComponents.count) + tail
             for (index, part) in parts.enumerated() {
                 let flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK |
                     ((index < parts.count - 1 || directory) ? O_DIRECTORY : 0)

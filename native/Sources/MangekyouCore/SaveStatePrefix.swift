@@ -646,10 +646,16 @@ extension SaveStatePrefix {
             // consumed the request on an already inactive channel.
             let pendingIdleZeroDelayVolume = !channel.playing && channel.resource != nil &&
                 channel.volumeChangePending && channel.volumeControlToken == nil &&
-                (channel.volumeDelay ?? 0) == 0 && (channel.volumeDuration ?? 0) > 0 &&
+                (channel.volumeDelay ?? 0) == 0 && (channel.volumeDuration ?? 0) >= 0 &&
                 channel.volume.map { (0...256).contains($0) } == true
+            // An immediate pan setter on the loaded player determines the
+            // observable pan without requiring an active playback callback.
+            let pendingIdleImmediatePan = !channel.playing && channel.resource != nil &&
+                channel.panChangePending && channel.panControlToken == nil &&
+                channel.panRequest.map { $0.duration == 0 && $0.delay == 0 &&
+                    (-256...256).contains($0.position) } == true
             if channel.volumeChangePending && !pendingIdleZeroDelayVolume && !preservesStoppedVolume { fields.append("volume_pending") }
-            if channel.panChangePending && !preservesStoppedPan { fields.append("pan_pending") }
+            if channel.panChangePending && !pendingIdleImmediatePan && !preservesStoppedPan { fields.append("pan_pending") }
             let acceptsVolume = completedZeroDelayVolume || activeZeroDelayVolume || acceptsDelayedVolume
             if channel.volumeControlToken != nil && !acceptsVolume { fields.append("volume_token") }
             if channel.panControlToken != nil && !acceptsActivePan { fields.append("pan_token") }

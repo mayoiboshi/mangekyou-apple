@@ -272,7 +272,7 @@ private struct PlayerLayer: Sendable, Identifiable {
     var isFastForwardButton = false
     var messageSurfaceOrigin: CGPoint? = nil
     var isDialogueCursor = false
-    var dialogueCursorAngle: Double?
+    var titleHoverMark: CGImage?
 
     var bounds: CGRect {
         if let textures = dialogueFrameTextures { return textures.first?.bounds ?? .zero }
@@ -324,6 +324,7 @@ private struct PlayerState: Sendable {
     let windowLoadButton: UInt64?
     let windowSaveButton: UInt64?
     let dialogueWindowHidden: Bool
+    let dialogueAutoActive: Bool
     let dialogueFastForwardActive: Bool
     let isSystemLoadFrame: Bool
     let isSystemSaveTask: Bool
@@ -1178,7 +1179,9 @@ private actor PlayerSession {
             }
         case .choice(let index): try machine.dispatchStoryChoice(index)
         case .windowViewButton(let handle): try machine.dispatchWindowViewButton(handle)
-        case .restoreDialogueWindow: machine.restoreDialogueWindow()
+        case .restoreDialogueWindow:
+            machine.restoreDialogueWindow()
+            machine.cancelDialogueAuto()
         case .dialogueClock(let ticks):
             if isAutomaticDialogueWait {
                 let elapsed = try machine.sampleLiveDialogueSkipClock(ticks: ticks)
@@ -1696,8 +1699,7 @@ private actor PlayerSession {
         return bounds.origin
     }
 
-    private func dialogueFrameTextures(_ layer: ScriptMachine.StaticImageLayer,
-                                      replacingMessageSurface: Bool = false) throws -> [DialogueFrameTexture]? {
+    private func dialogueFrameTextures(_ layer: ScriptMachine.StaticImageLayer) throws -> [DialogueFrameTexture]? {
         let selectionTransition = layer.resource.rangeSHA256 == Self.selectionTransitionDigest
         let opacityPreview = layer.resource.sourceSHA256 == ScriptMachine.configurationOpacityPreviewDigest
         let configurationPreview = opacityPreview ||
@@ -1734,7 +1736,11 @@ private actor PlayerSession {
             // message surface and opacity callback. Draw the script text once.
             if configurationPreview &&
                 (texture.name.hasPrefix("*MesAlpha") || texture.name.hasPrefix("*MesSurface")) { continue }
-            if replacingMessageSurface && texture.name.localizedCaseInsensitiveContains("mesSurface") { continue }
+            // WindowFrame_Window's *MesSurface is a script-owned text
+            // surface. Its embedded sample contains placeholder squares.
+            // The canvas draws live text when the next message is committed.
+            if layer.resource.sourceSHA256 == Self.dialogueFrameDigest &&
+                texture.name.hasPrefix("*MesSurface") { continue }
             guard texture.hasZeroAnchorOffset else { return nil }
             let source = layer.boundTextureLocations[slot] ?? texture.location
             let image = try staticRaster(source, selectedMember: nil).image
@@ -2208,7 +2214,7 @@ private actor PlayerSession {
                     }
                 }
                 let hasLiveMessageSurface = messages.contains { $0.id == layer.id && $0.canvasBounds != nil }
-                if let textures = try dialogueFrameTextures(layer, replacingMessageSurface: hasLiveMessageSurface) {
+                if let textures = try dialogueFrameTextures(layer) {
                     guard let image = textures.first?.image ?? Self.whitePixel else { return nil }
                     return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: layer.x, y: layer.y,
                         priority: layer.priority, opacity: layer.opacity, scaleXPercent: 100, scaleYPercent: 100,
@@ -2282,7 +2288,10 @@ private actor PlayerSession {
                         usesBoundRaster = true
                         boundMotion = boundMotionSample(layer)
                     } else {
-                        raster = try staticRaster(layer.resource, selectedMember: layer.selectedMember,
+                        // Click and Auto draw the same verified bitmap.
+                        // Auto's color is applied by the canvas.
+                        let member = isDialogueCursor && layer.selectedMember == 2 ? 1 : layer.selectedMember
+                        raster = try staticRaster(layer.resource, selectedMember: member,
                                                   choiceHover: isChoiceRaster ? false : nil, blur: blur)
                     }
                 } catch ResourceError.rejected(let reason) where [
@@ -2463,7 +2472,10 @@ private actor PlayerSession {
                                    isFastForwardButton: systemButton &&
                                     layer.boundTextureLocations[0]?.sourceFile.hasSuffix("/スキップ_off.png") == true,
                                    isDialogueCursor: isDialogueCursor,
-                                   dialogueCursorAngle: Self.dialogueCursorAngle(layer))
+                                   titleHoverMark: titleIdleTexture != nil ? titleHoverMark(layer.resource) : nil)
+                if renderedLayer.isFastForwardButton, !isSystemLoadFrame, machine.hidesUnreadDialogueSkipButton {
+                    return nil
+                }
                 if isSystemLoadFrame, usesBoundRaster, opacity > 0,
                    layer.boundRasterPreview?.sourceFile.hasPrefix("save-slot/") == true,
                    renderedLayer.bounds.intersects(CGRect(x: 0, y: 0, width: PlayerViewport.width, height: PlayerViewport.height)) {
@@ -2666,6 +2678,7 @@ private actor PlayerSession {
                            windowLoadButton: machine.windowLoadButton,
                            windowSaveButton: machine.windowSaveButton,
                            dialogueWindowHidden: machine.isDialogueWindowHidden,
+                           dialogueAutoActive: !isSystemLoadFrame && machine.isDialogueAutoActive,
                            dialogueFastForwardActive: !isSystemLoadFrame && machine.liveDialogueSkipIsActive,
                            isSystemLoadFrame: isSystemLoadFrame,
                            isSystemSaveTask: isSystemLoadFrame && isSystemSaveTask,
@@ -2862,7 +2875,6 @@ private actor PlayerSession {
         let otherEndpoints: [Int32: Int32] = [4: .max, 16: .max, 26: 400]
         return layers.contains { layer in
             if layer.motionIsAdvancing, isTitleSceneMotion(layer) { return true }
-            if layer.motionIsAdvancing, Self.dialogueCursorAngle(layer) != nil { return true }
             if layer.resource.sourceSHA256 == Self.dialogueFrameDigest {
                 // Enable repeats the same two draw keys. Disable reaches a
                 // non-drawing key at 250 ticks and stays there.
@@ -3375,12 +3387,10 @@ private actor PlayerSession {
             }
         }
         var dialogueFrames: [UInt64: [DialogueFrameTexture]] = [:]
-        let liveMessageIDs = Set(machine.messageTextLayers.filter { $0.canvasBounds != nil }.map(\.id))
         for layer in layers where layer.resource.sourceSHA256 == Self.dialogueFrameDigest ||
             layer.resource.rangeSHA256 == Self.selectionTransitionDigest {
             do {
-                dialogueFrames[layer.id] = try dialogueFrameTextures(layer,
-                    replacingMessageSurface: liveMessageIDs.contains(layer.id))
+                dialogueFrames[layer.id] = try dialogueFrameTextures(layer)
             } catch {
                 sceneIssues.append("对白边框无法采样 · \(layer.resource.sourceFile) · \(error)")
             }
@@ -3956,13 +3966,6 @@ private actor PlayerSession {
     private static let openingWhiteDigest = "f367f2617668806504ae0ee370797a2adf39ba5afc72b78631bc249a09dcbbee"
     private static let dialogueCursorDigest = "89f5846d3ab5b70e012456b625a27ddd9ae3146376651881b2d01082276e57e9"
 
-    fileprivate static func dialogueCursorAngle(_ layer: ScriptMachine.StaticImageLayer) -> Double? {
-        guard layer.resource.sourceSHA256 == dialogueCursorDigest,
-              layer.selectedMember == 1 || layer.selectedMember == 2,
-              let ticks = layer.motionElapsedTicks, ticks >= 0 else { return nil }
-        // Click and Auto share a texture key from 0° to −360° in 1000 ticks.
-        return -Double(ticks % 1000) * 0.36
-    }
     private static let openingBambooDigest = "e45b5d2102f9a311a035625a4b2448abbb86787e8e9b5835d3234c7295f27416"
 
     private func titleButtonLabelTexture(_ layer: ScriptMachine.StaticImageLayer) -> ScriptLocation? {
@@ -3970,6 +3973,14 @@ private actor PlayerSession {
         // sprites can still be drawn during a transition or in its backdrop.
         guard layer.resource.sourceSHA256 == Self.titleButtonContainerDigest else { return nil }
         return layer.boundTextureLocations[0]
+    }
+
+    private func titleHoverMark(_ container: ScriptLocation) -> CGImage? {
+        guard let member = try? recipe.member(container, "Mark.png") else { return nil }
+        let source = ScriptLocation(sourceFile: container.sourceFile, sourceSHA256: container.sourceSHA256,
+                                    byteOffset: member.offset, byteLength: member.length,
+                                    rangeSHA256: member.sha256, lineNumber: 1)
+        return try? staticRaster(source, selectedMember: nil).image
     }
     private static let configurationVoiceCheckDigest = "db4cda561f0d14d721ee33960eda53b9c1840fb91cbfee8059a2ad88442edda5"
 
@@ -4815,7 +4826,7 @@ struct PlayerWindow: View {
                     .layoutPriority(1)
                     .background(.black)
                     .background {
-                        if state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueFastForwardActive {
+                        if state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueAutoActive || state.dialogueFastForwardActive {
                             let dragTarget = state.dialogueLogScrollbar.flatMap { bar -> PlayerCanvasPointerInput.DragTarget? in
                                 guard !bar.locked, bar.maximum > 0 else { return nil }
                                 let track = CGRect(x: Int(bar.x), y: Int(bar.y),
@@ -4827,7 +4838,7 @@ struct PlayerWindow: View {
                             PlayerCanvasPointerInput(dragTarget: dragTarget,
                                 onWheel: state.isDialogueLogFrame ? { send(.scrollDialogueLog($0)) } : nil,
                                 onDrag: state.isDialogueLogFrame ? { send(.dragDialogueLogScrollbar($0)) } : nil,
-                                onRestoreDialogue: state.dialogueWindowHidden && !state.isSystemLoadFrame
+                                onRestoreDialogue: (state.dialogueWindowHidden || state.dialogueAutoActive) && !state.isSystemLoadFrame
                                     ? { send(.restoreDialogueWindow) } : nil,
                                 stopFastForwardTarget: state.layers.first(where: { $0.isFastForwardButton })?.bounds,
                                 onStopFastForward: state.dialogueFastForwardActive
@@ -5710,9 +5721,6 @@ struct PlayerWindow: View {
                             continue
                         }
                         guard let layer = values.layers[next.layers[index].id] else { continue }
-                        if next.layers[index].isDialogueCursor {
-                            next.layers[index].dialogueCursorAngle = PlayerSession.dialogueCursorAngle(layer)
-                        }
                         if next.layers[index].isAdditiveParticleOverlay {
                             next.layers[index].priority = layer.priority
                             continue
@@ -7587,7 +7595,7 @@ struct PlayerWindow: View {
     }
 
     private func captureScenePNG(_ state: PlayerState, through priority: Int32, showPointerHover: Bool = true) throws -> Data {
-        let capture = ImageRenderer(content: sceneCanvas(state, showPointerHover: showPointerHover) { layerPriority, _ in
+        let capture = ImageRenderer(content: sceneFrameCanvas(state, showPointerHover: showPointerHover, cursorUptime: 0) { layerPriority, _ in
             layerPriority <= priority
         }
         .frame(width: PlayerViewport.width, height: PlayerViewport.height)
@@ -7612,7 +7620,24 @@ struct PlayerWindow: View {
         return channels.map(String.init).joined(separator: ",")
     }
 
-    private func sceneCanvas(_ state: PlayerState, showPointerHover: Bool = true,
+    @ViewBuilder
+    private func sceneCanvas(_ state: PlayerState,
+                             includes: @escaping (Int32, UInt64) -> Bool) -> some View {
+        if !state.dialogueWindowHidden && state.layers.contains(where: {
+            $0.isDialogueCursor && $0.opacity > 0 && includes($0.priority, $0.id)
+        }) {
+            // The wait marker follows display time even while the script's
+            // placement clock is paused or an automatic callback is running.
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { _ in
+                sceneFrameCanvas(state, showPointerHover: true, cursorUptime: ProcessInfo.processInfo.systemUptime,
+                                 includes: includes)
+            }
+        } else {
+            sceneFrameCanvas(state, showPointerHover: true, cursorUptime: 0, includes: includes)
+        }
+    }
+
+    private func sceneFrameCanvas(_ state: PlayerState, showPointerHover: Bool, cursorUptime: TimeInterval,
                              includes: @escaping (Int32, UInt64) -> Bool) -> some View {
         let hoveredButton = showPointerHover ? self.hoveredButton : nil
         let showUpperDialogueMenu = showPointerHover && upperDialogueMenuVisible(state)
@@ -7796,7 +7821,7 @@ struct PlayerWindow: View {
                     layerContext.opacity *= 63.0 / 255.0
                 }
                 var frame = viewport.displayRect(bounds)
-                if layer.dialogueCursorAngle != nil {
+                if layer.isDialogueCursor {
                     // Click and Auto use the authored 75% texture scale.
                     frame = frame.insetBy(dx: frame.width / 8, dy: frame.height / 8)
                 }
@@ -7804,10 +7829,13 @@ struct PlayerWindow: View {
                     frame.origin = CGPoint(x: dialogueEnd.x + 4 * viewport.scale,
                                            y: dialogueEnd.y - frame.height * 0.5)
                 }
-                if let angle = layer.dialogueCursorAngle {
+                if layer.isDialogueCursor {
+                    let period = 0.75
+                    let angle = -360 * cursorUptime.truncatingRemainder(dividingBy: period) / period
                     layerContext.translateBy(x: frame.midX, y: frame.midY)
                     layerContext.rotate(by: .degrees(angle))
                     layerContext.translateBy(x: -frame.midX, y: -frame.midY)
+                    if state.dialogueAutoActive { layerContext.addFilter(.hueRotation(.degrees(75))) }
                 }
                 if layer.scaleXPercent < 0 || layer.scaleYPercent < 0 {
                     // Keep the current 2D anchor while reflecting the raster within its frame.
@@ -7817,6 +7845,18 @@ struct PlayerWindow: View {
                     layerContext.translateBy(x: -frame.midX, y: -frame.midY)
                 }
                 layerContext.draw(image, in: frame)
+                if isHovered, state.titleButtons[layer.id] != nil, let mark = layer.titleHoverMark {
+                    let center = CGPoint(x: frame.minX - 30 * viewport.scale, y: frame.midY)
+                    let width = CGFloat(mark.width) * viewport.scale
+                    let height = CGFloat(mark.height) * viewport.scale
+                    var markerContext = context
+                    markerContext.opacity = layerContext.opacity
+                    markerContext.translateBy(x: center.x, y: center.y)
+                    let elapsed = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 3)
+                    markerContext.rotate(by: .degrees(elapsed * 120))
+                    markerContext.draw(Image(decorative: mark, scale: 1),
+                                       in: CGRect(x: -width / 2, y: -height / 2, width: width, height: height))
+                }
                 if traceTitleCanvas, let tick = layer.titleSceneTick {
                     let uptime = ProcessInfo.processInfo.systemUptime
                     FileHandle.standardError.write(Data("player_title_canvas tick=\(tick) uptime=\(uptime)\n".utf8))

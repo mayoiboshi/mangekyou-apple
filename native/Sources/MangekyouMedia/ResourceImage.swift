@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import CoreText
 import ImageIO
+import zlib
 import MangekyouCore
 
 public struct ResourceImage: Sendable {
@@ -368,7 +369,7 @@ public struct ResourceImage: Sendable {
         return Self(image: try decodeStandard(data, identifier: identifier), format: format, notes: [])
     }
 
-    package static func jpegRepresentation(_ data: Data) throws -> Data {
+    public static func jpegRepresentation(_ data: Data) throws -> Data {
         let decoded = try decode(data)
         let output = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil) else {
@@ -404,7 +405,7 @@ public struct ResourceImage: Sendable {
               width > 0, height <= 16_777_216 / width,
               image.bytesPerRow >= width * 4,
               let provider = image.dataProvider?.data else {
-            throw ResourceError.rejected("unsupported_straight_texture_layout")
+            return try straightPNGScanlines(data, width: width, height: height)
         }
         let stride = image.bytesPerRow
         guard height <= CFDataGetLength(provider) / stride, let bytes = CFDataGetBytePtr(provider) else {
@@ -417,6 +418,77 @@ public struct ResourceImage: Sendable {
                              alpha == .last ? bytes[index + 3] : 255)
             }
         }
+    }
+
+    // ImageIO can return premultiplied pixels on iOS. Decode this PNG
+    // profile directly to retain the RGB channels of transparent texels.
+    private static func straightPNGScanlines(_ data: Data, width: Int, height: Int) throws -> [[SIMD4<UInt8>]] {
+        let unsupported = ResourceError.rejected("unsupported_straight_texture_layout")
+        guard data.count >= 33, data[12..<16].elementsEqual("IHDR".utf8), data[24] == 8,
+              (data[25] == 2 || data[25] == 6), data[26...28].allSatisfy({ $0 == 0 }),
+              width > 0, height > 0, height <= 16_000_000 / width else { throw unsupported }
+        let channels = data[25] == 6 ? 4 : 3
+        let rowSize = width * channels
+        let stride = rowSize + 1
+        var compressed = Data()
+        var offset = 8
+        while offset <= data.count - 12 {
+            let length = data[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+            let payload = offset + 8
+            guard length <= data.count - payload - 4 else { throw unsupported }
+            let type = data[(offset + 4)..<payload]
+            // RGB with a transparency key needs a different alpha reconstruction.
+            guard !type.elementsEqual("tRNS".utf8) else { throw unsupported }
+            if type.elementsEqual("IEND".utf8) { break }
+            if type.elementsEqual("IDAT".utf8) {
+                compressed.append(data[payload..<(payload + length)])
+            }
+            offset = payload + length + 4
+        }
+        var scanlines = [UInt8](repeating: 0, count: stride * height)
+        var size = uLongf(scanlines.count)
+        let status = compressed.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+            scanlines.withUnsafeMutableBufferPointer { output in
+                uncompress(output.baseAddress, &size, input.bindMemory(to: UInt8.self).baseAddress, uLong(input.count))
+            }
+        }
+        guard status == Z_OK, size == scanlines.count else { throw unsupported }
+
+        var rows: [[SIMD4<UInt8>]] = []
+        rows.reserveCapacity(height)
+        for y in 0..<height {
+            let start = y * stride
+            let filter = scanlines[start]
+            guard filter <= 4 else { throw unsupported }
+            for x in 0..<rowSize where filter != 0 {
+                let index = start + 1 + x
+                let left = x >= channels ? scanlines[index - channels] : 0
+                let above = y > 0 ? scanlines[index - stride] : 0
+                let diagonal = y > 0 && x >= channels ? scanlines[index - stride - channels] : 0
+                let predictor: UInt8
+                switch filter {
+                case 1: predictor = left
+                case 2: predictor = above
+                case 3: predictor = UInt8((Int(left) + Int(above)) / 2)
+                default:
+                    let leftDistance = abs(Int(above) - Int(diagonal))
+                    let aboveDistance = abs(Int(left) - Int(diagonal))
+                    let diagonalDistance = abs(Int(left) + Int(above) - 2 * Int(diagonal))
+                    if leftDistance <= min(aboveDistance, diagonalDistance) {
+                        predictor = left
+                    } else {
+                        predictor = aboveDistance <= diagonalDistance ? above : diagonal
+                    }
+                }
+                scanlines[index] &+= predictor
+            }
+            rows.append((0..<width).map { x in
+                let pixel = start + 1 + x * channels
+                return SIMD4(scanlines[pixel + 2], scanlines[pixel + 1], scanlines[pixel],
+                             channels == 4 ? scanlines[pixel + 3] : 255)
+            })
+        }
+        return rows
     }
 
     /// Assemble only complete, disjoint, unflagged tiles without passing
@@ -690,7 +762,7 @@ public struct ResourceImage: Sendable {
 }
 
 extension ResourceImage {
-    package static func encodeSaveThumbnailJPEG(_ image: CGImage, width: Int = 160, height: Int = 90) throws -> Data {
+    public static func encodeSaveThumbnailJPEG(_ image: CGImage, width: Int = 160, height: Int = 90) throws -> Data {
         guard (1...512).contains(width), (1...512).contains(height),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                   bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),

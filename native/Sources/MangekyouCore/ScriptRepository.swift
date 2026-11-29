@@ -217,6 +217,7 @@ private struct ScriptIncludeState {
 }
 
 public struct ScriptRepository: Sendable {
+    public var reportsMissingLocalResources = false
     public let directory: SafeDirectory
     public let catalog: ScriptModuleCatalog
     private var cache: [Data: ScriptProgram] = [:]
@@ -331,6 +332,21 @@ public struct ScriptRepository: Sendable {
         try materializePinnedResource(reference)
     }
 
+    private func localResource<T>(_ entry: ScriptModuleReference, read: () throws -> T) throws -> T {
+        do {
+            return try read()
+        } catch ResourceError.system(_, ENOENT) where reportsMissingLocalResources {
+            throw ResourceError.missingLocalResource(relativePath: "assets/" + entry.sourceFile,
+                                                     expectedSHA256: entry.sourceSHA256)
+        }
+    }
+
+    private func mismatchedResource(_ entry: ScriptModuleReference, fallback: String) -> ResourceError {
+        guard reportsMissingLocalResources else { return .rejected(fallback) }
+        return .localResourceDigestMismatch(relativePath: "assets/" + entry.sourceFile,
+                                            expectedSHA256: entry.sourceSHA256)
+    }
+
     public mutating func readResource(_ logical: String, byteLimit: Int = 32 * 1024 * 1024) throws -> (ScriptModuleReference, Data) {
         let entry = try resolveResource(logical)
         let logicalKey = try ScriptModuleCatalog.key(logical)
@@ -341,8 +357,12 @@ public struct ScriptRepository: Sendable {
         }
         let foldedPath = asciiLower(entry.sourceFile)
         try materializeIfPinned(entry)
-        let data = try directory.read(entry.sourceFile, limit: min(byteLimit, foldedPath.hasSuffix(".b") ? 32*1024*1024 : 16*1024*1024))
-        guard data.sha256Hex == entry.sourceSHA256 else { throw ResourceError.rejected("module_source_identity") }
+        let data = try localResource(entry) {
+            try directory.read(entry.sourceFile, limit: min(byteLimit, foldedPath.hasSuffix(".b") ? 32*1024*1024 : 16*1024*1024))
+        }
+        guard data.sha256Hex == entry.sourceSHA256 else {
+            throw mismatchedResource(entry, fallback: "module_source_identity")
+        }
         if pendingVariants.isEmpty { suppliedResources[logicalKey] = entry }
         let media = [".png", ".jpg", ".jpeg", ".ogg", ".ogv", ".wav", ".b"].contains {
             foldedPath.hasSuffix($0)
@@ -357,19 +377,21 @@ public struct ScriptRepository: Sendable {
     mutating func movieLocation(_ logical: String) throws -> (location: ScriptLocation, size: (Int32, Int32)) {
         let reference = try resolveResource(logical)
         try materializeIfPinned(reference)
-        let movie = try directory.withFile(reference.sourceFile) { fd, size in
-            let digest = try SafeDirectory.movieSHA256(fd: fd, size: size)
-            guard digest == reference.sourceSHA256 else {
-                throw ResourceError.rejected("movie_source_identity")
+        let movie = try localResource(reference) {
+            try directory.withFile(reference.sourceFile) { fd, size in
+                let digest = try SafeDirectory.movieSHA256(fd: fd, size: size)
+                guard digest == reference.sourceSHA256 else {
+                    throw mismatchedResource(reference, fallback: "movie_source_identity")
+                }
+                let header = try SafeDirectory.read(fd: fd, offset: 0, count: Int(min(size, 1024*1024)))
+                let (width, height) = try ScriptMovieHeader.theoraDimensions(header)
+                guard (1...8192).contains(width), (1...8192).contains(height) else {
+                    throw ResourceError.rejected("theora_movie_dimensions")
+                }
+                let location = ScriptLocation(sourceFile: reference.sourceFile, sourceSHA256: digest,
+                    byteOffset: 0, byteLength: Int(size), rangeSHA256: digest, lineNumber: 1)
+                return (location, (Int32(width), Int32(height)))
             }
-            let header = try SafeDirectory.read(fd: fd, offset: 0, count: Int(min(size, 1024*1024)))
-            let (width, height) = try ScriptMovieHeader.theoraDimensions(header)
-            guard (1...8192).contains(width), (1...8192).contains(height) else {
-                throw ResourceError.rejected("theora_movie_dimensions")
-            }
-            let location = ScriptLocation(sourceFile: reference.sourceFile, sourceSHA256: digest,
-                byteOffset: 0, byteLength: Int(size), rangeSHA256: digest, lineNumber: 1)
-            return (location, (Int32(width), Int32(height)))
         }
         if pendingVariants.isEmpty { suppliedResources[try ScriptModuleCatalog.key(logical)] = reference }
         return movie

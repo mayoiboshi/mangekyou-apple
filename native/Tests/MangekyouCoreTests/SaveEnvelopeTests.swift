@@ -1523,6 +1523,20 @@ final class SaveEnvelopeTests: XCTestCase {
             .streamChannel?.rawVolumeControlArgumentAt08, 0)
         let typedPrefix = try SaveStatePrefix(state: typedBank, after: reader)
         XCTAssertEqual(typedPrefix.ssndReferences[0].streamChannel?.rawVolumeType, 7)
+        var idleAudio = liveAudio
+        idleAudio.soundChannels[liveChannel]?.playing = false
+        idleAudio.soundChannels[liveChannel]?.volume = 128
+        idleAudio.soundChannels[liveChannel]?.volumeDuration = 0
+        idleAudio.soundChannels[liveChannel]?.volumeDelay = 0
+        idleAudio.soundChannels[liveChannel]?.volumeChangePending = true
+        idleAudio.requestStreamPan(liveChannel, position: -32, duration: 0, delay: 0)
+        let idleBank = try prefix.replacingLiveStreams(in: streamState, storage: idleAudio,
+            catalog: catalog, positions: [:], channelCount: 32)
+        let savedIdle = try XCTUnwrap(SaveStatePrefix(state: idleBank, after: reader)
+            .ssndReferences[0].streamChannel)
+        XCTAssertEqual(savedIdle.rawMode, 1)
+        XCTAssertEqual(savedIdle.resumeVolume, 128)
+        XCTAssertEqual(savedIdle.resumePan, -32)
         var stoppedAudio = liveAudio
         stoppedAudio.soundChannels[liveChannel]?.playing = false
         stoppedAudio.soundChannels[liveChannel]?.stoppedStreamVolumeBaseline = 192

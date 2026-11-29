@@ -3,9 +3,10 @@ import PackageDescription
 
 let package = Package(
     name: "Mangekyou",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "MangekyouCore", targets: ["MangekyouCore"]),
+        .library(name: "MangekyouMedia", targets: ["MangekyouMedia"]),
         .executable(name: "Mangekyou", targets: ["MangekyouApp"]),
     ],
     targets: [
