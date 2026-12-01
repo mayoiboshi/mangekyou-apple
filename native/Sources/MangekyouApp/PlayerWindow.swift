@@ -3943,7 +3943,7 @@ private actor PlayerSession {
         // Memoize unsupported recipes only after verifying the resource bytes.
         // Read, identity and decoder failures remain retryable.
         let result = Result {
-            if let blur, InventoryScanner.signature(payload) == "DPNG" {
+            if let blur, ["DPNG", "JPEG"].contains(InventoryScanner.signature(payload)) {
                 let filtered = try ResourceImage.savedBlurRaster(payload, source: source, descriptor: blur)
                 return Raster(image: filtered.raster.image, isInterfaceBackgroundPreview: false)
             }

@@ -1,5 +1,6 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
 
 let package = Package(
     name: "Mangekyou",
@@ -20,3 +21,9 @@ let package = Package(
         .testTarget(name: "MangekyouCoreTests", dependencies: ["MangekyouCore", "MangekyouMedia"])
     ]
 )
+
+// Developer checkouts provide this host locally alongside the shared sources.
+if ProcessInfo.processInfo.environment["MANGEKYOU_LOCAL_CLI"] == "1" {
+    package.products.append(.executable(name: "mangekyou-script", targets: ["MangekyouScript"]))
+    package.targets.append(.executableTarget(name: "MangekyouScript", dependencies: ["MangekyouCore", "MangekyouMedia"]))
+}

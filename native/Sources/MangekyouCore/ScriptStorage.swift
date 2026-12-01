@@ -1822,7 +1822,7 @@ struct ScriptStorage: Sendable {
         var growsStringStorage = false
         if case .string(let text) = value {
             let bytes = text.utf8.count
-            guard bytes <= 8192 else { throw ResourceError.rejected("string_value_limit") }
+            guard bytes <= ScriptTextLimits.maximumValueBytes else { throw ResourceError.rejected("string_value_limit") }
             if case .string(let old) = previous.elements[index] {
                 growsStringStorage = bytes > old.utf8.count
             } else {
@@ -2018,7 +2018,7 @@ struct ScriptStorage: Sendable {
         try validate()
     }
     mutating func results(string: String, integer: Int32) throws {
-        guard string.utf8.count <= 8192 else { throw ResourceError.rejected("string_value_limit") }
+        guard string.utf8.count <= ScriptTextLimits.maximumValueBytes else { throw ResourceError.rejected("string_value_limit") }
         let sk = Data(asciiLower("ResultStr").utf8), ik = Data(asciiLower("ResultInt").utf8)
         guard global[sk] == nil || global[sk]?.first.typeName == "string",
               global[ik] == nil || global[ik]?.first.typeName == "integer"
@@ -3194,7 +3194,7 @@ struct ScriptStorage: Sendable {
         try validate()
     }
     mutating func resultString(_ value: String) throws {
-        guard value.utf8.count <= 8192 else { throw ResourceError.rejected("string_value_limit") }
+        guard value.utf8.count <= ScriptTextLimits.maximumValueBytes else { throw ResourceError.rejected("string_value_limit") }
         let key = Data(asciiLower("ResultStr").utf8)
         guard global[key] == nil || global[key]?.first.typeName == "string"
         else { throw ResourceError.rejected("table_result_register_type_conflict") }

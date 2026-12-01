@@ -8,6 +8,11 @@ public enum ScriptValue: Sendable, Equatable {
     public var integer: Int32? { if case .integer(let value) = self { return value }; return nil }
 }
 
+enum ScriptTextLimits {
+    // A fifth-title album index contains bounded 17,536-byte list lines.
+    static let maximumValueBytes = 32 * 1024
+}
+
 /// Experimental expression model with explicit indexed storage. No host eval, object coercions or update operators.
 public indirect enum ScriptExpression: Sendable {
     case literal(String)
@@ -120,7 +125,7 @@ public indirect enum ScriptExpression: Sendable {
                 case .integer(let number): right = String(number)
                 case .object: throw ResourceError.rejected("unverified_string_or_object_operator")
                 }
-                guard left.utf8.count + right.utf8.count <= 8192 else {
+                guard left.utf8.count + right.utf8.count <= ScriptTextLimits.maximumValueBytes else {
                     throw ResourceError.rejected("string_value_limit")
                 }
                 return .string(left + right)

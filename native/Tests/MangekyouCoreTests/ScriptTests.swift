@@ -311,6 +311,50 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(primary.summary.displayConfigurationHostStatus, .verified)
     }
 
+    func testSystemLoadTaskInheritsHeadlessDirectSoundCapacityAndLock() throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/system-task-direct-sound-test/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = Data("\\thrd,1,@@!Load\n\\wait,1\n".utf8)
+        let startup = Data(#"""
+        @@!Load
+        \gvar,int,Type,Volume
+        \scp,dsnd[14]
+        \i
+        \l,"clip.wav"
+        \vtn,3
+        \v,123
+        \p
+        \scp,dsnd[15]
+        """#.utf8)
+        let clip = Data("RIFF0000WAVE".utf8)
+        for (name, data) in [("root.s", root), ("sysstartup.s", startup), ("clip.wav", clip)] {
+            try data.write(to: directory.appendingPathComponent(name))
+        }
+        let references = [
+            ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: root.sha256Hex),
+            ScriptModuleReference(logicalPath: "sysstartup.s", sourceFile: "sysstartup.s", sourceSHA256: startup.sha256Hex),
+            ScriptModuleReference(logicalPath: "clip.wav", sourceFile: "clip.wav", sourceSHA256: clip.sha256Hex),
+        ]
+        let repository = try ScriptRepository(directory: SafeDirectory(directory),
+            catalog: ScriptModuleCatalog(entries: references))
+        var primary = try ScriptMachine(program: ScriptProgram(ScriptDocument(data: root, relativePath: "root.s")),
+            allowExperimental: true, repository: repository)
+        try primary.configureHeadlessDirectSound(channelCount: 15, lockMilliseconds: 50)
+        try primary.run()
+        XCTAssertEqual(primary.phase, .waitingForSystemTask)
+
+        var task = try primary.startSystemLoadTask()
+        try task.run(stepQuota: 100)
+        XCTAssertEqual(task.phase, .waitingForMedia, task.summary.stopReason ?? "system task did not use inherited sound config")
+        XCTAssertEqual(task.soundPlaybackChannel.flatMap(ScriptMachine.directSoundChannelIndex), 14)
+        try task.acknowledgeSoundPlayback()
+        try task.run(stepQuota: 100)
+        XCTAssertEqual(task.summary.stopReason, "direct_sound_channel_outside_profile")
+    }
+
     func testInitialMessageConfigurationQueries() throws {
         let source = Data("\\gvar,int,A,B,C,D,Speed,Delay,NewSpeed,NewDelay,NewClick,RawAlpha,Alpha0,Alpha1,Alpha3\n\\gvar,msg,Sample\n\\scp,Sample\n\\e\n\\o,\"test\"\n\\scp,cfg\n\\?ma\n\\cal,A=ResultInt[0],B=ResultInt[1],C=ResultInt[2],D=ResultInt[3]\n\\?ms\n\\cal,Speed=ResultInt[0]\n\\?mtw\n\\cal,Delay=ResultInt[0]\n\\ms,-7\n\\mtw,42\n\\mcw,66\n\\?ms\n\\cal,NewSpeed=ResultInt[0]\n\\?mtw\n\\cal,NewDelay=ResultInt[0]\n\\?mcw\n\\cal,NewClick=ResultInt[0]\n\\fs,1\n\\ma2,-1,300\n\\?ma\n\\cal,RawAlpha=ResultInt[0]\n\\ma,,-7,,999\n\\?ma\n\\cal,Alpha0=ResultInt[0],Alpha1=ResultInt[1],Alpha3=ResultInt[3]\n\\if,1\\then\n\\stop,@@!End\n\\end\n@@!End\n\\ret\n".utf8)
         let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "message-config-query.s"))
@@ -524,6 +568,36 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(message.headlessTextPosition, [20, 20])
         message.committedOutput = try ScriptStorage.MessageObject.parseOutput("[s,20,20]甲乙丙（甲")
         XCTAssertEqual(message.headlessTextPosition, [40, 20])
+    }
+
+    func testResourceRepositoryAllowsBoundedLargeOggMovies() throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/large-ogg-resource-tests/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let byteCount = 32 * 1024 * 1024 + 1
+        var payload = Data("OggS".utf8)
+        payload.append(Data(repeating: 0, count: byteCount - payload.count))
+        let moviePath = "data3.pack/movie.ogv"
+        let imagePath = "data3.pack/image.png"
+        for path in [moviePath, imagePath] {
+            let file = directory.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try payload.write(to: file)
+        }
+        let movie = ScriptModuleReference(logicalPath: "movie.ogv", sourceFile: moviePath,
+                                          sourceSHA256: payload.sha256Hex)
+        let image = ScriptModuleReference(logicalPath: "image.png", sourceFile: imagePath,
+                                          sourceSHA256: payload.sha256Hex)
+        var repository = try ScriptRepository(directory: SafeDirectory(directory),
+            catalog: ScriptModuleCatalog(entries: [movie, image]))
+
+        XCTAssertEqual(try repository.readResource("movie.ogv").1.count, byteCount)
+        XCTAssertThrowsError(try repository.readResource("movie.ogv", byteLimit: 16 * 1024 * 1024))
+        XCTAssertThrowsError(try repository.readResource("image.png"))
     }
 
     func testUnchangedPlacementRequestPreservesActiveTransition() {

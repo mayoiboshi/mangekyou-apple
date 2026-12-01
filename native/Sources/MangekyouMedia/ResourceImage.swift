@@ -534,16 +534,23 @@ public struct ResourceImage: Sendable {
 
     package static func blurredStraightDPNGCandidate(_ data: Data, horizontal: Int, vertical: Int) throws -> Self {
         let decoded = try straightDPNGBytes(data)
-        let pixels = try BlurFilterCandidate.apply(decoded.bgra, width: decoded.width, height: decoded.height,
+        return try blurredRasterCandidate(decoded.bgra, width: decoded.width, height: decoded.height,
+                                          horizontal: horizontal, vertical: vertical, sourceFormat: "DPNG")
+    }
+
+    private static func blurredRasterCandidate(_ bgra: Data, width: Int, height: Int,
+                                               horizontal: Int, vertical: Int, sourceFormat: String) throws -> Self {
+        let pixels = try BlurFilterCandidate.apply(bgra, width: width, height: height,
                                                    horizontal: horizontal, vertical: vertical)
         guard let provider = CGDataProvider(data: pixels as CFData),
-              let result = CGImage(width: decoded.width, height: decoded.height, bitsPerComponent: 8,
-                  bitsPerPixel: 32, bytesPerRow: decoded.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+              let result = CGImage(width: width, height: height, bitsPerComponent: 8,
+                  bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
             throw ResourceError.rejected("blur_candidate_image_creation")
         }
-        return Self(image: result, format: "DPNGBlurCandidate", notes: ["filter_and_native_renderer_equivalence_not_tested"])
+        return Self(image: result, format: "\(sourceFormat)BlurCandidate",
+                    notes: ["filter_and_native_renderer_equivalence_not_tested"])
     }
 
     package static func savedBlurRaster(_ data: Data, source: ScriptLocation, descriptor: String)
@@ -555,7 +562,30 @@ public struct ResourceImage: Sendable {
               source.rangeSHA256 == source.sourceSHA256, data.sha256Hex == source.sourceSHA256 else {
             throw ResourceError.rejected("saved_blur_resource_identity")
         }
-        let raster = try blurredStraightDPNGCandidate(data, horizontal: blur.horizontal, vertical: blur.vertical)
+        let raster: Self
+        switch InventoryScanner.signature(data) {
+        case "DPNG":
+            raster = try blurredStraightDPNGCandidate(data, horizontal: blur.horizontal, vertical: blur.vertical)
+        case "JPEG":
+            // The audited filter dispatch receives a decoded bitmap. A JPEG
+            // produces opaque BGRA through ImageIO and Core Graphics here.
+            let image = try decodeStandard(data, identifier: "public.jpeg",
+                                           maximumDimension: 4_096, maximumPixels: 4_194_304)
+            let width = image.width, height = image.height
+            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo),
+                  let bytes = context.data else {
+                throw ResourceError.rejected("saved_blur_jpeg_bitmap_allocation")
+            }
+            context.setBlendMode(.copy)
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            raster = try blurredRasterCandidate(Data(bytes: bytes, count: width * height * 4),
+                                                width: width, height: height, horizontal: blur.horizontal,
+                                                vertical: blur.vertical, sourceFormat: "JPEG")
+        default:
+            throw ResourceError.rejected("saved_blur_source_format_unsupported")
+        }
         return (raster, blur.horizontal, blur.vertical)
     }
 
@@ -709,15 +739,16 @@ public struct ResourceImage: Sendable {
         return Self(image: image, format: "ARGB", notes: ["argb_mode_\(mode)_color_and_alpha"])
     }
 
-    private static func decodeStandard(_ data: Data, identifier: String) throws -> CGImage {
+    private static func decodeStandard(_ data: Data, identifier: String,
+                                       maximumDimension: Int64 = 16_000, maximumPixels: Int64 = 16_000_000) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) == 1,
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
               let height = properties[kCGImagePropertyPixelHeight] as? NSNumber,
               width.int64Value > 0, height.int64Value > 0,
-              width.int64Value <= 16_000, height.int64Value <= 16_000,
-              width.int64Value * height.int64Value <= 16_000_000,
+              width.int64Value <= maximumDimension, height.int64Value <= maximumDimension,
+              width.int64Value * height.int64Value <= maximumPixels,
               let type = CGImageSourceGetType(source) as String?,
               type == identifier
         else { throw ResourceError.rejected("image_metadata_or_pixel_limit") }

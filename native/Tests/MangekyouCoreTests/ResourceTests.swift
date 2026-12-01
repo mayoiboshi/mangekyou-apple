@@ -1038,6 +1038,29 @@ final class ResourceTests: XCTestCase {
         XCTAssertEqual(decoded.image.height, 1)
     }
 
+    func testSavedJPEGBlurUsesOpaqueRasterAndRequiresSourceIdentity() throws {
+        let pixels: [UInt8] = (0..<64).flatMap { index -> [UInt8] in
+            let gray: UInt8 = index < 32 ? 0 : 255
+            return [gray, gray, gray, 255]
+        }
+        let jpeg = try ResourceImage.jpegRepresentation(png(pixels, width: 8, height: 8))
+        func source(sha256: String) -> ScriptLocation {
+            ScriptModuleReference(logicalPath: "background.jpg", sourceFile: "background.jpg",
+                                  sourceSHA256: sha256).wholeFileLocation(byteLength: jpeg.count)
+        }
+        let location = source(sha256: jpeg.sha256Hex)
+        let original = try rgba(ResourceImage.decode(jpeg).image)
+        let unchanged = try ResourceImage.savedBlurRaster(jpeg, source: location, descriptor: "blur,0,0").raster
+        let filtered = try ResourceImage.savedBlurRaster(jpeg, source: location, descriptor: "blur,0,4").raster
+        let result = try rgba(filtered.image)
+        XCTAssertEqual(filtered.format, "JPEGBlurCandidate")
+        XCTAssertEqual(try rgba(unchanged.image), original)
+        XCTAssertNotEqual(result, original)
+        XCTAssertTrue(stride(from: 3, to: result.count, by: 4).allSatisfy { result[$0] == 255 })
+        XCTAssertThrowsError(try ResourceImage.savedBlurRaster(jpeg, source: source(sha256: String(repeating: "0", count: 64)),
+                                                             descriptor: "blur,0,4"))
+    }
+
     func testABMPFullTexturePreviewDrawsPinnedJPEGAtOrigin() throws {
         let source = try ResourceImage.decode(png([255, 0, 0, 255])).image
         let encoded = NSMutableData()

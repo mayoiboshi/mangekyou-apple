@@ -10,6 +10,25 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     private let validTimelines: [String: [Int: [[MotionKey]]]]
     private let validClockTimelines: [String: [Int: [[ImageLayerClockKey]]]]
 
+    private final class DimensionsCache: @unchecked Sendable {
+        final class Entry {
+            let dimensions: (Int, Int, Int)
+
+            init(_ dimensions: (Int, Int, Int)) {
+                self.dimensions = dimensions
+            }
+        }
+
+        let entries: NSCache<NSString, Entry> = {
+            let cache = NSCache<NSString, Entry>()
+            cache.countLimit = 4096
+            cache.totalCostLimit = 1024 * 1024
+            return cache
+        }()
+    }
+
+    private let dimensionsCache = DimensionsCache()
+
     public init() {
         entriesByContainer = [:]
         validTimelines = [:]
@@ -2185,11 +2204,22 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func dimensions(_ data: Data) throws -> (Int, Int, Int) {
+        // The recipe is immutable. Byte identity scopes the successful result
+        // to this recipe, without retaining decoded pixels or input bytes.
+        let digest = ImageMemberRecipe.digest(data)
+        let key = digest as NSString
+        if let entry = dimensionsCache.entries.object(forKey: key) { return entry.dimensions }
+        let dimensions = try decodeDimensions(data, digest: digest)
+        dimensionsCache.entries.setObject(DimensionsCache.Entry(dimensions), forKey: key, cost: 128)
+        return dimensions
+    }
+
+    private func decodeDimensions(_ data: Data, digest: String) throws -> (Int, Int, Int) {
         if data.starts(with: Data("abmp12".utf8)) {
-            let digest = ImageMemberRecipe.digest(data)
             let members = entriesByContainer[digest] ?? []
             guard (1...128).contains(members.count) else {
-                throw ResourceError.rejected("abmp_image_recipe_required")
+                throw ResourceError.rejected(
+                    "abmp_image_recipe_required:container_sha256=\(digest):recipe_container_count=\(entriesByContainer.count)")
             }
             if members.count == 1, let member = members.first, member.format == "MotionOnly" {
                 let payload = try member.payload(data)

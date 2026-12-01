@@ -23,6 +23,30 @@ final class ModuleTests: XCTestCase {
             XCTAssertEqual(try result.value(named: "#sum"), .integer(8))
         }
     }
+    func testOptInSummaryListsLoadedScriptsAndIncludedSources() throws {
+        try temporary { root in
+            let main = try write(root, "root.s", "@@@child.s\n@@Start\n\\wait,1")
+            let child = try write(root, "child.s", "@@!IncludedOnly\n\\ret")
+            let directory = try SafeDirectory(root)
+            let catalog = try ScriptModuleCatalog(entries: [main, child])
+            var machine = try ScriptMachine(
+                program: ScriptProgram(ScriptDocument(data: directory.read(main.sourceFile),
+                                                       relativePath: main.sourceFile)),
+                allowExperimental: true,
+                entryLabel: "@@Start",
+                repository: ScriptRepository(directory: directory, catalog: catalog))
+            machine.captureSourceVisits = true
+            try machine.run()
+
+            XCTAssertEqual(machine.phase, .waiting)
+            let loaded = try XCTUnwrap(machine.summary.loadedSourceFiles)
+            XCTAssertEqual(Set(loaded.map(\.sourceFile)), Set(["root.s", "child.s"]))
+            XCTAssertEqual(loaded.first { $0.sourceFile == "child.s" }?.sourceSHA256, child.sourceSHA256)
+            XCTAssertEqual(machine.summary.loadedSourceFilesTruncated, false)
+            XCTAssertFalse(machine.summary.sourceVisits?.contains { $0.firstLocation.sourceFile == "child.s" } ?? true)
+        }
+    }
+
     func testFileExistenceRejectsDirectoryTraversalAndTreatsSafeDirectoryAsAbsent() throws {
         let ref = ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s",
                                         sourceSHA256: Data("root".utf8).sha256Hex)
@@ -234,6 +258,39 @@ final class ModuleTests: XCTestCase {
         var noUniqueData8 = try ScriptModuleCatalog(entries: [other, local])
         XCTAssertThrowsError(try noUniqueData8.selectData8CandidatesForResearchReplay(expectedConflictCount: 1))
     }
+    func testSelectionManifestBindsCatalogDigestAndExactSourceVariant() throws {
+        let data7 = ScriptModuleReference(logicalPath: "script/title/start_off.png",
+            sourceFile: "data7.pack/script/title/start_off.png", sourceSHA256: Data("data7".utf8).sha256Hex)
+        let data9 = ScriptModuleReference(logicalPath: "script/title/start_off.png",
+            sourceFile: "data9.pack/script/title/start_off.png", sourceSHA256: Data("data9".utf8).sha256Hex)
+        let catalogData = Data("pinned catalog".utf8)
+        let manifest = ScriptCatalogSelectionManifest(status: .inferred,
+            catalog: .init(path: "catalog.json", sha256: catalogData.sha256Hex, entryCount: 2),
+            selections: [.init(logicalPath: "script/title/start_off.png",
+                               sourceFile: data9.sourceFile, sourceSHA256: data9.sourceSHA256)])
+        let manifestData = try JSONEncoder().encode(manifest)
+        var catalog = try ScriptModuleCatalog(entries: [data7, data9])
+        let summary = try catalog.applySelectionManifest(manifestData, catalogData: catalogData)
+        XCTAssertEqual(summary.status, .inferred)
+        XCTAssertEqual(summary.selectionCount, 1)
+        XCTAssertEqual(summary.catalogSHA256, catalogData.sha256Hex)
+        XCTAssertEqual(try catalog.resolve("SCRIPT/TITLE/START_OFF.PNG"), data9)
+
+        var mismatchedCatalog = try ScriptModuleCatalog(entries: [data7, data9])
+        XCTAssertThrowsError(try mismatchedCatalog.applySelectionManifest(manifestData,
+            catalogData: Data("different catalog".utf8)))
+        XCTAssertThrowsError(try mismatchedCatalog.resolve("script/title/start_off.png"))
+
+        let wrongSource = ScriptCatalogSelectionManifest(status: .inferred,
+            catalog: manifest.catalog,
+            selections: [.init(logicalPath: "script/title/start_off.png",
+                               sourceFile: data9.sourceFile, sourceSHA256: data7.sourceSHA256)])
+        var mismatchedSource = try ScriptModuleCatalog(entries: [data7, data9])
+        XCTAssertThrowsError(try mismatchedSource.applySelectionManifest(
+            JSONEncoder().encode(wrongSource), catalogData: catalogData))
+        XCTAssertThrowsError(try mismatchedSource.resolve("script/title/start_off.png"))
+    }
+
     func testIdenticalAliasesResolveDeterministicallyWithoutMountPriority() throws {
         let text = Data("owned".utf8).sha256Hex
         let a = ScriptModuleReference(logicalPath: "work.s",sourceFile: "data7.pack/work.s",sourceSHA256: text)

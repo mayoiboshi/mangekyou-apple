@@ -254,6 +254,12 @@ public struct ScriptSourceVisit: Encodable, Sendable {
     public let status: EvidenceStatus = .inferred
 }
 
+/// A loaded script or include identity for bounded research diagnostics.
+public struct ScriptSourceSnapshot: Encodable, Sendable, Hashable {
+    public let sourceFile: String
+    public let sourceSHA256: String
+}
+
 public struct ScriptSourceCoverageEntry: Encodable, Sendable {
     public let location: ScriptLocation
     public let recordType: ScriptRecordKind
@@ -349,6 +355,8 @@ public struct ScriptMachineSummary: Encodable, Sendable {
     public let trace: [ScriptTrace]
     public let sourceVisits: [ScriptSourceVisit]?
     public let sourceVisitsTruncated: Bool?
+    public let loadedSourceFiles: [ScriptSourceSnapshot]?
+    public let loadedSourceFilesTruncated: Bool?
     public let sourceCoverage: ScriptSourceCoverage?
 }
 
@@ -862,6 +870,7 @@ public struct ScriptMachine: Sendable {
     }
     package var compactSavedReplay = false
     package var inspectSaveRestoreBoundary = true
+    package var listNameLocale: Locale?
     package var savedMotionUpdateThreshold: (@Sendable (ScriptLocation) -> Int32?)?
     package var savedReplayStepLimit = 512
     package var savedAutoWaitClicks = 0
@@ -3397,7 +3406,7 @@ public struct ScriptMachine: Sendable {
     private func prepareSavedExecution(
         _ staged: SavedExecutionCandidate, maximumSteps: Int, retainFullTrace: Bool
     ) throws -> ScriptMachine {
-        guard let restored = try Self.makeSavedExecutionMachine(
+        guard var restored = try Self.makeSavedExecutionMachine(
             program: staged.program, index: staged.index, storage: staged.storage,
             repository: staged.repository, wait: staged.wait, clickInitial: staged.clickInitial, stopLabel: staged.stopLabel,
             maximumSteps: maximumSteps, maximumFrames: maximumFrames, retainFullTrace: retainFullTrace,
@@ -3406,6 +3415,7 @@ public struct ScriptMachine: Sendable {
             imageLayerFlags: imageLayerFlags, imageLayerClockAdvance: imageLayerClockAdvance,
             saveTextureJPEGEncoder: saveTextureJPEGEncoder
         ) else { throw ResourceError.rejected("saved_execution_candidate_invalid") }
+        restored.listNameLocale = listNameLocale
         return restored
     }
 
@@ -3906,6 +3916,8 @@ public struct ScriptMachine: Sendable {
             saveTextureJPEGEncoder: saveTextureJPEGEncoder,
             retainFullTrace: retainFullTrace)
         task.storage.copyConfigurationValues(from: storage)
+        task.storage.directSoundChannelCount = storage.directSoundChannelCount
+        task.directSoundLockMilliseconds = directSoundLockMilliseconds
         // FUN_006bca4c initializes these names in each native script thread;
         // the regular load menu also references _SelectSaveFilename.
         for (name, value) in [("_selectsavefilename", "SelectSaveData.svd"),
@@ -3936,6 +3948,7 @@ public struct ScriptMachine: Sendable {
         task.saveHeaderTemplate = saveHeaderTemplate
         task.systemDataSaveTarget = systemDataSaveTarget
         task.inspectSaveRestoreBoundary = inspectSaveRestoreBoundary
+        task.listNameLocale = listNameLocale
         task.savedMotionUpdateThreshold = savedMotionUpdateThreshold
         task.researchVideoSaveProfiles = researchVideoSaveProfiles
         task.saveSources = saveSources
@@ -7526,6 +7539,8 @@ public struct ScriptMachine: Sendable {
             listSnapshots: storage.lists.keys.sorted().compactMap { storage.lists[$0]?.summary },trace: traces,
             sourceVisits: captureSourceVisits ? sourceVisits.values.sorted { $0.firstStep < $1.firstStep } : nil,
             sourceVisitsTruncated: captureSourceVisits ? sourceVisitsTruncated : nil,
+            loadedSourceFiles: captureSourceVisits ? repository?.loadedSourceSnapshots : nil,
+            loadedSourceFilesTruncated: captureSourceVisits ? repository?.loadedSourceSnapshotsTruncated : nil,
             sourceCoverage: coverageSourceFile.map { name in
                 ScriptSourceCoverage(sourceFile: name,
                     entries: sourceCoverage.values.sorted { $0.firstStep < $1.firstStep },
@@ -10311,7 +10326,7 @@ public struct ScriptMachine: Sendable {
                         if candidate.tables[handle] != nil {
                             try candidate.tables[handle]?.setValue(value, for: name)
                         } else {
-                            try candidate.lists[handle]?.setValue(value, for: name, at: record.location)
+                            try candidate.lists[handle]?.setValue(value, for: name, at: record.location, locale: listNameLocale)
                         }
                         try candidate.validate()
                         action = "table_value_write_candidate"
@@ -11134,7 +11149,7 @@ public struct ScriptMachine: Sendable {
                         let value = try ScriptExpression.parse(field(slot)).evaluate(read: { try candidate.read($0) },
                             write: { _,_ in throw ResourceError.rejected("mutating_list_split_operand") },
                             readIndexed: { try candidate.readIndexed($0,$1) })
-                        guard case .string(let text) = value, text.utf8.count <= 8192 else {
+                        guard case .string(let text) = value, text.utf8.count <= ScriptTextLimits.maximumValueBytes else {
                             throw ResourceError.rejected("list_split_requires_bounded_string")
                         }
                         return text
@@ -13925,7 +13940,7 @@ public struct ScriptMachine: Sendable {
                                 try candidate.results(string: found ?? defaultString,
                                     integer: found.flatMap(ScriptExpression.integerTextCache) ?? defaultInteger)
                             } else {
-                                let found = try candidate.lists[handle]!.value(for: string)
+                                let found = try candidate.lists[handle]!.value(for: string, locale: listNameLocale)
                                 try candidate.results(string: found ?? defaultString,
                                     integer: try found.map(ScriptStringList.integerCache) ?? defaultInteger)
                             }
@@ -14321,7 +14336,7 @@ public struct ScriptMachine: Sendable {
                                 parameters[slot] = integer
                                 strings[slot] = raw.hasPrefix("$") ? raw : String(integer)
                             case .string(let string):
-                                guard string.utf8.count <= 8192 else { throw ResourceError.rejected("call_string_parameter_limit") }
+                                guard string.utf8.count <= ScriptTextLimits.maximumValueBytes else { throw ResourceError.rejected("call_string_parameter_limit") }
                                 strings[slot] = string
                                 parameters[slot] = ScriptExpression.integerTextCache(string) ?? 0
                             case .object(let handle):
