@@ -158,7 +158,7 @@ package struct SaveEngineState: Encodable, Sendable {
         return result
     }
 
-    package init(state: Data, at start: Int) throws {
+    package init(state: Data, at start: Int, slotHeaderVersion: Int32 = 10) throws {
         decodedOffset = start
         (systemLockMask, systemCustomLockMask, releaseArgumentSpan, formCloseFilenameSpan, stringListCount, memoryCheckpointCountOffset, memoryCheckpointSpans, imotwtOffset, finalObjectOffset,
          finalObjectVersion, finalObjectTailVersion, tailStringSpans, nextDecodedOffset) = try state.withUnsafeBytes { bytes in
@@ -230,6 +230,14 @@ package struct SaveEngineState: Encodable, Sendable {
             let version = try integer()
             guard (1...3).contains(version) else { throw ResourceError.rejected("unsupported_final_object_version") }
             _ = try take(121)
+            if slotHeaderVersion == 11 {
+                // Fifth-game 0x6a6530 invokes 0x6a6204 before the first generator.
+                let settingsVersion = try integer()
+                guard (0...1).contains(settingsVersion) else {
+                    throw ResourceError.rejected("unsupported_final_object_settings_version")
+                }
+                if settingsVersion == 1 { _ = try take(164) }
+            }
             for _ in 0..<4 { try SaveImageGenerators.skip(bytes, take: take) }
             if version >= 2 { try SaveImageGenerators.skipGroup(bytes, take: take) }
             if version >= 3 { _ = try take(4) }

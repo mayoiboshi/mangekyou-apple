@@ -105,7 +105,16 @@ public struct ScriptDocument: Sendable {
                     let pieces = try Self.split(source, a+1..<b, grouping: kind == .command, line: line)
                     command = pieces.first?.value; fields = Array(pieces.dropFirst())
                 } else if kind == .include || kind == .label || kind == .sound {
-                    identifier = source.string((a + (kind == .include ? 3 : kind == .label ? 2 : 1))..<b)
+                    let identifierStart = a + (kind == .include ? 3 : kind == .label ? 2 : 1)
+                    var identifierEnd = b
+                    if kind == .label {
+                        // Inferred real-script candidate: horizontal line padding is not label identity.
+                        while identifierEnd > identifierStart,
+                              [9, 32].contains(units[identifierEnd - 1].value.value) {
+                            identifierEnd -= 1
+                        }
+                    }
+                    identifier = source.string(identifierStart..<identifierEnd)
                 }
                 semantic.append(make(kind, bytes: bytes, number: line, command: command, identifier: identifier, fields: fields))
                 guard semantic.count <= 200_000 else { throw ResourceError.rejected("script_record_limit") }

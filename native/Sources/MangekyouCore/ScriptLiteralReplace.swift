@@ -1,10 +1,14 @@
 import Foundation
 
+func supportsLiteralReplacementNeedle(_ needle: String) -> Bool {
+    !needle.isEmpty && needle.utf8.count <= 256 && needle.unicodeScalars.allSatisfy { scalar in
+        scalar.isASCII || (!scalar.properties.changesWhenUppercased && !scalar.properties.changesWhenLowercased)
+    }
+}
+
 /// Models ASCII folding and uncased literals in the original UTF-16 replacement.
 func scriptLiteralReplace(_ input: String, needle: String, replacement: String) throws -> String {
-    guard !needle.isEmpty, needle.utf8.count <= 256, needle.unicodeScalars.allSatisfy({ scalar in
-              scalar.isASCII || (!scalar.properties.changesWhenUppercased && !scalar.properties.changesWhenLowercased)
-          }),
+    guard supportsLiteralReplacementNeedle(needle),
           input.utf8.count <= 8192, replacement.utf8.count <= 8192 else {
         throw ResourceError.rejected("literal_replace_outside_profile")
     }

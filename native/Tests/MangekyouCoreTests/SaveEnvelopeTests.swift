@@ -57,6 +57,28 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try timedLive.encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64)))
     }
 
+    func testV11SavedStopCallbackAcceptsBoundedIndentation() throws {
+        let source = Data("@@Start\n  \\stop,@@Callback\n  \\clk\n@@Callback\n\\ret\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "stop-v11-indent.s"))
+        let anchor = try XCTUnwrap(program.document.records.first { $0.kind == .label }?.location)
+        let stop = try XCTUnwrap(program.document.records.first { $0.command == "stop" })
+        let readerLine = "\\stop,@@Callback"
+        let reader = try SaveReaderCursor.encodeRecord(
+            relativeLine: Int32(stop.location.lineNumber - anchor.lineNumber),
+            utf16Position: Int32(readerLine.utf16.count), replaceEnableByte: 0,
+            opaqueFields: Data(repeating: 0, count: 64), lineBuffer: readerLine,
+            scriptPath: "stop-v11-indent.s", label: "Start", textPrefix: "", emptyLineText: "",
+            replacements: [])
+        let thread = try SaveReaderCursor.encodeThread(routines: [], reader: reader)
+        let cursor = try SaveReaderCursor(threadState: thread)
+        let position = try program.sourcePosition(for: cursor, anchor: anchor, slotHeaderVersion: 11)
+
+        try program.validateSavedStop(position, label: "@@Callback")
+        XCTAssertEqual(position.lineNumber, stop.location.lineNumber)
+        XCTAssertEqual(position.byteLength, 0)
+        XCTAssertEqual(position.byteOffset, stop.location.byteOffset + stop.location.byteLength)
+    }
+
     func testTimedStopSaveFindsCommandAcrossTrailingLayoutSpans() throws {
         let source = Data("@@Start\n\\scp,sys\n\\stop,@@Callback\n\n\n@@Callback\n\\play\n\\ret\n".utf8)
         let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "stop-layout-save.s"))
@@ -246,6 +268,24 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertTrue(restoredText.apEnabled)
         XCTAssertEqual(restoredText.committedOutput, [.text("選ぶ")])
         XCTAssertEqual(restoredText.primaryTextWriteCandidate()?.displayed, "選ぶ")
+    }
+
+    func testV11ButtonTextDuplicateCandidateRequiresExactFullBufferCopy() {
+        let primaryBytes = Data([UInt8(ascii: "A"), 0])
+        let primary = SaveReaderCursor.Reference(decodedOffset: 20, length: primaryBytes.count,
+                                                sha256: primaryBytes.sha256Hex)
+        let duplicate = SaveReaderCursor.Reference(decodedOffset: 24, length: primaryBytes.count,
+                                                   sha256: primaryBytes.sha256Hex)
+        XCTAssertTrue(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                  cursor: 1, slotHeaderVersion: 11))
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                   cursor: 0, slotHeaderVersion: 11))
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                   cursor: 1, slotHeaderVersion: 10))
+        let different = SaveReaderCursor.Reference(decodedOffset: 24, length: primaryBytes.count,
+            sha256: Data([0, 0]).sha256Hex)
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: different,
+                                                                   cursor: 1, slotHeaderVersion: 11))
     }
 
     func testResearchVideoSaveRequiresExactProfileAndCurrentClock() throws {

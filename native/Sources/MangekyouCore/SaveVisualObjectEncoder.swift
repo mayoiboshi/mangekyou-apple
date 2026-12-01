@@ -634,9 +634,11 @@ package enum SaveVisualObjectEncoder {
         imageFixed[0x9f9] = (resource != nil || !imageLocations.isEmpty) ? 1 : 0
         imageFixed[0x9fa] = storage.enabledButtons.contains(handle) ? 1 : 0
 
-        let opaqueText = storage.unknownSavedButtonText.contains(handle) ? storage.savedButtonTextOpaque[handle] : nil
+        let retainedOpaqueText = storage.savedButtonTextOpaque[handle]
+        let opaqueText = retainedOpaqueText != nil && !storage.dirtySavedButtonText.contains(handle)
+            ? retainedOpaqueText : nil
         if storage.unknownSavedButtonText.contains(handle) {
-            guard !storage.enabledButtons.contains(handle), !storage.dirtySavedButtonText.contains(handle),
+            guard !storage.enabledButtons.contains(handle),
                   let opaqueText, opaqueText.fixedRecord.count == 189, opaqueText.strings.count == 5 else {
                 throw ResourceError.rejected("saved_button_text_unverified")
             }

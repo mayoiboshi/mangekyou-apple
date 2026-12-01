@@ -57,6 +57,21 @@ public indirect enum ScriptExpression: Sendable {
         return value
     }
 
+    static func parseCallArgument(_ text: String) throws -> Self {
+        let expression = try parse(text)
+        guard case .literal(let raw) = expression, raw == text,
+              raw.utf8.contains(where: { !(48...57).contains($0) }),
+              raw.range(of: #"\A[0-9]+[A-Za-z_][A-Za-z0-9_]*\z"#,
+                        options: .regularExpression) != nil else { return expression }
+        do {
+            _ = try integerLiteral(raw)
+            return expression
+        } catch ResourceError.rejected("invalid_integer_digits_or_range") {
+            // The call dispatcher retains direct route tokens such as 04a in ParamStr.
+            return .string(raw)
+        }
+    }
+
     private func validate(root: Bool, depth: Int) throws {
         guard depth <= 64 else { throw ResourceError.rejected("expression_tree_depth_limit") }
         switch self {

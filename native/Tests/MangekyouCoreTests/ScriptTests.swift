@@ -70,6 +70,28 @@ final class ScriptTests: XCTestCase {
             pattern: ".*", with: "$0"))
     }
 
+    func testBmatUsesInputThenBoundedAsciiDigitPattern() throws {
+        let matched = try run(#"""
+        \bmat,"SaveData13.svd","[0-9]+"
+        """#)
+        XCTAssertNil(matched.stopReason)
+        XCTAssertEqual(try matched.value(named: "ResultInt"), .integer(1))
+        XCTAssertNil(matched.regexMatchPatternDiagnostic)
+
+        let multiple = try run(#"""
+        \bmat,"SaveData13-copy2.svd","/[0-9]+/"
+        """#)
+        XCTAssertNil(multiple.stopReason)
+        XCTAssertEqual(try multiple.value(named: "ResultInt"), .integer(2))
+
+        let unsupported = try run(#"""
+        \bmat,"SaveData13.svd",".*"
+        """#)
+        XCTAssertEqual(unsupported.stopReason, "regex_match_pattern_outside_profile")
+        XCTAssertEqual(unsupported.regexMatchPatternDiagnostic?.utf8Length, 2)
+        XCTAssertEqual(unsupported.regexMatchPatternDiagnostic?.status, .notTested)
+    }
+
     func testZencUsesFixedAsciiKanaAndDakutenMappings() throws {
         XCTAssertEqual(try ScriptCharacterConversion.zenc(""), "")
         XCTAssertEqual(try ScriptCharacterConversion.zenc("A z"), "Ａ　ｚ")
@@ -405,7 +427,7 @@ final class ScriptTests: XCTestCase {
         XCTAssertNotEqual(snapshot("file", filter: composed), snapshot("file", filter: decomposed))
     }
 
-    func testPositiveLineAdvanceMovesEstimatedPenAndRejectsOtherForms() throws {
+    func testMessageLineAdvancePreservesPositiveAndNormalizesZero() throws {
         let output = try ScriptStorage.MessageObject.parseOutput("[n,6]text")
         guard output.count == 2, case .directive("n", let operands) = output[0], case .text("text") = output[1] else {
             return XCTFail("Expected the unrendered directive and text to be preserved")
@@ -415,7 +437,8 @@ final class ScriptTests: XCTestCase {
         message.committedOutput = try ScriptStorage.MessageObject.parseOutput("A[n,6]B")
         XCTAssertEqual(message.headlessTextPosition, [12, 6])
         XCTAssertThrowsError(try ScriptStorage.MessageObject.parseOutput("[n,-1]"))
-        XCTAssertThrowsError(try ScriptStorage.MessageObject.parseOutput("[n,0]"))
+        XCTAssertEqual(try ScriptStorage.MessageObject.parseOutput("[n,0]"),
+                       [.directive(name: "n", operands: [])])
     }
 
     func testZeroOffsetPositionDirectiveFromConfigPreview() throws {
@@ -600,6 +623,94 @@ final class ScriptTests: XCTestCase {
         XCTAssertThrowsError(try repository.readResource("image.png"))
     }
 
+    func testStopCallbackReturnsIndexForEnabledInputImage() throws {
+        let source = #"""
+        \gvar,img,SelectButton
+        \gvar,int,Selected,UserIndex
+        \scp,SelectButton
+        \in,$80
+        \ui,1
+        \e
+        \stop,@@!OnStop
+        \wait,1
+        \jmp,@@!Done
+        @@!OnStop
+        \scp,inp
+        \gbc
+        \cal,Selected=ResultBtnInt[0]
+        \scp,SelectButton
+        \?ui
+        \cal,UserIndex=ResultInt[0]
+        \play
+        \ret
+        @@!Done
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        let input = try XCTUnwrap(machine.stopCallbackImageInputs.first)
+        XCTAssertEqual(input.value.array, "selectbutton")
+        XCTAssertEqual(input.value.index, 0)
+
+        try machine.dispatchStopCallback(buttonIndex: input.value.index, buttonArray: input.value.array)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? machine.traces.suffix(6).map(\.action).joined(separator: ","))
+        XCTAssertEqual(try machine.value(named: "Selected"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "UserIndex"), .integer(1))
+    }
+
+    func testStopCallbackReturnsUserIndexForInputButton() throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/input-button-callback-tests/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let source = Data(#"""
+        \gvar,btn,SelectButton
+        \gvar,int,Selected
+        \scp,SelectButton
+        \l,"button.b"
+        \ui,1
+        \in,$80
+        \e
+        \stop,@@!OnStop
+        \wait,1
+        \jmp,@@!Done
+        @@!OnStop
+        \scp,inp
+        \gbc
+        \cal,Selected=ResultBtnInt[0]
+        \play
+        \ret
+        @@!Done
+        \ret
+        """#.utf8)
+        let button = Data("button-resource".utf8)
+        let rootFile = directory.appendingPathComponent("root.s")
+        try source.write(to: rootFile)
+        try button.write(to: directory.appendingPathComponent("button.b"))
+        let catalog = try ScriptModuleCatalog(entries: [
+            ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: source.sha256Hex),
+            ScriptModuleReference(logicalPath: "button.b", sourceFile: "button.b", sourceSHA256: button.sha256Hex)
+        ])
+        let repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
+        var machine = try ScriptMachine(program: ScriptProgram(ScriptDocument(data: source, relativePath: "root.s")),
+                                        allowExperimental: true, repository: repository,
+                                        imageLoader: { _ in (16, 16, 1) })
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent, machine.stopReason ?? "missing stop")
+        let input = try XCTUnwrap(machine.stopCallbackUserInputButtons.first)
+        XCTAssertEqual(input.value.array, "selectbutton")
+        XCTAssertEqual(input.value.index, 0)
+
+        try machine.dispatchStopCallback(buttonIndex: input.value.index, buttonArray: input.value.array)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "input button callback did not resume")
+        XCTAssertEqual(try machine.value(named: "Selected"), .integer(1))
+    }
+
     func testUnchangedPlacementRequestPreservesActiveTransition() {
         let transform = ScriptStorage.ImageTransform(depth: 0, scale: [100, 100, 100], rotation: [0, 0, 0], loop: 0)
         let changed = ScriptStorage.ImageTransform(depth: 0, scale: [101, 100, 100], rotation: [0, 0, 0], loop: 0)
@@ -610,6 +721,89 @@ final class ScriptTests: XCTestCase {
         XCTAssertFalse(transition.matchesUnchangedRequest(destination: [0, 3, 140], duration: 251, transform: transform))
         XCTAssertFalse(transition.matchesUnchangedRequest(destination: [0, 3, 140], duration: 250, transform: changed))
         XCTAssertEqual(transition.elapsed, 7)
+    }
+
+    func testLocalMessageCanBeCreatedAgainAfterReturning() throws {
+        let machine = try run(#"""
+        \var,int,i
+        \for,i=0,i<130,i++
+        \sub,@@Temporary
+        \end
+        \jmp,@@Done
+        @@Temporary
+        \var,msg,Temporary
+        \scp,Temporary
+        \e
+        \i
+        \ret
+        @@Done
+        """#, maximumSteps: 3000)
+        XCTAssertEqual(machine.phase, .finished, machine.stopReason ?? "")
+        XCTAssertFalse(machine.hasVisibleMessageSurface)
+        XCTAssertEqual(machine.traces.filter { $0.action == "message_initialize_candidate" }.count, 130)
+    }
+
+    func testIndexedIntegerResultDefaultsToZeroAfterStringOnlyResult() throws {
+        let machine = try run(#"""
+        \var,int,Before,After
+        \len,"owned"
+        \cal,Before=ResultInt[0]
+        \trim," owned "
+        \cal,After=ResultInt[15]
+        """#)
+        XCTAssertEqual(machine.phase, .finished, machine.stopReason ?? "")
+        XCTAssertEqual(try machine.value(named: "Before"), .integer(5))
+        XCTAssertEqual(try machine.value(named: "After"), .integer(0))
+    }
+
+    func testTextInputWaitPublishesResultsOnlyAfterHostResponse() throws {
+        var machine = try run(#"""
+        \gvar,int,Accepted,NameLength
+        \gvar,str,Entered
+        \scp,dlgs
+        \t,"seed","","Prompt","OK"
+        \cal,Accepted=ResultInt[0],Entered=ResultStr[0]
+        \len,Entered
+        \cal,NameLength=ResultInt[0]
+        \t,"","","Second","Yes","Cancel"
+        """#)
+        XCTAssertEqual(machine.phase, .waitingForTextInput)
+        XCTAssertEqual(machine.textInputRequest?.initialText, "seed")
+        XCTAssertNil(machine.textInputRequest?.title)
+        XCTAssertThrowsError(try machine.supplyTextInput("", confirmed: false))
+        XCTAssertEqual(try machine.value(named: "Entered"), .string(""))
+        try machine.supplyTextInput("測😀", confirmed: true)
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "Accepted"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "Entered"), .string("測😀"))
+        XCTAssertEqual(try machine.value(named: "NameLength"), .integer(3))
+        XCTAssertEqual(machine.textInputRequest?.cancelLabel, "Cancel")
+        try machine.supplyTextInput("unedited", confirmed: false)
+        XCTAssertEqual(try machine.value(named: "ResultInt"), .integer(0))
+        XCTAssertEqual(try machine.value(named: "ResultStr"), .string("unedited"))
+        XCTAssertNil(machine.textInputRequest)
+    }
+
+    func testMessageSpeedOverrideIsPreservedThroughProjection() throws {
+        var machine = try run(#"""
+        \gvar,msg,Sample
+        \scp,Sample
+        \ts,0,0,240,80
+        \p,10,20,1
+        \e
+        \o,"[spd,0]A[spd]"
+        \n
+        \o,"B"
+        \if,1\then
+        \stop,@@!Resume
+        \end
+        @@!Resume
+        \ret
+        """#)
+        XCTAssertTrue(try machine.commitHeadlessMessageOutput(), machine.stopReason ?? machine.phase.rawValue)
+        let layer = try XCTUnwrap(machine.messageTextLayers.first)
+        XCTAssertEqual(layer.text, "A\nB")
+        XCTAssertEqual(layer.runs.map(\.speedOverride), [0, nil, nil])
     }
 
     func testImmediateMessagePlacementResetsPriorScale() throws {
@@ -750,6 +944,67 @@ final class ScriptTests: XCTestCase {
         var machine = try ScriptMachine(program: ScriptProgram(document(text)),allowExperimental: true,
             maximumSteps: maximumSteps,maximumFrames: maximumFrames)
         try machine.run(); return machine
+    }
+
+    func testMovieLineTagEvaluatesIndexedStringParameterInResourcePath() throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/owned-movie-line-tag-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let text = #"""
+        @@Root
+        \gvar,int,FileFound
+        \gvar,str,FilePath
+        \scp,rep
+        \a,"^movie","\sub,@@Play,"
+        ^movie,"movie\" + ParamStr[0] + ".ogv"
+        \jmp,@@Done
+        @@Play
+        \cal,FilePath=ParamStr[0]
+        \fexs,ParamStr[0]
+        \cal,FileFound=ResultInt[0]
+        \ret
+        @@Done
+        \wait,1
+        """#
+        let source = Data(text.utf8)
+        let sourceFile = "owned/scene.s"
+        let sourceURL = directory.appendingPathComponent(sourceFile)
+        try FileManager.default.createDirectory(at: sourceURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try source.write(to: sourceURL)
+        let document = try ScriptDocument(data: source, relativePath: sourceFile)
+        let lineTag = try XCTUnwrap(document.records.first(where: { $0.kind == .lineTag }))
+        let field = try XCTUnwrap(lineTag.fields.first)
+        let evaluatedPath = try ScriptExpression.parseCallArgument(field.raw).evaluate(
+            read: { _ in throw ResourceError.rejected("unexpected_scalar_read") },
+            write: { _,_ in throw ResourceError.rejected("unexpected_scalar_write") },
+            readIndexed: { name, index in
+                guard asciiLower(name) == "paramstr", index == 0 else {
+                    throw ResourceError.rejected("unexpected_indexed_read")
+                }
+                return .string("episode")
+            })
+        XCTAssertEqual(evaluatedPath, .string("movie\\episode.ogv"), "line_tag_field=\(field.raw)")
+        let reference = ScriptModuleReference(logicalPath: "scenario/scene.s", sourceFile: sourceFile,
+                                              sourceSHA256: source.sha256Hex)
+        let catalog = try ScriptModuleCatalog(entries: [reference], indexedResourceNames: ["movie/episode.ogv"])
+        let repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
+        var machine = try ScriptMachine(program: ScriptProgram(document),
+            allowExperimental: true, entryLabel: "@@Root", entryArguments: [.string("episode")],
+            repository: repository)
+        try machine.run()
+        let actions = machine.traces.map(\.action)
+        XCTAssertTrue(actions.contains("line_tag_replacement_call_candidate"),
+                      "stop=\(machine.stopReason ?? "nil") failure=\(String(describing: machine.scriptStepFailure)) actions=\(actions.suffix(8))")
+        XCTAssertTrue(actions.contains("resource_exists_snapshot_candidate"),
+                      "stop=\(machine.stopReason ?? "nil") failure=\(String(describing: machine.scriptStepFailure)) actions=\(actions.suffix(8))")
+        let filePath = try machine.value(named: "FilePath")
+        let fileFound = try machine.value(named: "FileFound")
+        XCTAssertEqual(filePath.typeName, "string")
+        XCTAssertEqual(fileFound.integer, 1,
+            "path=\(filePath) stop=\(machine.stopReason ?? "nil") trace=\(machine.traces.suffix(8).map { ($0.action,$0.callDepth,$0.location.lineNumber) })")
     }
 
     func testMacExceptionBackupUsesLastSafeStopWaitWithoutThumbnail() throws {
@@ -1279,6 +1534,25 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(try machine.value(named: "Count"), .integer(2))
         XCTAssertThrowsError(try ScriptMachine(program: program, allowExperimental: true,
                                                entryArguments: [.integer(1)]))
+    }
+
+    func testSubPreservesPaddedDecimalArgumentInStringBank() throws {
+        let program = try ScriptProgram(document(#"""
+        \gvar,str,Text,ExpressionText,Route
+        \gvar,int,Number,RouteNumber
+        \sub,@@Capture,self,007,00+1,04a
+        \wait,1
+        @@Capture
+        \cal,Text=ParamStr[0],Number=ParamInt[0],ExpressionText=ParamStr[1],Route=ParamStr[2],RouteNumber=ParamInt[2]
+        \ret
+        """#))
+        var machine = try ScriptMachine(program: program, allowExperimental: true)
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "Text"), .string("007"))
+        XCTAssertEqual(try machine.value(named: "Number"), .integer(7))
+        XCTAssertEqual(try machine.value(named: "ExpressionText"), .string("1"))
+        XCTAssertEqual(try machine.value(named: "Route"), .string("04a"))
+        XCTAssertEqual(try machine.value(named: "RouteNumber"), .integer(0))
     }
 
     func testSoundCategoryGainPreservesIndependentMuteRule() throws {
@@ -2242,6 +2516,35 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(try research.value(named: "status"), .integer(1))
         XCTAssertTrue(research.traces.contains { $0.action == "label_read_status_context_candidate" })
     }
+    func testReplacementLockQueryReturnsEnableState() throws {
+        let machine = try run(#"""
+        @@Root
+        \gvar,int,Before,After
+        \gvar,str,LockedText,EnabledText,DeletedText
+        \scp,rep
+        \a,"＄名前＄","new"
+        \lk,511
+        \?lk
+        \cal,Before=ResultInt[0]
+        \?r,"＄名前＄"
+        \cal,LockedText=ResultStr[0]
+        \lk,0
+        \?lk
+        \cal,After=ResultInt[0]
+        \?r,"＄名前＄"
+        \cal,EnabledText=ResultStr[0]
+        \a,"＄名前＄",""
+        \?r,"before＄名前＄after"
+        \cal,DeletedText=ResultStr[0]
+        """#)
+        XCTAssertEqual(machine.phase, .finished, machine.stopReason ?? "")
+        XCTAssertEqual(try machine.value(named: "Before"), .integer(0))
+        XCTAssertEqual(try machine.value(named: "After"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "LockedText"), .string("＄名前＄"))
+        XCTAssertEqual(try machine.value(named: "EnabledText"), .string("new"))
+        XCTAssertEqual(try machine.value(named: "DeletedText"), .string("beforeafter"))
+    }
+
     func testPendingSentenceBlankPrefixAfterCommand() throws {
         let machine = try run(#"""
         @@Root
@@ -2550,6 +2853,24 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(machine.phase,.finished); XCTAssertEqual(try machine.value(named: "total"),.integer(12))
         XCTAssertEqual(try machine.value(named: "local"),.integer(42)); XCTAssertEqual(machine.summary.callDepth,1)
         XCTAssertTrue(machine.traces.contains { $0.action == "local_return" && $0.target != nil })
+    }
+    func testDirectCallPreservesUnboundBareIdentifierAsStringCandidate() throws {
+        let machine = try run(#"""
+        \gvar,str,Name
+        \sub,@@Capture,self,bg02
+        \jmp,@@Done
+        @@Capture
+        \cal,Name=ParamStr[0]
+        \ret
+        @@Done
+        \wait,1
+        """#)
+        let stopReason = machine.stopReason ?? "nil"
+        let unboundName = machine.summary.unboundScalarNameSHA256 ?? "nil"
+        let location = String(describing: machine.summary.currentLocation)
+        XCTAssertEqual(machine.phase, .waiting, "stopReason=\(stopReason) unbound=\(unboundName) location=\(location)")
+        XCTAssertEqual(try machine.value(named: "Name"), .string("bg02"))
+        XCTAssertTrue(machine.traces.contains { $0.action == "local_call_unbound_name_string_candidate" })
     }
     func testCalleeDoesNotInventCallerLocalInheritance() throws {
         let machine = try run("\\var,int,callerOnly\n\\sub,@@Work\n@@Work\n\\cal,callerOnly+1")

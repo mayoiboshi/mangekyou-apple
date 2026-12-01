@@ -25,6 +25,13 @@ enum SaveLayerClockWords {
 /// Scalar array records at a caller-verified CalVal or ValIdx array offset.
 /// Header bytes and the two serialized text fields retain their original order.
 package struct SaveVariableArrays {
+    // The fifth game's VMTs for these built-in objects share the objd v1
+    // read/write callbacks at 0x6b20a8 and 0x6b2118.
+    private static let version11BuiltinObjectTypes: Set<String> = [
+        "sys", "dat", "sdat", "snd", "dsnd", "eff", "csr", "scsr", "log",
+        "cam", "camex", "rep", "path", "mdat", "tdat", "slog", "flog", "math", "cfg",
+        "misc", "inp", "skey", "clip", "dlgs", "reg", "ext", "twitter"
+    ]
     package struct Summary: Encodable, Sendable {
         let status: EvidenceStatus = .verified
         let decodedOffset: Int
@@ -219,7 +226,7 @@ package struct SaveVariableArrays {
         return (output, end)
     }
 
-    static func readCalVal(state: Data, at offset: Int) throws -> Self {
+    private static func readCalVal(state: Data, at offset: Int, inspectVersion11: Bool) throws -> Self {
         guard offset >= 0, offset <= state.count, state.count - offset >= 16 else {
             throw ResourceError.rejected("calval_prefix_missing")
         }
@@ -231,11 +238,16 @@ package struct SaveVariableArrays {
             Int32(littleEndian: $0.loadUnaligned(fromByteOffset: offset + 8, as: Int32.self))
         }
         guard version == 1 else { throw ResourceError.rejected("unsupported_calval_version") }
-        return try Self(state: state, decodedOffset: offset + 16)
+        return try Self(state: state, decodedOffset: offset + 16, inspectVersion11: inspectVersion11)
     }
 
-    package static func inspectCalVal(state: Data, at offset: Int) throws -> Summary {
-        try readCalVal(state: state, at: offset).summary(in: state, at: offset)
+    static func readCalVal(state: Data, at offset: Int, slotHeaderVersion: Int32 = 10) throws -> Self {
+        try readCalVal(state: state, at: offset, inspectVersion11: slotHeaderVersion == 11)
+    }
+
+    package static func inspectCalVal(state: Data, at offset: Int, slotHeaderVersion: Int32 = 10) throws -> Summary {
+        try readCalVal(state: state, at: offset, inspectVersion11: slotHeaderVersion == 11)
+            .summary(in: state, at: offset)
     }
 
     func summary(in state: Data, at offset: Int, visitIndexedGroup: ((Int, Int, Self) -> Void)? = nil) throws -> Summary {
@@ -280,6 +292,7 @@ package struct SaveVariableArrays {
         let imagePayload: ImagePayload?
         var timerPayload: TimerPayload? = nil
         var messagePayload: MessagePayload? = nil
+        var builtinBaseWord: Int32? = nil
     }
 
     struct TimerPayload: Encodable, Sendable {
@@ -573,6 +586,26 @@ package struct SaveVariableArrays {
 
     let records: [Record]
     let nextDecodedOffset: Int
+    private let inspectVersion11: Bool
+
+    func hasOwnedObjectReferences(_ record: Record) -> Bool {
+        guard case .objectText(let elements) = record.values else { return false }
+        if elements.allSatisfy({ $0.reference.isEmpty }) { return true }
+        guard inspectVersion11, record.header[record.header.startIndex + 13] == 0 else { return false }
+        let name = record.textFields[0]
+        return elements.enumerated().allSatisfy { index, element in
+            element.reference.utf8.elementsEqual("0_\(name),\(index)".utf8)
+        }
+    }
+
+    func isRedundantMessageBaseTexture(_ texture: ImagePayload.TextureSlot,
+                                       base: SaveReaderCursor.Reference?) -> Bool {
+        // The fifth-game reader reloads the base source separately and
+        // visits ordinary texture slots 0–31 at 0x5cf4e7–0x5cf50e.
+        guard inspectVersion11, texture.index == 32, texture.embeddedLength == 0,
+              let name = texture.name, let base else { return false }
+        return name.length == base.length && name.sha256 == base.sha256
+    }
 
     /// Replace only a message's primary buffer and its UTF-16 cursor. This is
     /// a bounded building block; it does not serialize the other message state.
@@ -1279,10 +1312,11 @@ package struct SaveVariableArrays {
         return result
     }
 
-    init(state: Data, decodedOffset: Int) throws {
+    init(state: Data, decodedOffset: Int, inspectVersion11: Bool = false) throws {
         guard (0...state.count).contains(decodedOffset) else {
             throw ResourceError.rejected("invalid_variable_array_bounds")
         }
+        self.inspectVersion11 = inspectVersion11
         var offset = decodedOffset
 
         func take(_ count: Int) throws -> Data.SubSequence {
@@ -1316,6 +1350,9 @@ package struct SaveVariableArrays {
             let header = try take(18)
             let kind = header[header.startIndex + 12]
             guard kind <= 3 else {
+                if inspectVersion11 {
+                    throw ResourceError.rejected("unsupported_save_variable_array_type:offset=\(start):kind=\(kind)")
+                }
                 throw ResourceError.rejected("unsupported_save_variable_array_type")
             }
             let textFields = [try string(), try string()]
@@ -1347,7 +1384,12 @@ package struct SaveVariableArrays {
                 let isButton = objectType == "btn" || objectType == "sbtn"
                 let isImage = objectType == "img" || objectType == "simg"
                 let isMessage = objectType == "msg"
-                guard length == 0 || !hasObjectPayload || objectType == "list" || objectType == "table" || isButton || isImage || isMessage || objectType == "timer" else {
+                let isVersion11Builtin = inspectVersion11 && Self.version11BuiltinObjectTypes.contains(objectType)
+                let isVersion11Pool = inspectVersion11 && objectType == "ppngpool"
+                guard length == 0 || !hasObjectPayload || objectType == "list" || objectType == "table" || isButton || isImage || isMessage || objectType == "timer" || isVersion11Builtin || isVersion11Pool else {
+                    if inspectVersion11 {
+                        throw ResourceError.rejected("object_callback_payload_unparsed:offset=\(start)")
+                    }
                     throw ResourceError.rejected("object_callback_payload_unparsed")
                 }
                 values = .objectText(try (0..<length).map { _ in
@@ -1355,6 +1397,16 @@ package struct SaveVariableArrays {
                     let payload: TextObjectPayload?
                     if hasObjectPayload {
                         let objectOffset = offset
+                        if isVersion11Builtin {
+                            // Fifth-game VMT callbacks 0x6b20a8 / 0x6b2118 read and
+                            // write the objd header and one opaque 32-bit field.
+                            guard try take(4).elementsEqual("objd".utf8), try integer() == 1 else {
+                                throw ResourceError.rejected("unsupported_saved_system_object_header")
+                            }
+                            let baseWord = try integer()
+                            return ObjectElement(reference: reference, payload: nil, buttonPayload: nil,
+                                                 imagePayload: nil, builtinBaseWord: baseWord)
+                        }
                         if objectType == "timer" {
                             // TImoObjectDataTimer.LoadFromStream (0x68f164) reads
                             // the objd wrapper, then TImoTimer.LoadFromStream (0x684948).
@@ -1630,6 +1682,28 @@ package struct SaveVariableArrays {
                                 }
                                 return start
                             }
+                            if inspectVersion11,
+                               fixed.withUnsafeBytes({ Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }) == 12 {
+                                // 0x69e0b8 calls the v12 message tail reader at 0x69b2ec.
+                                guard try integer() == 1 else {
+                                    throw ResourceError.rejected("unsupported_saved_message_tail_version")
+                                }
+                                _ = try take(16)
+                                let rows = Int(try integer())
+                                guard (0...min(65_536, remainingValues, (state.count - offset) / 20)).contains(rows) else {
+                                    throw ResourceError.rejected("invalid_saved_message_tail_row_count")
+                                }
+                                _ = try take(rows * 20)
+                                let entries = Int(try integer())
+                                guard (0...min(65_536, remainingValues - rows, (state.count - offset) / 6)).contains(entries) else {
+                                    throw ResourceError.rejected("invalid_saved_message_tail_entry_count")
+                                }
+                                remainingValues -= rows + entries
+                                for _ in 0..<entries {
+                                    _ = try string()
+                                    _ = try integer()
+                                }
+                            }
                             if isMessage {
                                 guard let imageLayerTiming, let imageLayerAuxiliaryFlagsReference else {
                                     throw ResourceError.rejected("missing_saved_message_layer_state")
@@ -1706,6 +1780,8 @@ package struct SaveVariableArrays {
                             throw ResourceError.rejected("invalid_saved_text_object_line_count")
                         }
                         remainingValues -= max(0, lines)
+                        // The fifth game's ppngpool also reads a UTF-16 name list
+                        // (0x6b6074 via 0x4e518c). Preserve it for restoration.
                         payload = TextObjectPayload(decodedOffset: objectOffset, baseField: baseField,
                             declaredLineCount: lines,
                             lines: try (0..<max(0, lines)).map { _ in try string() })

@@ -431,8 +431,14 @@ extension SaveReaderCursor {
 
     /// Maps a cursor only when its saved buffer matches the original line exactly.
     public func resolveSourcePosition(anchor: ScriptLocation, source: ScriptSource) throws -> ScriptLocation {
+        try resolveSourcePosition(anchor: anchor, source: source, slotHeaderVersion: 10)
+    }
+
+    package func resolveSourcePosition(anchor: ScriptLocation, source: ScriptSource,
+                                       slotHeaderVersion: Int32) throws -> ScriptLocation {
         try Self.resolvePosition(anchor: anchor, source: source, relativeLine: relativeLine,
-                                 utf16Position: utf16Position, lineBuffer: lineBuffer)
+                                 utf16Position: utf16Position, lineBuffer: lineBuffer,
+                                 acceptsIndentedSource: slotHeaderVersion == 11)
     }
 
     /// Project a known script location into the reader's line and UTF-16 units.
@@ -462,7 +468,7 @@ extension SaveReaderCursor {
 
     private static func resolvePosition(anchor: ScriptLocation, source: ScriptSource,
                                         relativeLine: Int32, utf16Position: Int32,
-                                        lineBuffer: Reference?) throws -> ScriptLocation {
+                                        lineBuffer: Reference?, acceptsIndentedSource: Bool = false) throws -> ScriptLocation {
         guard anchor.sourceFile.utf8.elementsEqual(source.relativePath.utf8),
               anchor.sourceSHA256 == source.sha256 else {
             throw ResourceError.rejected("save_reader_source_mismatch")
@@ -475,11 +481,22 @@ extension SaveReaderCursor {
         let scalars = source.scalars
         var index = range.lowerBound
         let end = range.upperBound
-        let lineText = source.string(index..<end)
         if let lineBuffer {
-            guard let encoded = lineText.data(using: .utf16LittleEndian),
-                  encoded.count == lineBuffer.length, encoded.sha256Hex == lineBuffer.sha256 else {
-                throw ResourceError.rejected("save_reader_line_buffer_differs")
+            func matchesBuffer(from start: Int) -> Bool {
+                guard let encoded = source.string(start..<end).data(using: .utf16LittleEndian) else { return false }
+                return encoded.count == lineBuffer.length && encoded.sha256Hex == lineBuffer.sha256
+            }
+            if !matchesBuffer(from: index) {
+                guard acceptsIndentedSource else {
+                    throw ResourceError.rejected("save_reader_line_buffer_differs")
+                }
+                // The fifth-game saved reader omits leading indentation on observed lines.
+                while index < end, scalars[index].value == " " || scalars[index].value == "\t" {
+                    index += 1
+                }
+                guard index > range.lowerBound, matchesBuffer(from: index) else {
+                    throw ResourceError.rejected("save_reader_line_buffer_differs")
+                }
             }
         }
         var position = Int(utf16Position)
@@ -527,7 +544,7 @@ extension SaveReaderCursor {
 
     static func routineReturnPosition(_ block: ControlBlock, in state: Data,
                                       repository: inout ScriptRepository,
-                                      emptyLineText: String? = nil) throws
+                                      emptyLineText: String? = nil, slotHeaderVersion: Int32 = 10) throws
         -> (position: ScriptLocation, instruction: Int?, program: ScriptProgram,
             anchor: ScriptLocation, status: EvidenceStatus, resolution: String) {
         let path = try block.stringReferences[0].utf16Text(in: state)
@@ -578,8 +595,19 @@ extension SaveReaderCursor {
                 }
             }
         }
-        let position = try resolvePosition(anchor: resolved.location, source: source,
-            relativeLine: block.rawValueAt38, utf16Position: block.rawValueAt3C, lineBuffer: nil)
+        let position: ScriptLocation
+        do {
+            position = try resolvePosition(anchor: resolved.location, source: source,
+                relativeLine: block.rawValueAt38, utf16Position: block.rawValueAt3C, lineBuffer: nil)
+        } catch ResourceError.rejected("save_reader_cursor_beyond_line") where slotHeaderVersion == 11 {
+            let fields = lineTagExpansions[Data("^select".utf8)]
+            guard let index = try fifthSelectionReturnIndex(block, state: state, reader: savedReader,
+                caller: resolved.program, anchor: resolved.location, fields: fields, repository: &repository) else {
+                throw ResourceError.rejected("save_reader_cursor_beyond_line")
+            }
+            return (records[index].location, index, resolved.program, resolved.location, .inferred,
+                    "inferred_v11_saved_selection_successor")
+        }
         if let instruction = try? resolved.program.saveCommandIndex(position) {
             return (position, instruction, resolved.program, resolved.location,
                     .verified, "unique_pinned_source_command_boundary")
@@ -629,6 +657,57 @@ extension SaveReaderCursor {
                 isLineTag ? "inferred_adjacent_line_tag_successor" : "unique_adjacent_sub_successor")
     }
 
+    /// The v11 selection frame stores the expanded call column. Require the
+    /// saved arguments to match before mapping the caller's source candidate.
+    private static func fifthSelectionReturnIndex(_ block: ControlBlock, state: Data,
+                                                   reader: SaveReaderCursor, caller: ScriptProgram,
+                                                   anchor: ScriptLocation, fields: [String]?,
+                                                   repository: inout ScriptRepository) throws -> Int? {
+        let callback = "@@!Avg_SelectExcute"
+        guard block.rawState == 1, reader.routines.count == 2,
+              fields == ["\\sub", callback, ""], let callbackIndex = try? caller.label(callback) else {
+            return nil
+        }
+        let active = try reader.resolveLabel(in: state, repository: &repository)
+        let records = caller.document.records
+        guard records[callbackIndex].location == active.location else { return nil }
+        let choiceLine = anchor.lineNumber + Int(block.rawValueAt38) - 4
+        let choices = records.indices.dropLast(2).filter { index in
+            let record = records[index]
+            let next = records[index + 2]
+            return record.kind == .lineTag && record.command.map(asciiLower) == "select" &&
+                record.location.sourceFile == anchor.sourceFile && record.location.sourceSHA256 == anchor.sourceSHA256 &&
+                record.location.lineNumber == choiceLine && record.fields.count == 2 &&
+                record.fields.allSatisfy { $0.key == nil } && records[index + 1].kind == .layout &&
+                next.kind == .lineTag && next.command.map(asciiLower) == "selectlabel" &&
+                next.location.sourceFile == anchor.sourceFile && next.location.lineNumber == choiceLine + 1
+        }
+        guard choices.count == 1 else { return nil }
+        let index = choices[0]
+        let arguments = records[index].fields
+        let column = ("\\sub," + callback + ",").utf16.count +
+            arguments.reduce(0) { $0 + 1 + $1.raw.utf16.count }
+        guard column == Int(block.rawValueAt3C) else { return nil }
+        let offset = try SaveStatePrefix(state: state, after: reader).locateCalVal(in: state)
+        let arrays = try SaveVariableArrays.readCalVal(state: state, at: offset, slotHeaderVersion: 11)
+        var savedCount: Int32?
+        var savedStrings: [String]?
+        let summary = try arrays.summary(in: state, at: offset) { slot, _, group in
+            guard slot == 1 else { return }
+            for record in group.records {
+                switch (asciiLower(record.textFields[0]), record.values) {
+                case ("paramcount", .integers(let values)) where values.count == 1: savedCount = values[0]
+                case ("paramstr", .strings(let values)) where values.count == 16: savedStrings = values
+                default: break
+                }
+            }
+        }
+        guard summary.indexed.status == .verified, summary.indexed.groupCount == 2,
+              savedCount == Int32(arguments.count), let savedStrings,
+              zip(savedStrings, arguments).allSatisfy({ $0.utf8.elementsEqual($1.value.utf8) }) else { return nil }
+        return index + 1
+    }
+
     /// Resolve a saved label against the explicitly selected script catalog.
     public func resolveLabel(in state: Data, repository: inout ScriptRepository) throws -> (location: ScriptLocation, program: ScriptProgram) {
         let path = try scriptPath.utf16Text(in: state)
@@ -636,10 +715,11 @@ extension SaveReaderCursor {
         return try Self.resolveLabel(path: path, name: name, repository: &repository)
     }
 
-    func resolveResumeInstruction(in state: Data, repository: inout ScriptRepository) throws
+    func resolveResumeInstruction(in state: Data, repository: inout ScriptRepository, slotHeaderVersion: Int32 = 10) throws
         -> (location: ScriptLocation, program: ScriptProgram, index: Int) {
         let resolved = try resolveLabel(in: state, repository: &repository)
-        let position = try resolved.program.sourcePosition(for: self, anchor: resolved.location)
+        let position = try resolved.program.sourcePosition(for: self, anchor: resolved.location,
+                                                           slotHeaderVersion: slotHeaderVersion)
         let index = try resolved.program.savedResumeIndex(position, reader: self)
         return (resolved.location, resolved.program, index)
     }
@@ -674,13 +754,18 @@ extension SaveReaderCursor.Reference {
 
 extension ScriptProgram {
     public func sourcePosition(for cursor: SaveReaderCursor, anchor: ScriptLocation) throws -> ScriptLocation {
+        try sourcePosition(for: cursor, anchor: anchor, slotHeaderVersion: 10)
+    }
+
+    package func sourcePosition(for cursor: SaveReaderCursor, anchor: ScriptLocation,
+                                slotHeaderVersion: Int32) throws -> ScriptLocation {
         guard document.records.contains(where: { $0.kind == .label && $0.location == anchor }) else {
             throw ResourceError.rejected("save_reader_anchor_not_label")
         }
         guard let source = sources[Data(anchor.sourceFile.utf8)] else {
             throw ResourceError.rejected("save_reader_source_unavailable")
         }
-        return try cursor.resolveSourcePosition(anchor: anchor, source: source)
+        return try cursor.resolveSourcePosition(anchor: anchor, source: source, slotHeaderVersion: slotHeaderVersion)
     }
 
     public func commandAtSavePosition(_ position: ScriptLocation) throws -> ScriptLocation {

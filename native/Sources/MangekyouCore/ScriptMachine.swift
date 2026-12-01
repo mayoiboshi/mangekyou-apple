@@ -319,7 +319,7 @@ package struct ResearchPlacementConflict: Encodable, Sendable {
 }
 
 public enum ScriptMachinePhase: String, Encodable, Sendable {
-    case ready, waiting, waitingForEvent, waitingForFrame, waitingForMedia, waitingForSoundPosition, waitingForSoundSeek, waitingForSoundSwap, waitingForSoundFilter, waitingForSystemTask, waitingForScreenCapture, waitingForPrimarySave, finished, stopped
+    case ready, waiting, waitingForEvent, waitingForFrame, waitingForMedia, waitingForSoundPosition, waitingForSoundSeek, waitingForSoundSwap, waitingForSoundFilter, waitingForSystemTask, waitingForScreenCapture, waitingForPrimarySave, waitingForTextInput, finished, stopped
 }
 
 public struct ScriptMachineSummary: Encodable, Sendable {
@@ -385,6 +385,25 @@ public struct ScriptMachine: Sendable {
         public let array: String
         public let index: Int32
     }
+    public struct RegexMatchPatternDiagnostic: Encodable, Sendable {
+        public let location: ScriptLocation
+        public let patternSHA256: String
+        public let utf8Length: Int
+        public let asciiOnly: Bool
+        public let slashDelimited: Bool
+        public let hasAsciiDigitClass: Bool
+        public let hasNegatedAsciiDigitClass: Bool
+        public let hasDigitEscape: Bool
+        public let hasGroup: Bool
+        public let hasAlternation: Bool
+        public let hasStartAnchor: Bool
+        public let hasEndAnchor: Bool
+        public let hasPlusQuantifier: Bool
+        public let hasStarQuantifier: Bool
+        public let hasQuestionQuantifier: Bool
+        public let hasBoundedQuantifier: Bool
+        public let status: EvidenceStatus = .notTested
+    }
     package struct ScriptStepFailure: Sendable {
         package let location: ScriptLocation
         package let programSourceFile: String
@@ -412,6 +431,7 @@ public struct ScriptMachine: Sendable {
     package private(set) var researchUnreadLabelQueriesTruncated = false
     package var allowLabelProgressCandidate = false
     package var allowResearchSkipFrameCandidate = false
+    package var useFifthTitlePlacementSampling = false
     package private(set) var researchSkipFrameSamples = 0
     package private(set) var researchPlacementConflict: ResearchPlacementConflict?
     package var allowResearchSkipTimeCandidate = false
@@ -481,6 +501,7 @@ public struct ScriptMachine: Sendable {
     private var sourceCoverageTruncated = false
     public private(set) var lastResult: ScriptValue?
     public private(set) var stopReason: String?
+    public private(set) var regexMatchPatternDiagnostic: RegexMatchPatternDiagnostic?
     public private(set) var retryableResourceIssue: ResourceError?
     package private(set) var unboundScalarNameSHA256: String?
     public private(set) var pc: Int
@@ -1048,6 +1069,7 @@ public struct ScriptMachine: Sendable {
             let resource: NestedDisplayResourceCheck
         }
         var savedButtonImageChecks: [SavedButtonImageCheck]? = nil
+        var savedButtonTextCandidateChecks: [ScriptStorage.SavedButtonTextCandidateCheck]? = nil
         var savedImageResourceChecks: [SavedButtonImageCheck]? = nil
         var savedMessageResourceChecks: [SavedButtonImageCheck]? = nil
         struct SavedMessageTextCheck: Encodable, Sendable {
@@ -1090,6 +1112,9 @@ public struct ScriptMachine: Sendable {
         var embeddedImageChecks: [EmbeddedImageCheck]? = nil
         var displaySurfaceChecks: [EmbeddedImageCheck]? = nil
         var statePrefix: SaveStatePrefix?
+        var stagedSearchPathCount: Int? = nil
+        var stagedEmptyImagePool: Bool? = nil
+        var globalImagePoolIssue: String? = nil
         var directSoundResources: [SaveStatePrefix.SoundResourceMatch]?
         var streamedSoundResources: [SaveStatePrefix.SoundResourceMatch]?
         var variableArrays: SaveVariableArrays.Summary?
@@ -1115,6 +1140,29 @@ public struct ScriptMachine: Sendable {
         var stagedGlobalObjectAliasCount: Int? = nil
         var globalObjectAliasIssue: String? = nil
         var unstagedGlobalObjectArrayCount: Int? = nil
+        var verifiedBuiltinObjectIdentityCount: Int? = nil
+        var inferredBuiltinObjectIdentityCount: Int? = nil
+        var savedBuiltinIdentityChecks: [ScriptStorage.SavedBuiltinIdentityCheck]? = nil
+        var experimentalV11OpaqueIdentityCandidate: EvidenceStatus? = nil
+        struct CandidateReadiness: Encodable, Sendable {
+            let eligible: Bool
+            let blockers: [String]
+            let activeRoutineState: UInt8?
+            let activeRoutineWaitTime: Int32?
+            let activeRoutineSkipTime: Int32?
+            let activeRoutineChannel: Int32?
+            let activeRoutineJumpLabelLength: Int?
+            let activeRoutineEventNameLength: Int?
+            let activeRoutineEventLabelLength: Int?
+            let activeRoutineEventLabelSHA256: String?
+            let savedWaitAvailable: Bool
+            let savedStopLabelFieldsMatch: Bool
+            let savedStopLabelAvailable: Bool
+            let savedStopLabelIssue: String?
+            let savedReturnCount: Int
+            let expectedReturnCount: Int
+        }
+        var candidateReadiness: CandidateReadiness? = nil
         var stagedGlobalButtonIdentityArrayCount: Int? = nil
         var globalButtonIdentityIssue: String? = nil
         var stagedGlobalImageIdentityArrayCount: Int? = nil
@@ -1156,7 +1204,7 @@ public struct ScriptMachine: Sendable {
     public private(set) var pendingModuleCandidates: [ScriptModuleReference] = []
     package static let maximumFullSavedReplaySteps = 262_144
     package static let maximumCompactSavedReplaySteps = 524_288
-    public static let maximumSupportedSteps = 96_000_000
+    public static let maximumSupportedSteps = 128_000_000
     private let maximumSteps: Int
     private let maximumFrames: Int
     public private(set) var clickWaitRemaining: Int32?
@@ -1919,8 +1967,10 @@ public struct ScriptMachine: Sendable {
         }
         if let sampled = sampledImageTransitionSettings(handle, motion) {
             return (
-                motion.sampleSavedAxis(from: placement[0], to: motion.destination[0], mode: sampled.mode, strength: sampled.strength),
-                motion.sampleSavedAxis(from: placement[1], to: motion.destination[1], mode: sampled.mode, strength: sampled.strength)
+                motion.sampleSavedAxis(from: placement[0], to: motion.destination[0], mode: sampled.mode, strength: sampled.strength,
+                                       fifthTitle: useFifthTitlePlacementSampling),
+                motion.sampleSavedAxis(from: placement[1], to: motion.destination[1], mode: sampled.mode, strength: sampled.strength,
+                                       fifthTitle: useFifthTitlePlacementSampling)
             )
         }
         guard sampleTitlePlacement || settings?.mode == 3 || motion.savedMode == 1 || motion.savedMode == 3 else {
@@ -1978,7 +2028,8 @@ public struct ScriptMachine: Sendable {
                 // 0x5adf03 copies only the immediate parent's evaluated Z.
                 if let motion, let sampled = sampledImageTransitionSettings(parent, motion) {
                     offset.priority = Int64(motion.sampleSavedAxis(from: placement[2], to: motion.destination[2],
-                                                                   mode: sampled.mode, strength: sampled.strength))
+                                                                   mode: sampled.mode, strength: sampled.strength,
+                                       fifthTitle: useFifthTitlePlacementSampling))
                 } else {
                     offset.priority = Int64(placement[2])
                 }
@@ -2028,11 +2079,13 @@ public struct ScriptMachine: Sendable {
             if let motion = storage.placementTransitions[handle], let target = motion.destinationTransform {
                 if let settings = sampledImageTransitionSettings(handle, motion) {
                     priority = motion.sampleSavedAxis(from: priority, to: motion.destination[2],
-                                                      mode: settings.mode, strength: settings.strength)
+                                                      mode: settings.mode, strength: settings.strength,
+                                                       fifthTitle: useFifthTitlePlacementSampling)
                     var sampled = SIMD2<Float>(repeating: 0)
                     for axis in 0..<2 {
                         let value = motion.sampleAxis(from: scale[axis], to: target.scale[axis],
-                                                      mode: settings.mode, strength: settings.strength)
+                                                      mode: settings.mode, strength: settings.strength,
+                                                       fifthTitle: useFifthTitlePlacementSampling)
                         sampled[axis] = value
                         if let exact = Int32(exactly: value) { scale[axis] = exact }
                         else { unresolvedScaleTransition = true }
@@ -2160,6 +2213,7 @@ public struct ScriptMachine: Sendable {
             public let fontName: String?
             public var estimatedTracking: Int32 = 0
             public var horizontalAdvance: Int32? = nil
+            public var speedOverride: Int32? = nil
         }
 
         public let id: UInt64
@@ -2256,16 +2310,18 @@ public struct ScriptMachine: Sendable {
             if !message.ignoredReturnWords.isEmpty { unhandledDirectives.insert("nsw") }
             if let length = message.kinsokuWordLength, length != 0 { unhandledDirectives.insert("kwl") }
             var estimatedTracking: Int32 = 0
+            var speedOverride: Int32?
             for operation in message.committedOutput {
                 switch operation {
                 case .text(let text):
-                    if !text.isEmpty { runs.append(.init(text: text, width: width, height: height, ruby: nil, colorARGB: colorARGB, fontName: currentFont, estimatedTracking: estimatedTracking)) }
+                    if !text.isEmpty { runs.append(.init(text: text, width: width, height: height, ruby: nil, colorARGB: colorARGB, fontName: currentFont, estimatedTracking: estimatedTracking, speedOverride: speedOverride)) }
                 case .ruby(let base, let annotation):
                     if !base.isEmpty {
                         let ruby = MessageTextLayer.Ruby(text: annotation, fontName: rubyFont,
                                                         width: rubyWidth, height: rubyHeight, colorARGB: rubyColor)
                         runs.append(.init(text: base, width: width, height: height, ruby: ruby,
-                                          colorARGB: colorARGB, fontName: currentFont, estimatedTracking: estimatedTracking))
+                                          colorARGB: colorARGB, fontName: currentFont, estimatedTracking: estimatedTracking,
+                                          speedOverride: speedOverride))
                     }
                 case .directive("n", let operands):
                     runs.append(.init(text: "\n", width: width, height: height, ruby: nil, colorARGB: colorARGB, fontName: currentFont))
@@ -2297,6 +2353,8 @@ public struct ScriptMachine: Sendable {
                     colorARGB = UInt32(bitPattern: color[0])
                 case .directive("p", let position) where position == [0, 0]:
                     break
+                case .directive("spd", let values) where values.count == 1:
+                    speedOverride = values[0] == -1 ? nil : values[0]
                 case .directive(let name, _):
                     unhandledDirectives.insert(name)
                 }
@@ -2422,6 +2480,55 @@ public struct ScriptMachine: Sendable {
             guard matches.count == 1, let button = matches.first else { return nil }
             if button.array == "sysbutton", button.index == 3, !allowsDialogueSkipAtCurrentWait { return nil }
             return button
+        }
+    }
+
+    public var stopCallbackUserInputButtons: [UInt64: StopCallbackButton] {
+        guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, stopCallback != nil else { return [:] }
+        var arrays = storage.system
+        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
+        if let locals = storage.frames.last?.locals {
+            arrays.merge(locals, uniquingKeysWith: { _, local in local })
+        }
+        var candidates: [UInt64: [StopCallbackButton]] = [:]
+        for (key, binding) in arrays {
+            guard let array = String(data: key, encoding: .utf8),
+                  array.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else { continue }
+            for (offset, value) in binding.elements.enumerated() {
+                guard let index = Int32(exactly: offset), case .object(let handle) = value,
+                      storage.buttons.contains(handle), storage.enabledButtons.contains(handle),
+                      storage.buttonIsKnownUnlocked(handle),
+                      storage.buttonUserIntegers[handle]?[0] != nil else { continue }
+                candidates[handle, default: []].append(.init(array: array, index: index))
+            }
+        }
+        return candidates.compactMapValues { matches in
+            guard matches.count == 1 else { return nil }
+            return matches.first
+        }
+    }
+
+    public var stopCallbackImageInputs: [UInt64: StopCallbackButton] {
+        guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, stopCallback != nil else { return [:] }
+        var arrays = storage.system
+        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
+        if let locals = storage.frames.last?.locals {
+            arrays.merge(locals, uniquingKeysWith: { _, local in local })
+        }
+        var candidates: [UInt64: [StopCallbackButton]] = [:]
+        for (key, binding) in arrays {
+            guard let array = String(data: key, encoding: .utf8),
+                  array.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else { continue }
+            for (offset, value) in binding.elements.enumerated() {
+                guard let index = Int32(exactly: offset), case .object(let handle) = value,
+                      let image = storage.images[handle], image.enabled,
+                      let inputMask = image.inputMask, inputMask != 0 else { continue }
+                candidates[handle, default: []].append(.init(array: array, index: index))
+            }
+        }
+        return candidates.compactMapValues { matches in
+            guard matches.count == 1 else { return nil }
+            return matches.first
         }
     }
 
@@ -3142,29 +3249,34 @@ public struct ScriptMachine: Sendable {
         if let buttonIndex {
             guard !buttonArray.isEmpty, buttonArray.utf8.count <= 64,
                   buttonArray.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }),
-                  case .object(let handle) = try storage.readIndexed(buttonArray,buttonIndex),
-                  storage.enabledButtons.contains(handle), storage.buttonIsKnownUnlocked(handle),
-                  !hostManagedWindowButtonHandles.contains(handle),
-                  let target = stopCallbackTarget(handle) else {
+                  case .object(let handle) = try storage.readIndexed(buttonArray,buttonIndex) else {
+                throw ResourceError.rejected("stop_button_not_selectable")
+            }
+            let target = stopCallbackTarget(handle)
+            let imageInput = storage.images[handle].map { $0.enabled && ($0.inputMask ?? 0) != 0 } ?? false
+            let inputButton = storage.buttons.contains(handle) && storage.enabledButtons.contains(handle) &&
+                storage.buttonIsKnownUnlocked(handle) && !hostManagedWindowButtonHandles.contains(handle) &&
+                (target != nil || storage.buttonUserIntegers[handle]?[0] != nil)
+            guard inputButton || imageInput else {
                 throw ResourceError.rejected("stop_button_not_selectable")
             }
             let array = asciiLower(buttonArray)
             if array == "sysbutton", buttonIndex == 3, !allowsDialogueSkipAtCurrentWait { return }
-            if array == "sysbutton", buttonIndex == 3, asciiLower(target) == "@@!avg_onsysbutton_skip" {
+            if array == "sysbutton", buttonIndex == 3, asciiLower(target ?? "") == "@@!avg_onsysbutton_skip" {
                 usesLiveDialogueSkipClock = true
                 allowResearchSkipFrameCandidate = true
                 allowResearchSkipTimeCandidate = true
                 storage.researchSystemSkip = false
             }
-            switch (array, buttonIndex, asciiLower(target)) {
+            switch (array, buttonIndex, asciiLower(target ?? "")) {
             case ("sysbutton", 8, "@@!config"): try beginSuspendedSystemTask("@@!Config"); return
             case ("uppermenu_button", 0, "@@!quit"): try beginSuspendedSystemTask("@@!Quit"); return
             case ("uppermenu_button", 1, "@@!reset"): try beginSuspendedSystemTask("@@!Reset"); return
             default: break
             }
             pendingButton = handle
-            if array == "sysbutton", asciiLower(target).hasPrefix("@@!avg_onsysbutton_") {
-                try dispatchWindowSystemButtonCallback(target)
+            if array == "sysbutton", asciiLower(target ?? "").hasPrefix("@@!avg_onsysbutton_") {
+                try dispatchWindowSystemButtonCallback(target ?? "")
                 return
             }
         }
@@ -3688,6 +3800,7 @@ public struct ScriptMachine: Sendable {
         restored.allowImageFileLogCandidate = allowImageFileLogCandidate
         restored.allowAudioFileLogCandidate = allowAudioFileLogCandidate
         restored.captureSourceVisits = captureSourceVisits
+        restored.useFifthTitlePlacementSampling = useFifthTitlePlacementSampling
         restored.coverageSourceFile = coverageSourceFile
         if preserveTemporaryCheckpoints {
             // The log-jump load keeps the temporary ring in the running interpreter.
@@ -3841,6 +3954,33 @@ public struct ScriptMachine: Sendable {
     }
     public private(set) var screenCaptureRequest: ScreenCaptureRequest?
 
+    public struct TextInputRequest: Sendable {
+        public let initialText: String
+        public let title: String?
+        public let prompt: String
+        public let confirmLabel: String
+        public let cancelLabel: String?
+    }
+
+    public private(set) var textInputRequest: TextInputRequest?
+
+    public mutating func supplyTextInput(_ text: String, confirmed: Bool) throws {
+        guard phase == .waitingForTextInput, let request = textInputRequest else {
+            throw ResourceError.rejected("text_input_not_pending")
+        }
+        guard confirmed || request.cancelLabel != nil, text.utf8.count <= 8192,
+              !text.contains(where: { $0.isNewline || $0 == "\0" }) else {
+            throw ResourceError.rejected("text_input_response_outside_profile")
+        }
+        var candidate = storage
+        candidate.clearResultBindings()
+        try candidate.resultInteger(confirmed ? 1 : 0)
+        try candidate.resultString(text)
+        storage = candidate
+        textInputRequest = nil
+        phase = .ready
+    }
+
     public func systemTaskCaptureScene(for task: ScriptMachine) throws -> ScriptMachine {
         guard phase == .waitingForSystemTask, let rollback = systemLoadRollback, rollback.id == task.systemLoadTaskID,
               let request = task.screenCaptureRequest else {
@@ -3918,6 +4058,7 @@ public struct ScriptMachine: Sendable {
         task.storage.copyConfigurationValues(from: storage)
         task.storage.directSoundChannelCount = storage.directSoundChannelCount
         task.directSoundLockMilliseconds = directSoundLockMilliseconds
+        task.storage.readOnlySystemBank = storage.readOnlySystemBank
         // FUN_006bca4c initializes these names in each native script thread;
         // the regular load menu also references _SelectSaveFilename.
         for (name, value) in [("_selectsavefilename", "SelectSaveData.svd"),
@@ -5129,11 +5270,17 @@ public struct ScriptMachine: Sendable {
     static func stageSavedFrameControls(program: ScriptProgram, index: Int, anchor: ScriptLocation,
                                         blocks: [SaveReaderCursor.ControlBlock], state: Data,
                                         repository: inout ScriptRepository?, storage: inout ScriptStorage,
-                                        frameIndex: Int) throws {
+                                        frameIndex: Int, slotHeaderVersion: Int32 = 10) throws {
         guard program.ancestors.indices.contains(index) else {
             throw ResourceError.rejected("saved_active_control_stack_shape")
         }
-        if blocks.isEmpty {
+        // Fifth-game slots can carry an empty root frame descriptor even
+        // when the pinned source position has no active control blocks.
+        let hasEmptyRoot = slotHeaderVersion == 11 && frameIndex == 0 &&
+            blocks.count == 1 && blocks[0].rawState == 1 &&
+            blocks[0].rawValueAt38 == 0 && blocks[0].rawValueAt3C == 0 &&
+            blocks[0].stringReferences.allSatisfy { $0.length == 0 }
+        if blocks.isEmpty || hasEmptyRoot {
             guard program.ancestors[index].isEmpty else {
                 throw ResourceError.rejected("saved_active_control_stack_shape")
             }
@@ -5348,7 +5495,7 @@ public struct ScriptMachine: Sendable {
             }
         } else {
             for (slot, raw) in arguments.enumerated() where !raw.isEmpty {
-                let expression = try ScriptExpression.parse(raw)
+                let expression = try ScriptExpression.parseCallArgument(raw)
                 switch expression {
                 case .literal, .string, .unary("-", .literal), .unary("+", .literal):
                     break
@@ -5375,7 +5522,7 @@ public struct ScriptMachine: Sendable {
         }
         let callerStorage = storage
         for (slot, raw) in objectArgumentExpressions.enumerated() where !raw.isEmpty {
-            let expression = try ScriptExpression.parse(raw)
+            let expression = try ScriptExpression.parseCallArgument(raw)
             guard let value = try? expression.evaluate(read: { try callerStorage.read($0) },
                 write: { _, _ in throw ResourceError.rejected("saved_call_argument_not_literal") },
                 readIndexed: { try callerStorage.readIndexed($0, $1) }) else { continue }
@@ -5597,6 +5744,8 @@ public struct ScriptMachine: Sendable {
                 case "in", "out": supported = (imageScope || messageScope || buttonScope) && record.fields.count == 1
                 case "o": supported = messageScope || (buttonScope && scope.allSatisfy { probe.storage.buttonTextBounds[$0] != nil })
                 case "ap" where scope == [ScriptStorage.systemHandle]: supported = record.fields.count == 1
+                case "cc" where scope == [ScriptStorage.imagePoolHandle]:
+                    supported = record.fields.count <= 1
                 case "cc": supported = messageScope || scope == [ScriptStorage.fileLogHandle] || scope == [ScriptStorage.lineLogHandle]
                 case "ap", "as", "nsw", "kwl", "kwb", "kwe", "ns": supported = messageScope
                 case "?c" where scope == [ScriptStorage.effectHandle] || scope == [ScriptStorage.dialogueLogHandle]:
@@ -6006,7 +6155,7 @@ public struct ScriptMachine: Sendable {
 
     public func value(named name: String) throws -> ScriptValue { try storage.read(name) }
     /// Explicit research import; automatic label-history tracking remains unsupported.
-    package mutating func stageSystemDataScalars(_ source: SaveSystemData) throws -> Int {
+    package mutating func stageSystemDataScalars(_ source: SaveSystemData, reloadName: String? = nil) throws -> Int {
         guard executedSteps == 0, phase == .ready, storage.system.isEmpty else {
             throw ResourceError.rejected("system_data_requires_fresh_session")
         }
@@ -6016,6 +6165,13 @@ public struct ScriptMachine: Sendable {
         candidate.fileLogValues = source.fileLog.values
         candidate.lineLogValues = source.labelLog.values
         candidate.importedLabelHistory = true
+        if let reloadName {
+            guard try SafeDirectory.components(reloadName).count == 1 else {
+                throw ResourceError.rejected("system_data_source_not_pinned")
+            }
+            candidate.readOnlySystemBank = .init(filename: reloadName, bindings: bindings,
+                fileLog: source.fileLog.values, labelLog: source.labelLog.values)
+        }
         try candidate.validate()
         storage = candidate
         return bindings.count
@@ -6242,12 +6398,49 @@ public struct ScriptMachine: Sendable {
     }
 
     static func restoredScope(_ name: String?, storage: ScriptStorage, frame: ScriptFrame,
-                              checkpointScope: CheckpointScope? = nil) throws -> [UInt64] {
+                              checkpointScope: CheckpointScope? = nil,
+                              slotHeaderVersion: Int32 = 10) throws -> [UInt64] {
         guard let name else { return [] }
         if let checkpointScope, asciiLower(name) == checkpointScope.rawValue {
             return [checkpointScope.handle]
         }
-        switch asciiLower(name) {
+        let loweredName = asciiLower(name)
+        // V11 routine scopes use the observed self-reference spelling from
+        // SaveVariableArrays. Resolve only an exact, unique object identity;
+        // frame restoration remains an inferred candidate until method use is checked.
+        if slotHeaderVersion == 11, loweredName.hasPrefix("0_") {
+            let fields = loweredName.dropFirst(2).split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count == 2, let index = Int32(fields[1]), index >= 0,
+                  String(fields[0]).range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else {
+                throw ResourceError.rejected("saved_v11_scope_reference_outside_profile")
+            }
+            let objectName = String(fields[0])
+            let handle: UInt64
+            if ["sys", "eff", "rep"].contains(objectName) {
+                guard index == 0 else { throw ResourceError.rejected("saved_v11_scope_reference_outside_profile") }
+                guard case .object(let builtin) = try storage.read(objectName) else {
+                    throw ResourceError.rejected("saved_v11_scope_reference_identity_unverified")
+                }
+                handle = builtin
+            } else {
+                let key = Data(objectName.utf8)
+                // This field is an owned-object identity reference, not a script
+                // indexed read. A singleton list handle can be valid here even
+                // when the source variable was not declared as an explicit array.
+                guard index == 0, frame.locals[key] == nil,
+                      let binding = storage.global[key], binding.elements.count == 1,
+                      case .object(let globalObject) = binding.elements[0] else {
+                    throw ResourceError.rejected("saved_v11_scope_reference_identity_unverified")
+                }
+                handle = globalObject
+            }
+            guard try savedScopeName([handle], storage: storage, frame: frame,
+                                     checkpointScope: checkpointScope) == objectName else {
+                throw ResourceError.rejected("saved_v11_scope_reference_identity_unverified")
+            }
+            return [handle]
+        }
+        switch loweredName {
         case "eff": return [ScriptStorage.effectHandle]
         case "sys": return [ScriptStorage.systemHandle]
         case "rep": return [ScriptStorage.replacementHandle]
@@ -7312,6 +7505,9 @@ public struct ScriptMachine: Sendable {
             guard let slot = envelope.slot else {
                 throw ResourceError.rejected("save_slot_required")
             }
+            guard slot.headerVersion <= 10 else {
+                throw ResourceError.rejected("save_slot_overwrite_version_unsupported")
+            }
             guard let indexedSource, indexedSource.name == name,
                   indexedSource.sha256 == existing.sha256Hex else {
                 throw ResourceError.rejected("save_slot_changed_since_inventory")
@@ -7838,7 +8034,7 @@ public struct ScriptMachine: Sendable {
                 next = destination
                 action = "text_prefix_call_candidate"
             case .lineTag:
-                guard let raw, record.fields.count <= 16,
+                guard candidate.replacementEnabled, let raw, record.fields.count <= 16,
                       let rule = candidate.replacementRules[Data(asciiLower("^" + raw).utf8)] else {
                     throw ResourceError.rejected("unsupported_record_line_tag")
                 }
@@ -7859,23 +8055,49 @@ public struct ScriptMachine: Sendable {
                 }
                 var strings = Array(repeating: "", count: 16)
                 var integers = Array(repeating: Int32(0), count: 16)
-                let arguments: [String]
+                let arguments: [(text: String, parameterExpression: String?)]
                 if packed {
                     var tail = fields.dropFirst(3).map(String.init) + record.fields.map(\.raw)
                     while tail.last == "" { tail.removeLast() }
-                    arguments = tail.isEmpty ? [] : [tail.joined(separator: ",")]
+                    arguments = tail.isEmpty ? [] : [(tail.joined(separator: ","), nil)]
                 } else {
                     guard record.fields.allSatisfy({ $0.key == nil }) else {
                         throw ResourceError.rejected("line_tag_argument_outside_profile")
                     }
-                    arguments = record.fields.map(\.value)
+                    arguments = record.fields.map { field in
+                        let carriesStringParameter = field.raw.range(
+                            of: #"(?i)ParamStr\s*\[\s*[0-9]+\s*\]"#,
+                            options: .regularExpression) != nil
+                        return (field.value, carriesStringParameter ? field.raw : nil)
+                    }
                 }
-                for (slot, text) in arguments.enumerated() {
-                    guard text.utf8.count <= 8192 else {
+                for (slot, argument) in arguments.enumerated() {
+                    guard argument.text.utf8.count <= 8192,
+                          (argument.parameterExpression?.utf8.count ?? 0) <= 8192 else {
                         throw ResourceError.rejected("line_tag_argument_outside_profile")
                     }
-                    strings[slot] = text
-                    integers[slot] = ScriptExpression.integerTextCache(text) ?? 0
+                    if let expression = argument.parameterExpression {
+                        let value = try ScriptExpression.parseCallArgument(expression).evaluate(
+                            read: { try candidate.read($0) },
+                            write: { _,_ in throw ResourceError.rejected("mutating_line_tag_parameter_outside_profile") },
+                            readIndexed: { try candidate.readIndexed($0,$1) })
+                        switch value {
+                        case .string(let text):
+                            guard text.utf8.count <= 8192 else {
+                                throw ResourceError.rejected("line_tag_string_parameter_limit")
+                            }
+                            strings[slot] = text
+                            integers[slot] = ScriptExpression.integerTextCache(text) ?? 0
+                        case .integer(let integer):
+                            strings[slot] = String(integer)
+                            integers[slot] = integer
+                        case .object:
+                            throw ResourceError.rejected("line_tag_object_parameter_outside_profile")
+                        }
+                    } else {
+                        strings[slot] = argument.text
+                        integers[slot] = ScriptExpression.integerTextCache(argument.text) ?? 0
+                    }
                 }
                 candidate.frames.append(ScriptFrame(returnIndex: pc+1, returnProgram: program, entryLabel: String(fields[1]),
                     parameterCount: Int32(arguments.count), integerParameters: integers, stringParameters: strings,
@@ -8047,7 +8269,7 @@ public struct ScriptMachine: Sendable {
                         let value = try ScriptExpression.parse(raw).evaluate(read: { try candidate.read($0) },write: { _,_ in
                             throw ResourceError.rejected("mutating_object_selector_outside_profile")
                         },readIndexed: { try candidate.readIndexed($0,$1) })
-                        guard case .object(let handle) = value, handle == ScriptStorage.configHandle || handle == ScriptStorage.saveDataHandle || handle == ScriptStorage.temporaryDataHandle || handle == ScriptStorage.memoryDataHandle || handle == ScriptStorage.systemKeyHandle || handle == ScriptStorage.fileLogHandle || handle == ScriptStorage.dialogHandle || handle == ScriptStorage.lineLogHandle || handle == ScriptStorage.dialogueLogHandle || handle == ScriptStorage.mathHandle || handle == ScriptStorage.miscHandle || handle == ScriptStorage.systemHandle || handle == ScriptStorage.effectHandle || ScriptStorage.isStreamHandle(handle) || ScriptStorage.isDirectSoundHandle(handle) || handle == ScriptStorage.inputHandle || handle == ScriptStorage.replacementHandle || handle == ScriptStorage.cameraHandle || candidate.tables[handle] != nil || candidate.lists[handle] != nil || candidate.images[handle] != nil || candidate.movies[handle] != nil || candidate.timers[handle] != nil || candidate.buttons.contains(handle) || candidate.messages[handle] != nil || candidate.bars[handle] != nil
+                        guard case .object(let handle) = value, handle == ScriptStorage.configHandle || handle == ScriptStorage.saveDataHandle || handle == ScriptStorage.systemDataHandle || handle == ScriptStorage.pathHandle || handle == ScriptStorage.imagePoolHandle || handle == ScriptStorage.temporaryDataHandle || handle == ScriptStorage.memoryDataHandle || handle == ScriptStorage.systemKeyHandle || handle == ScriptStorage.fileLogHandle || handle == ScriptStorage.dialogHandle || handle == ScriptStorage.lineLogHandle || handle == ScriptStorage.dialogueLogHandle || handle == ScriptStorage.mathHandle || handle == ScriptStorage.miscHandle || handle == ScriptStorage.systemHandle || handle == ScriptStorage.effectHandle || ScriptStorage.isStreamHandle(handle) || ScriptStorage.isDirectSoundHandle(handle) || handle == ScriptStorage.inputHandle || handle == ScriptStorage.replacementHandle || handle == ScriptStorage.cameraHandle || candidate.tables[handle] != nil || candidate.lists[handle] != nil || candidate.images[handle] != nil || candidate.movies[handle] != nil || candidate.timers[handle] != nil || candidate.buttons.contains(handle) || candidate.messages[handle] != nil || candidate.bars[handle] != nil
                         else { throw ResourceError.rejected("non_table_or_string_scope_selector_unverified") }
                         handles.append(handle)
                     }
@@ -8233,7 +8455,7 @@ public struct ScriptMachine: Sendable {
                         }
                         return integer
                     }
-                    if candidate.unknownSavedButtonText.contains(handle) {
+                    if candidate.savedButtonTextOpaque[handle] != nil {
                         candidate.dirtySavedButtonText.insert(handle)
                     }
                     action = "drawable_rectangle_candidate"
@@ -8258,7 +8480,7 @@ public struct ScriptMachine: Sendable {
                         return integer
                     }
                     if button {
-                        if candidate.unknownSavedButtonText.contains(handle) {
+                        if candidate.savedButtonTextOpaque[handle] != nil {
                             candidate.dirtySavedButtonText.insert(handle)
                         }
                         // The missing third slot at 0x6c9209 selects the
@@ -8398,7 +8620,7 @@ public struct ScriptMachine: Sendable {
                         }
                         message.returnSpacing = (first, second) // 0x6791c4
                     }
-                    if candidate.unknownSavedButtonText.contains(handle) {
+                    if candidate.savedButtonTextOpaque[handle] != nil {
                         candidate.dirtySavedButtonText.insert(handle)
                     }
                     if candidate.buttonText[handle] != nil { candidate.buttonText[handle] = message }
@@ -8427,6 +8649,16 @@ public struct ScriptMachine: Sendable {
                     else { message.asEnabled = integer == 1 }
                     candidate.messages[handle] = message
                     action = "message_\(command)_flag_candidate"
+                case "cc" where candidate.frames.last!.tableScope == [ScriptStorage.imagePoolHandle]:
+                    guard record.fields.count <= 1 else { throw ResourceError.rejected("image_pool_clear_arity") }
+                    if !record.fields.isEmpty {
+                        let value = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
+                            write: { _,_ in throw ResourceError.rejected("mutating_image_pool_operand") },
+                            readIndexed: { try candidate.readIndexed($0,$1) })
+                        guard value.integer != nil else { throw ResourceError.rejected("image_pool_clear_requires_integer") }
+                    }
+                    // Both 0x55360c clear modes leave the empty resident pool unchanged.
+                    action = "empty_image_pool_clear_candidate"
                 case "cc":
                     try arity(0)
                     let scope = candidate.frames.last!.tableScope
@@ -8478,11 +8710,16 @@ public struct ScriptMachine: Sendable {
                     // 0x6c954b calls 0x678b00, which drains the pending queue.
                     // Keep the committed operations available for the rendering host.
                     try message.commitOutput()
-                    if candidate.buttonText[handle] != nil { candidate.buttonText[handle] = message }
+                    if candidate.buttonText[handle] != nil {
+                        if candidate.savedButtonTextOpaque[handle] != nil {
+                            candidate.dirtySavedButtonText.insert(handle)
+                        }
+                        candidate.buttonText[handle] = message
+                    }
                     else { candidate.messages[handle] = message }
                     action = "message_flush_output_candidate"
-                case "o":
-                    try arity(1)
+                case "o", "n":
+                    try arity(command == "n" ? 0 : 1)
                     let scope = candidate.frames.last!.tableScope
                     guard scope.count == 1, let handle = scope.first, candidate.messages[handle] != nil || candidate.buttonTextBounds[handle] != nil else {
                         throw ResourceError.rejected("message_output_requires_message_scope")
@@ -8490,11 +8727,18 @@ public struct ScriptMachine: Sendable {
                     guard !candidate.unknownSavedButtonText.contains(handle) else {
                         throw ResourceError.rejected("saved_button_text_unverified")
                     }
-                    let value = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
-                        write: { _,_ in throw ResourceError.rejected("mutating_message_operand_outside_profile") },
-                        readIndexed: { try candidate.readIndexed($0,$1) })
-                    guard case .string(let text) = value, text.utf8.count <= 8192 else {
-                        throw ResourceError.rejected("message_output_requires_bounded_directive_string")
+                    let text: String
+                    if command == "n" {
+                        // Fifth title 0x6f84b6 formats the missing operand as [n,0].
+                        text = "[n,0]"
+                    } else {
+                        let value = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
+                            write: { _,_ in throw ResourceError.rejected("mutating_message_operand_outside_profile") },
+                            readIndexed: { try candidate.readIndexed($0,$1) })
+                        guard case .string(let output) = value, output.utf8.count <= 8192 else {
+                            throw ResourceError.rejected("message_output_requires_bounded_directive_string")
+                        }
+                        text = output
                     }
                     // A blank save display field contributes no operations to the preview queue.
                     if text.isEmpty {
@@ -8510,6 +8754,9 @@ public struct ScriptMachine: Sendable {
                     if candidate.messages[handle] == nil {
                         guard output.count <= 128 - (candidate.buttonText[handle]?.pendingOutput.count ?? 0) else {
                             throw ResourceError.rejected("message_pending_output_limit")
+                        }
+                        if candidate.savedButtonTextOpaque[handle] != nil {
+                            candidate.dirtySavedButtonText.insert(handle)
                         }
                         candidate.buttonText[handle, default: .init()].enqueueOutput(text, parsed: output)
                         action = "button_queue_output_candidate"
@@ -9383,6 +9630,13 @@ public struct ScriptMachine: Sendable {
                     candidate.systemCustomLockMask = mask
                     action = "system_custom_lock_mask_candidate"
                 case "?lk", "?lkc":
+                    if command == "?lk", candidate.frames.last!.tableScope == [ScriptStorage.replacementHandle] {
+                        try arity(0)
+                        candidate.clearResultBindings()
+                        try candidate.resultInteger(candidate.replacementEnabled ? 1 : 0)
+                        action = "replacement_lock_query"
+                        break
+                    }
                     if command == "?lk", [ScriptStorage.fileLogHandle, ScriptStorage.lineLogHandle]
                         .contains(candidate.frames.last!.tableScope.first ?? 0),
                        candidate.frames.last!.tableScope.count == 1 {
@@ -9619,7 +9873,10 @@ public struct ScriptMachine: Sendable {
                         throw ResourceError.rejected("button_event_scope_required")
                     }
                     let handle = pendingButton ?? ScriptStorage.nullHandle
-                    try candidate.setButtonResults(handle: handle,label: stopCallbackTarget(handle) ?? "")
+                    let resultIndex = candidate.buttonUserIntegers[handle]?[0] ?? 0
+                    try candidate.setButtonResults(handle: handle, label: stopCallbackTarget(handle) ?? "",
+                                                   resultIndex: resultIndex)
+                    try candidate.setButtonEventResultRegisters(handle: handle)
                     if let values = candidate.buttonUserIntegers[handle] {
                         try candidate.setConfigResultArray((0..<4).map { .integer(values[$0] ?? 0) }, string: false)
                     }
@@ -9818,6 +10075,13 @@ public struct ScriptMachine: Sendable {
                     if candidate.messages[handle] != nil { action = "message_position_query_candidate" }
 
                 case "d":
+                    if candidate.frames.last!.tableScope == [ScriptStorage.pathHandle] {
+                        try arity(1)
+                        guard candidateRepository != nil else { throw ResourceError.rejected("module_catalog_required") }
+                        try candidateRepository!.removeSearchPath(callLabel())
+                        action = "search_path_remove_candidate"
+                        break
+                    }
                     if candidate.frames.last!.tableScope == [ScriptStorage.saveDataHandle] {
                         try arity(1)
                         pendingSaveDeletion = try callLabel()
@@ -10567,17 +10831,33 @@ public struct ScriptMachine: Sendable {
                                 action = "image_extended_placement_unchanged_candidate"
                                 break
                             }
-                            if allowResearchSkipFrameCandidate, let origin = image.placement {
-                                let oldTransform = previous.destinationTransform.map { [$0.depth] + $0.scale + $0.rotation + [$0.loop] }
-                                researchPlacementConflict = .init(location: record.location, elapsed: previous.elapsed,
-                                    duration: previous.duration, requestedDuration: duration, origin: origin,
-                                    previousTarget: previous.destination, requestedTarget: placement,
-                                    previousTransform: oldTransform,
-                                    requestedTransform: [transform.depth] + transform.scale + transform.rotation + [transform.loop],
-                                    motionMode: image.motion?.mode, motionStrength: image.motion?.strength,
-                                    savedMode: previous.savedMode)
+                            guard let origin = image.placement, let source = image.transform,
+                                  let target = previous.destinationTransform,
+                                  let settings = sampledImageTransitionSettings(handle, previous) else {
+                                if let origin = image.placement {
+                                    let oldTransform = previous.destinationTransform.map { [$0.depth] + $0.scale + $0.rotation + [$0.loop] }
+                                    researchPlacementConflict = .init(location: record.location, elapsed: previous.elapsed,
+                                        duration: previous.duration, requestedDuration: duration, origin: origin,
+                                        previousTarget: previous.destination, requestedTarget: placement,
+                                        previousTransform: oldTransform,
+                                        requestedTransform: [transform.depth] + transform.scale + transform.rotation + [transform.loop],
+                                        motionMode: image.motion?.mode, motionStrength: image.motion?.strength,
+                                        savedMode: previous.savedMode)
+                                }
+                                throw ResourceError.rejected("timed_placement_active_transition_unsupported")
                             }
-                            throw ResourceError.rejected("timed_placement_active_transition_unsupported")
+                            // Fifth-title 0x5d0034 copies the current placement to
+                            // the new origin before resetting both timing fields.
+                            image.placement = zip(origin, previous.destination).map {
+                                previous.sampleSavedAxis(from: $0, to: $1, mode: settings.mode, strength: settings.strength,
+                                                       fifthTitle: useFifthTitlePlacementSampling)
+                            }
+                            let scale = zip(source.scale, target.scale).map {
+                                previous.sampleSavedAxis(from: $0, to: $1, mode: settings.mode, strength: settings.strength,
+                                                       fifthTitle: useFifthTitlePlacementSampling)
+                            }
+                            image.transform = .init(depth: source.depth, scale: scale,
+                                                    rotation: source.rotation, loop: source.loop)
                         }
                         candidate.placementTransitions[handle] = .init(destination: placement, duration: duration, destinationTransform: transform)
                     }
@@ -10981,6 +11261,19 @@ public struct ScriptMachine: Sendable {
                     }
                     action = "visual_array_resize_candidate"
                 case "lk":
+                    if candidate.frames.last!.tableScope == [ScriptStorage.replacementHandle] {
+                        try arity(1)
+                        let value = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
+                            write: { _,_ in throw ResourceError.rejected("mutating_lock_operand_outside_profile") },
+                            readIndexed: { try candidate.readIndexed($0,$1) })
+                        guard let lock = value.integer else {
+                            throw ResourceError.rejected("replacement_lock_requires_integer")
+                        }
+                        // Fifth title 0x6e1b02–0x6e1b28 enables replacement only for zero.
+                        candidate.replacementEnabled = lock == 0
+                        action = "replacement_lock"
+                        break
+                    }
                     if let handle = candidate.frames.last!.tableScope.first,
                        candidate.frames.last!.tableScope.count == 1, candidate.bars[handle] != nil {
                         try arity(1)
@@ -11192,6 +11485,30 @@ public struct ScriptMachine: Sendable {
                     try candidate.validate()
                     action = "list_split_append_candidate"
                 case "i", "a":
+                    if candidate.frames.last!.tableScope == [ScriptStorage.pathHandle] {
+                        guard candidateRepository != nil else { throw ResourceError.rejected("module_catalog_required") }
+                        if command == "i" {
+                            try arity(0)
+                            try candidateRepository!.restoreSavedSearchPaths([], flag: 0)
+                            action = "search_path_clear_candidate"
+                        } else {
+                            try arity(1)
+                            try candidateRepository!.appendSearchPath(callLabel())
+                            action = "search_path_append_candidate"
+                        }
+                        break
+                    }
+                    if command == "i", candidate.frames.last!.tableScope.count == 1,
+                       let handle = candidate.frames.last!.tableScope.first, candidate.messages[handle] != nil {
+                        try arity(0)
+                        // Fifth title 0x69d118 calls the message and visual reset at 0x6a12e0.
+                        candidate.messages[handle] = .init()
+                        candidate.placementTransitions.removeValue(forKey: handle)
+                        candidate.visualAnchorNames.removeValue(forKey: handle)
+                        candidate.drawableRectangles.removeValue(forKey: handle)
+                        action = "message_initialize_candidate"
+                        break
+                    }
                     if command == "i", candidate.frames.last!.tableScope.count == 1,
                        let handle = candidate.frames.last!.tableScope.first, candidate.timers[handle] != nil {
                         try arity(0)
@@ -11564,11 +11881,44 @@ public struct ScriptMachine: Sendable {
                     action = "reader_prefix_\(command)_candidate"
                 case "bmat":
                     try arity(2)
-                    guard try callLabel(0) == "/[0-9]+/" else {
+                    let first = try callLabel(0)
+                    let second = try callLabel(1)
+                    guard first.utf8.count <= 8192, second.utf8.count <= 8192 else {
+                        throw ResourceError.rejected("regex_match_input_size_limit")
+                    }
+                    let supportedDigitPatterns: Set<String> = ["[0-9]+", "/[0-9]+/"]
+                    let firstIsPattern = supportedDigitPatterns.contains(first)
+                    let secondIsPattern = supportedDigitPatterns.contains(second)
+                    guard firstIsPattern != secondIsPattern else {
+                        if firstIsPattern && secondIsPattern {
+                            throw ResourceError.rejected("regex_match_argument_order_ambiguous")
+                        }
+                        let pattern = second
+                        var escaped = false
+                        var unescapedMeta = Set<Character>()
+                        for character in pattern {
+                            if escaped { escaped = false; continue }
+                            if character == "\\" { escaped = true; continue }
+                            if "+*?{}()|^$".contains(character) { unescapedMeta.insert(character) }
+                        }
+                        regexMatchPatternDiagnostic = .init(location: record.location,
+                            patternSHA256: Data(pattern.utf8).sha256Hex, utf8Length: pattern.utf8.count,
+                            asciiOnly: pattern.utf8.allSatisfy { $0 < 0x80 },
+                            slashDelimited: pattern.hasPrefix("/") && pattern.hasSuffix("/"),
+                            hasAsciiDigitClass: pattern.contains("[0-9]"),
+                            hasNegatedAsciiDigitClass: pattern.contains("[^0-9]"),
+                            hasDigitEscape: pattern.contains("\\d"),
+                            hasGroup: unescapedMeta.contains("("), hasAlternation: unescapedMeta.contains("|"),
+                            hasStartAnchor: pattern.hasPrefix("^") || pattern.hasPrefix("/^"),
+                            hasEndAnchor: pattern.hasSuffix("$") || pattern.hasSuffix("$/"),
+                            hasPlusQuantifier: unescapedMeta.contains("+"), hasStarQuantifier: unescapedMeta.contains("*"),
+                            hasQuestionQuantifier: unescapedMeta.contains("?"),
+                            hasBoundedQuantifier: pattern.contains("{") && pattern.contains("}"))
                         throw ResourceError.rejected("regex_match_pattern_outside_profile")
                     }
-                    let input = try callLabel(1)
-                    // 0x6afc67 produces a match list. The dispatcher returns its count and at most 16 strings.
+                    let input = firstIsPattern ? second : first
+                    // Fifth-title save/load scripts pass the input name then `[0-9]+`; the legacy
+                    // exact pattern-first form is retained. Other patterns and ambiguous ordering stop.
                     let runs = input.utf8.split { !(48...57).contains($0) }
                     let matches = runs.prefix(16).map { ScriptValue.string(String(decoding: $0, as: UTF8.self)) }
                     candidate.clearResultBindings()
@@ -11708,13 +12058,22 @@ public struct ScriptMachine: Sendable {
                     }
                     var text = try callLabel()
                     // 0x696a8c copies its input before applying registered rules.
-                    for key in candidate.replacementOrder {
-                        guard let rule = candidate.replacementRules[key] else { continue }
-                        text = try scriptLiteralReplace(text, needle: rule.key, replacement: rule.value)
+                    if candidate.replacementEnabled {
+                        for key in candidate.replacementOrder {
+                            guard let rule = candidate.replacementRules[key] else { continue }
+                            text = try scriptLiteralReplace(text, needle: rule.key, replacement: rule.value)
+                        }
                     }
                     candidate.clearResultBindings()
                     try candidate.resultString(text)
                     action = "registered_literal_replacement_candidate"
+                case "len":
+                    try arity(1)
+                    let text = try callLabel()
+                    // Fifth title 0x6d7b89–0x6d7ba2 reads the UTF-16 string length.
+                    candidate.clearResultBindings()
+                    try candidate.resultInteger(Int32(text.utf16.count))
+                    action = "string_utf16_length"
                 case "trim":
                     try arity(1)
                     let text = try callLabel()
@@ -12465,6 +12824,21 @@ public struct ScriptMachine: Sendable {
                         action = "button_sound_bind_candidate"
                     }
                 case "t":
+                    if candidate.frames.last!.tableScope == [ScriptStorage.dialogHandle] {
+                        guard (4...5).contains(record.fields.count) else {
+                            throw ResourceError.rejected("text_input_dialog_arity")
+                        }
+                        let fields = try record.fields.indices.map { try callLabel($0) }
+                        // Fifth title 0x701b6f–0x701f4e opens the text editor
+                        // before publishing ResultInt[0] and ResultStr[0].
+                        textInputRequest = TextInputRequest(initialText: fields[0],
+                            title: fields[1].isEmpty ? nil : fields[1], prompt: fields[2],
+                            confirmLabel: fields[3],
+                            cancelLabel: fields.count == 5 && !fields[4].isEmpty ? fields[4] : nil)
+                        phase = .waitingForTextInput
+                        action = "text_input_requested"
+                        break
+                    }
                     try arity(1)
                     guard candidate.frames.last!.tableScope.count == 1,
                           let handle = candidate.frames.last!.tableScope.first, candidate.timers[handle] != nil else {
@@ -12500,6 +12874,16 @@ public struct ScriptMachine: Sendable {
                     try candidate.resultInteger(bar.maximum &- bar.value)
                     action = "bar_inverse_value_query_candidate"
                 case "l", "?v":
+                    if command == "l", candidate.frames.last!.tableScope == [ScriptStorage.systemDataHandle] {
+                        guard record.fields.count <= 1 else { throw ResourceError.rejected("unsupported_command_arity") }
+                        var requested = ""
+                        if !record.fields.isEmpty, !(try field(0)).isEmpty { requested = try callLabel() }
+                        // Fifth-game 0x6dbacb uses the default file when the operand is empty.
+                        try candidate.reloadReadOnlySystemBank(named: requested.isEmpty ? "SystemData.dat" : requested)
+                        try candidate.resultInteger(1)
+                        action = "system_data_pinned_reload"
+                        break
+                    }
                     if command == "?v", candidate.frames.last!.tableScope.count == 1,
                        let handle = candidate.frames.last!.tableScope.first, ScriptStorage.isDirectSoundHandle(handle) {
                         try arity(0)
@@ -12590,7 +12974,13 @@ public struct ScriptMachine: Sendable {
                             }
                         }
                         if let bytes {
-                            let inferred = inferSaveStateSeed ? try SaveEnvelope(bytes).slot?.transformed == true : false
+                            guard let slot = try SaveEnvelope(bytes).slot else {
+                                throw ResourceError.rejected("save_slot_required")
+                            }
+                            guard slot.headerVersion <= 10 || inspectSaveRestoreBoundary else {
+                                throw ResourceError.rejected("save_restore_slot_version_unsupported")
+                            }
+                            let inferred = inferSaveStateSeed && slot.transformed
                             let seed = try template.map { try SaveEnvelope.validatedSlotSeed(bytes, clearTemplate: $0) }
                             let state = try SaveEnvelope.decodeSlotState(bytes, seed: seed, inferSeed: inferred)
                             let cursor = try SaveReaderCursor(playbackState: state)
@@ -12653,7 +13043,8 @@ public struct ScriptMachine: Sendable {
                                         do {
                                             let (position, instruction, returnProgram, returnAnchor, returnStatus, resolution) = try SaveReaderCursor.routineReturnPosition(
                                                 block, in: state, repository: &returnRepository,
-                                                emptyLineText: try cursor.emptyLineText.utf16Text(in: state))
+                                                emptyLineText: try cursor.emptyLineText.utf16Text(in: state),
+                                                slotHeaderVersion: slot.headerVersion)
                                             if let instruction {
                                                 savedReturns.append((returnProgram, instruction, returnAnchor))
                                             }
@@ -12673,7 +13064,8 @@ public struct ScriptMachine: Sendable {
                                     saveResumeBoundary?.routineReturnCandidates = returns
                                 }
                                 do {
-                                    let resolved = try cursor.resolveResumeInstruction(in: state, repository: &pinned)
+                                    let resolved = try cursor.resolveResumeInstruction(in: state, repository: &pinned,
+                                                                                        slotHeaderVersion: slot.headerVersion)
                                     let index = resolved.index
                                     resumeInstruction = (resolved.program, index, resolved.location)
                                     saveResumeBoundary?.instructionIndex = index
@@ -12735,6 +13127,12 @@ public struct ScriptMachine: Sendable {
                             if cursor.nextDecodedOffset < state.count {
                                 let prefix = try SaveStatePrefix(state: state, after: cursor)
                                 saveResumeBoundary?.statePrefix = prefix
+                                if slot.headerVersion == 11, var isolatedRepository = candidateRepository {
+                                    let paths = try prefix.pathReferences.map { try $0.utf16Text(in: state) }
+                                    try isolatedRepository.restoreSavedSearchPaths(paths, flag: prefix.rawPathFlag)
+                                    candidateRepository = isolatedRepository
+                                    saveResumeBoundary?.stagedSearchPathCount = paths.count
+                                }
                                 // ssSndTimer (0x6bbb14) queries the stream bank using routine +0x5c.
                                 let soundWaits = cursor.routines.filter { $0.rawState == 6 }.map { routine in
                                     let index = Int(routine.channel)
@@ -12862,7 +13260,8 @@ public struct ScriptMachine: Sendable {
                                     }
                                 }
 
-                                let arrays = try SaveVariableArrays.readCalVal(state: state, at: offset)
+                                let arrays = try SaveVariableArrays.readCalVal(
+                                    state: state, at: offset, slotHeaderVersion: slot.headerVersion)
                                 let root = cursor.routines.count == 1 ? cursor.routines.first : nil
                                 let rootReferences = try Set((root?.resultObjectReferences ?? []).filter { $0.length != 0 }
                                     .map { Data(asciiLower(try $0.utf16Text(in: state)).utf8) })
@@ -13154,7 +13553,8 @@ public struct ScriptMachine: Sendable {
                                 }
                                 var staged: ScriptStorage?
                                 do {
-                                    var scalars = try ScriptStorage.stageSavedGlobalScalars(arrays)
+                                    var scalars = try ScriptStorage.stageSavedGlobalScalars(
+                                        arrays, slotHeaderVersion: slot.headerVersion)
                                     // Native load replaces the auxiliary list at +0x08.
                                     // flog ?g reads the separate backing store at +0x04.
                                     // Settings such as #MouseGestureEnable are initialized
@@ -13172,6 +13572,10 @@ public struct ScriptMachine: Sendable {
                                     scalars.fileLogValues = candidate.fileLogValues
                                     scalars.lineLogValues = candidate.lineLogValues
                                     scalars.importedLabelHistory = candidate.importedLabelHistory
+                                    scalars.readOnlySystemBank = candidate.readOnlySystemBank
+                                    if slot.headerVersion == 11 {
+                                        scalars.allowSavedV11OpaqueBuiltinIdentityCandidates = true
+                                    }
                                     // Slot availability belongs to the host session, not the saved execution stack.
                                     scalars.sessionSaveNames = candidate.sessionSaveNames
                                     scalars.sessionSaveMetadata = candidate.sessionSaveMetadata
@@ -13182,6 +13586,13 @@ public struct ScriptMachine: Sendable {
                                 } catch {
                                     saveResumeBoundary?.globalScalarIssue = String(describing: error)
                                 }
+                                if slot.headerVersion == 11 {
+                                    do {
+                                        saveResumeBoundary?.stagedEmptyImagePool = try staged?.stageSavedEmptyImagePool(arrays)
+                                    } catch {
+                                        saveResumeBoundary?.globalImagePoolIssue = String(describing: error)
+                                    }
+                                }
                                 do {
                                     let counts = try staged?.stageSavedGlobalTextObjects(arrays)
                                     saveResumeBoundary?.stagedGlobalListCount = counts?.lists
@@ -13190,7 +13601,8 @@ public struct ScriptMachine: Sendable {
                                     saveResumeBoundary?.globalTextObjectIssue = String(describing: error)
                                 }
                                 do {
-                                    saveResumeBoundary?.stagedGlobalSoundAliasCount = try staged?.stageSavedSoundAliases(arrays)
+                                    saveResumeBoundary?.stagedGlobalSoundAliasCount = try staged?.stageSavedSoundAliases(
+                                        arrays, slotHeaderVersion: slot.headerVersion)
                                 } catch {
                                     saveResumeBoundary?.globalSoundAliasIssue = String(describing: error)
                                 }
@@ -13207,7 +13619,9 @@ public struct ScriptMachine: Sendable {
                                             textures: savedVisualResources.mapValues(\.boundTextures),
                                             textureNames: savedVisualResources.mapValues(\.boundTextureNames), sounds: savedButtonSounds,
                                             resourceDetails: savedVisualResources,
-                                            savedState: state, program: resumeInstruction?.program)
+                                            savedState: state, program: resumeInstruction?.program,
+                                            slotHeaderVersion: slot.headerVersion)
+                                    saveResumeBoundary?.savedButtonTextCandidateChecks = staged?.savedButtonTextCandidateChecks
                                 } catch {
                                     saveResumeBoundary?.globalButtonIdentityIssue = String(describing: error)
                                 }
@@ -13244,7 +13658,7 @@ public struct ScriptMachine: Sendable {
                                         previewMachine.storage = previewStorage
                                         let visible = previewMachine.messageTextLayers.count { $0.isVisible }
                                         var draw: SavedDisplayDraw?
-                                        if let handler = savedSceneDrawHandler {
+                                        if slot.headerVersion != 11, let handler = savedSceneDrawHandler {
                                             do { draw = try handler(previewMachine, .scene).0 }
                                             catch { draw = .init(status: .unsupported, issue: String(describing: error)) }
                                         } else { draw = nil }
@@ -13304,7 +13718,18 @@ public struct ScriptMachine: Sendable {
                                 }
                                 let stagedObjectCount = (saveResumeBoundary?.stagedGlobalListCount ?? 0)
                                     + (saveResumeBoundary?.stagedGlobalTableCount ?? 0)
-                                let unstagedObjects = summary.objectArrayCount - stagedObjectCount
+                                let builtinIdentityChecks = slot.headerVersion == 11
+                                    ? candidate.savedBuiltinIdentityChecks(arrays,
+                                        searchPathPrepared: saveResumeBoundary?.stagedSearchPathCount != nil) : []
+                                let verifiedBuiltinCount = builtinIdentityChecks.count { $0.status == .verified }
+                                let inferredBuiltinCount = builtinIdentityChecks.count { $0.status == .inferred }
+                                if slot.headerVersion == 11 {
+                                    saveResumeBoundary?.savedBuiltinIdentityChecks = builtinIdentityChecks
+                                    saveResumeBoundary?.verifiedBuiltinObjectIdentityCount = verifiedBuiltinCount
+                                    saveResumeBoundary?.inferredBuiltinObjectIdentityCount = inferredBuiltinCount
+                                }
+                                let emptyPoolCount = saveResumeBoundary?.stagedEmptyImagePool == true ? 1 : 0
+                                let unstagedObjects = summary.objectArrayCount - stagedObjectCount - verifiedBuiltinCount - inferredBuiltinCount - emptyPoolCount
                                     - (saveResumeBoundary?.stagedGlobalButtonIdentityArrayCount ?? 0)
                                     - (saveResumeBoundary?.stagedGlobalImageIdentityArrayCount ?? 0)
                                     - (saveResumeBoundary?.stagedGlobalMessageIdentityArrayCount ?? 0)
@@ -13323,12 +13748,15 @@ public struct ScriptMachine: Sendable {
                                 if let issue = saveResumeBoundary?.globalScalarIssue ??
                                     saveResumeBoundary?.globalTextObjectIssue ?? saveResumeBoundary?.globalSoundAliasIssue ??
                                     saveResumeBoundary?.globalObjectAliasIssue ??
+                                    saveResumeBoundary?.globalImagePoolIssue ??
                                     saveResumeBoundary?.globalButtonIdentityIssue ??
                                     saveResumeBoundary?.globalMessageIdentityIssue ??
                                     saveResumeBoundary?.globalTimerIdentityIssue {
                                     storageIssue = issue
                                 } else if unstagedObjects != 0 {
                                     storageIssue = "save_global_object_arrays_unrestored"
+                                } else if inferredBuiltinCount != 0 {
+                                    storageIssue = "save_global_builtin_identity_only_candidates"
                                 } else if let issue = saveResumeBoundary?.globalImageIdentityIssue {
                                     storageIssue = issue
                                 } else if summary.absentValueCount != 0 {
@@ -13342,7 +13770,8 @@ public struct ScriptMachine: Sendable {
                                 if summary.indexed.status != .unsupported {
                                     let engineOffset = summary.indexed.nextDecodedOffset ?? summary.nextDecodedOffset
                                     if engineOffset < state.count {
-                                        let engine = try SaveEngineState(state: state, at: engineOffset)
+                                        let engine = try SaveEngineState(state: state, at: engineOffset,
+                                                                         slotHeaderVersion: slot.headerVersion)
                                         saveResumeBoundary?.engineState = engine
                                         let names = try engine.systemNameSlots(in: state)
                                         guard names.count == candidate.systemNameSlots.count else {
@@ -13379,7 +13808,8 @@ public struct ScriptMachine: Sendable {
                                 var readerRulesSupported = true
                                 if cursor.replaceEnableByte != 0, var readerStorage = staged {
                                     do {
-                                        try readerStorage.restoreReaderReplacements(cursor, in: state)
+                                        try readerStorage.restoreReaderReplacements(cursor, in: state,
+                                                                                    slotHeaderVersion: slot.headerVersion)
                                         staged = readerStorage
                                     } catch {
                                         readerRulesSupported = false
@@ -13387,6 +13817,40 @@ public struct ScriptMachine: Sendable {
                                             saveResumeBoundary?.isolatedStorageIssue = String(describing: error)
                                         }
                                     }
+                                }
+                                let opaqueIdentityTypes = Set(builtinIdentityChecks
+                                    .filter { $0.status == .inferred }.map { asciiLower($0.objectType) })
+                                let unsupportedBuiltinChecks = builtinIdentityChecks.filter { $0.status == .unsupported }
+                                let unsupportedBuiltinChecksAreEmptyPoolOnly = unsupportedBuiltinChecks.allSatisfy {
+                                    $0.objectType == "ppngpool" && saveResumeBoundary?.stagedEmptyImagePool == true
+                                }
+                                let data8SavedSource = resumeInstruction?.program.document.source.relativePath
+                                    .hasPrefix("data8.pack/scenario/") == true
+                                let savedReturnSourcesMatch = savedReturns.allSatisfy {
+                                    let source = $0.program.document.source.relativePath
+                                    return source.hasPrefix("data7.pack/") || source.hasPrefix("data8.pack/")
+                                }
+                                let v11OpaqueIdentityOnlyCandidate = slot.headerVersion == 11 && retainExperimentalSaveCandidate &&
+                                    storageIssue == "save_global_builtin_identity_only_candidates" && unstagedObjects == 0 &&
+                                    inferredBuiltinCount == ScriptStorage.v11OpaqueBuiltinIdentityTypes.count &&
+                                    opaqueIdentityTypes == ScriptStorage.v11OpaqueBuiltinIdentityTypes &&
+                                    unsupportedBuiltinChecksAreEmptyPoolOnly && summary.absentValueCount == 0 &&
+                                    readerPrefixesSupported && readerRulesSupported && candidateRepository != nil &&
+                                    data8SavedSource && savedReturnSourcesMatch &&
+                                    saveResumeBoundary?.cursorIssue == nil && saveResumeBoundary?.globalTimerIdentityIssue == nil &&
+                                    saveResumeBoundary?.globalImageIdentityIssue == nil && saveResumeBoundary?.globalButtonIdentityIssue == nil &&
+                                    saveResumeBoundary?.globalMessageIdentityIssue == nil && saveResumeBoundary?.globalTextObjectIssue == nil &&
+                                    saveResumeBoundary?.globalObjectAliasIssue == nil && saveResumeBoundary?.globalSoundAliasIssue == nil
+                                let storageReadyForCandidate = storageIssue == nil || v11OpaqueIdentityOnlyCandidate
+                                if v11OpaqueIdentityOnlyCandidate {
+                                    saveResumeBoundary?.experimentalV11OpaqueIdentityCandidate = .inferred
+                                }
+                                // An explicit experimental adoption may proceed with only the
+                                // pinned v11 opaque identity candidates; unknown object methods
+                                // still stop at their source location and original equivalence
+                                // remains untested.
+                                guard slot.headerVersion <= 10 || v11OpaqueIdentityOnlyCandidate else {
+                                    throw ResourceError.rejected("save_restore_slot_version_unsupported")
                                 }
                                 var drawPreview: (() throws -> SavedDisplayDraw)?
                                 if let preview = savedDisplayPreview, let handler = savedDisplayDrawHandler {
@@ -13402,17 +13866,25 @@ public struct ScriptMachine: Sendable {
                                     }
                                     return nil
                                 }
+                                var savedStopLabelIssue: String?
                                 let savedStopLabel: String? = {
                                     guard let routine = activeRoutine, routine.rawState == 2,
                                           routine.waitTime == -1, routine.skipTime == -1, routine.channel == 0,
                                           routine.jumpLabel.length == 0, routine.eventName.length == 0,
-                                          let target = resumeInstruction else { return nil }
+                                          let target = resumeInstruction else {
+                                        savedStopLabelIssue = "saved_stop_label_fields_outside_profile"
+                                        return nil
+                                    }
                                     do {
                                         let label = try routine.eventLabel.utf16Text(in: state)
-                                        let position = try target.program.sourcePosition(for: cursor, anchor: target.anchor)
+                                        let position = try target.program.sourcePosition(for: cursor, anchor: target.anchor,
+                                                                                         slotHeaderVersion: slot.headerVersion)
                                         try target.program.validateSavedStop(position, label: label)
                                         return label
-                                    } catch { return nil }
+                                    } catch {
+                                        savedStopLabelIssue = String(describing: error)
+                                        return nil
+                                    }
                                 }()
                                 let activeRoutineCanResume = activeRoutine?.rawState == 0 || savedWait != nil || savedStopLabel != nil
                                 let restoredScopeNames = try? cursor.routines.map { routine -> String? in
@@ -13423,6 +13895,53 @@ public struct ScriptMachine: Sendable {
                                     }
                                     return try first.utf16Text(in: state)
                                 }
+                                if slot.headerVersion == 11, cursor.routines.count > 1 {
+                                    let savedStopLabelFieldsMatch: Bool = {
+                                        guard let routine = activeRoutine else { return false }
+                                        return routine.rawState == 2 && routine.waitTime == -1 &&
+                                            routine.skipTime == -1 && routine.channel == 0 &&
+                                            routine.jumpLabel.length == 0 && routine.eventName.length == 0 &&
+                                            resumeInstruction != nil
+                                    }()
+                                    let checks: [(String, Bool)] = [
+                                        ("routine_count_outside_profile", (2...maximumFrames).contains(cursor.routines.count)),
+                                        ("resume_instruction_unresolved", resumeInstruction != nil),
+                                        ("root_result_snapshot_present", !cursor.routines[0].hasResultSnapshot),
+                                        ("active_routine_state_unsupported", activeRoutineCanResume),
+                                        ("outer_routine_not_idle", cursor.routines.dropLast().allSatisfy { $0.rawState == 0 }),
+                                        ("result_object_references_present", cursor.routines.allSatisfy {
+                                            $0.nonEmptyResultObjectReferenceCount == 0
+                                        }),
+                                        ("result_button_references_present", cursor.routines.allSatisfy {
+                                            ($0.resultButtonReference?.length ?? 0) == 0
+                                        }),
+                                        ("routine_scope_unresolved", restoredScopeNames != nil),
+                                        ("nested_control_block_state_unsupported", cursor.routines.dropFirst().allSatisfy {
+                                            $0.controlBlocks.first?.rawState == 1
+                                        }),
+                                        ("storage_not_ready", storageReadyForCandidate),
+                                        ("saved_reader_prefix_unsupported", readerPrefixesSupported),
+                                        ("saved_reader_rules_unsupported", readerRulesSupported),
+                                        ("global_text_objects_unstaged", saveResumeBoundary?.globalTextObjectIssue == nil),
+                                    ]
+                                    let blockers = checks.filter { !$0.1 }.map(\.0)
+                                    saveResumeBoundary?.candidateReadiness = .init(
+                                        eligible: blockers.isEmpty, blockers: blockers,
+                                        activeRoutineState: activeRoutine?.rawState,
+                                        activeRoutineWaitTime: activeRoutine?.waitTime,
+                                        activeRoutineSkipTime: activeRoutine?.skipTime,
+                                        activeRoutineChannel: activeRoutine?.channel,
+                                        activeRoutineJumpLabelLength: activeRoutine?.jumpLabel.length,
+                                        activeRoutineEventNameLength: activeRoutine?.eventName.length,
+                                        activeRoutineEventLabelLength: activeRoutine?.eventLabel.length,
+                                        activeRoutineEventLabelSHA256: activeRoutine?.eventLabel.sha256,
+                                        savedWaitAvailable: savedWait != nil,
+                                        savedStopLabelFieldsMatch: savedStopLabelFieldsMatch,
+                                        savedStopLabelAvailable: savedStopLabel != nil,
+                                        savedStopLabelIssue: savedStopLabelIssue,
+                                        savedReturnCount: savedReturns.count,
+                                        expectedReturnCount: max(0, cursor.routines.count - 1))
+                                }
                                 if var staged, let target = resumeInstruction,
                                    (2...maximumFrames).contains(cursor.routines.count),
                                    savedReturns.count == cursor.routines.count - 1,
@@ -13432,7 +13951,7 @@ public struct ScriptMachine: Sendable {
                                        $0.nonEmptyResultObjectReferenceCount == 0 && ($0.resultButtonReference?.length ?? 0) == 0 }),
                                    let restoredScopeNames,
                                    cursor.routines.dropFirst().allSatisfy({ $0.controlBlocks.first?.rawState == 1 }),
-                                   storageIssue == nil, readerPrefixesSupported, readerRulesSupported,
+                                   storageReadyForCandidate, readerPrefixesSupported, readerRulesSupported,
                                    saveResumeBoundary?.globalTextObjectIssue == nil {
                                     do {
                                         staged.frames[0].locals = frameLocals[0] ?? [:]
@@ -13446,7 +13965,8 @@ public struct ScriptMachine: Sendable {
                                             let blocks = cursor.routines[index].controlBlocks
                                             try Self.stageSavedFrameControls(program: caller.program, index: caller.index,
                                                 anchor: caller.anchor, blocks: index == 0 ? blocks : Array(blocks.dropFirst()),
-                                                state: state, repository: &candidateRepository, storage: &staged, frameIndex: index)
+                                                state: state, repository: &candidateRepository, storage: &staged, frameIndex: index,
+                                                slotHeaderVersion: slot.headerVersion)
                                             try Self.stageSavedCall(callee: callee.program, anchor: callee.anchor,
                                                 caller: caller.program, returnIndex: caller.index,
                                                 catalog: candidateRepository?.catalog, locals: frameLocals[index + 1] ?? [:],
@@ -13469,7 +13989,8 @@ public struct ScriptMachine: Sendable {
                                             let resume = restoredTarget.program.document.records[restoredTarget.index]
                                             staged.frames[index].tableScope = try Self.restoredScope(name, storage: staged,
                                                 frame: staged.frames[index],
-                                                checkpointScope: isActive ? Self.checkpointScope(at: resume) : nil)
+                                                checkpointScope: isActive ? Self.checkpointScope(at: resume) : nil,
+                                                slotHeaderVersion: slot.headerVersion)
                                         }
                                         try Self.stageSavedDialogueLog(saveResumeBoundary?.statePrefix, state: state,
                                                                        location: record.location, storage: &staged)
@@ -13506,7 +14027,7 @@ public struct ScriptMachine: Sendable {
                                    let restoredScopeNames, restoredScopeNames.count == 1,
                                    root.nonEmptyResultObjectReferenceCount == 0,
                                    (root.resultButtonReference?.length ?? 0) == 0,
-                                   storageIssue == nil, readerPrefixesSupported, readerRulesSupported,
+                                   storageReadyForCandidate, readerPrefixesSupported, readerRulesSupported,
                                    saveResumeBoundary?.globalTextObjectIssue == nil,
                                    saveResumeBoundary?.rootResultScalarIssue == nil {
                                     staged.frames[0].locals = frameLocals[0] ?? [:]
@@ -13515,7 +14036,8 @@ public struct ScriptMachine: Sendable {
                                     try staged.resolveSavedFrameObjectAliases(0)
                                     staged.frames[0].tableScope = try Self.restoredScope(restoredScopeNames[0], storage: staged,
                                         frame: staged.frames[0], checkpointScope: root.rawState == 0
-                                            ? Self.checkpointScope(at: target.program.document.records[target.index]) : nil)
+                                            ? Self.checkpointScope(at: target.program.document.records[target.index]) : nil,
+                                        slotHeaderVersion: slot.headerVersion)
                                     try Self.stageSavedDialogueLog(saveResumeBoundary?.statePrefix, state: state,
                                                                    location: record.location, storage: &staged)
                                     try staged.validate()
@@ -13976,6 +14498,28 @@ public struct ScriptMachine: Sendable {
                         try candidate.resultInteger(candidate.lookupCategory(name))
                         action = "variable_exists_category_candidate"
                     }
+                case "sat":
+                    guard record.fields.count == 3 else {
+                        throw ResourceError.rejected("sat_operand_count_outside_profile")
+                    }
+                    var operands: [Int32] = []
+                    operands.reserveCapacity(3)
+                    for slot in record.fields.indices {
+                        let expression = try calculationExpression(field(slot))
+                        let value = try expression.evaluate(read: { try candidate.read($0) },
+                            write: { _,_ in throw ResourceError.rejected("mutating_sat_operand_outside_profile") },
+                            readIndexed: { try candidate.readIndexed($0,$1) })
+                        guard case .integer(let integer) = value else {
+                            throw ResourceError.rejected("sat_integer_operand_required")
+                        }
+                        operands.append(integer)
+                    }
+                    // Static FUN_006e773c/type-0x16 computes the median of three
+                    // integer operands, clears result bindings, then writes ResultInt.
+                    // Binding this type-specific handler to every script context remains inferred.
+                    candidate.clearResultBindings()
+                    try candidate.resultInteger(operands.sorted()[1])
+                    action = "sat_median_candidate"
                 case "cal", "if":
                     if command == "if" { try arity(1) }
                     else if !(1...32).contains(record.fields.count) {
@@ -14193,6 +14737,7 @@ public struct ScriptMachine: Sendable {
                     guard nextProgram.ancestors[next].isEmpty else {
                         throw ResourceError.rejected("restart_target_inside_control_block")
                     }
+                    candidate.releaseLocalMessages(fromFrame: 0)
                     candidate.frames = [ScriptFrame(returnIndex: nil, entryLabel: "@@reset")]
                     // 0x6d50be calls 0x5a0ff4, which resets both audio banks.
                     candidate.soundChannels.removeAll()
@@ -14246,6 +14791,7 @@ public struct ScriptMachine: Sendable {
                     guard nextProgram.ancestors[next].isEmpty else {
                         throw ResourceError.rejected("go_target_inside_control_block")
                     }
+                    candidate.releaseLocalMessages(fromFrame: 1)
                     candidate.frames.removeSubrange(1...)
                     candidate.frames[0].controls.removeAll()
                     candidate.frames[0].ifConditions.removeAll()
@@ -14254,12 +14800,17 @@ public struct ScriptMachine: Sendable {
                 case "sub", "subp", "jmp":
                     guard command != "jmp" ? (1...18).contains(record.fields.count) : (1...2).contains(record.fields.count)
                     else { throw ResourceError.rejected("unsupported_call_argument_slots") }
+                    var activeCallerLabelSearchEligible = command == "sub" && record.fields.count == 1
                     if record.fields.count >= 2 {
                         let raw = try field(1)
                         guard !raw.isEmpty || record.fields.count > 2 else { throw ResourceError.rejected("empty_module_field_mapping_not_verified") }
                         let file: String
-                        if raw.isEmpty || asciiLower(raw) == "self" { file = "self" }
+                        if raw.isEmpty || asciiLower(raw) == "self" {
+                            file = "self"
+                            activeCallerLabelSearchEligible = command == "sub"
+                        }
                         else {
+                            activeCallerLabelSearchEligible = false
                             let value = try ScriptExpression.parse(raw).evaluate(read: { try candidate.read($0) },write: { _,_ in
                                 throw ResourceError.rejected("mutating_module_selector_outside_profile")
                             },readIndexed: { try candidate.readIndexed($0,$1) })
@@ -14278,11 +14829,11 @@ public struct ScriptMachine: Sendable {
                     do {
                         destination = try nextProgram.label(label)
                     } catch ResourceError.rejected(let issue)
-                        where issue == "unresolved_same_file_target" && command == "sub" && record.fields.count == 1 {
-                        // Real helper scripts call labels in an active caller
-                        // module with one-operand `sub` (for example the
-                        // window-layout hide callback). Do not search the full
-                        // catalog: only an unambiguous active caller is eligible.
+                        where issue == "unresolved_same_file_target" && activeCallerLabelSearchEligible {
+                        // Helper callbacks may target the active caller with a
+                        // one-operand call or a self selector plus parameters.
+                        // Never search the full catalog; only one active caller
+                        // with an exact label match is eligible.
                         var matches: [(program: ScriptProgram, index: Int)] = []
                         var seen = Set<String>()
                         for frame in candidate.frames.reversed() {
@@ -14320,21 +14871,40 @@ public struct ScriptMachine: Sendable {
                             while arguments.last == "" { arguments.removeLast() }
                             if arguments.count > 1 { arguments = [arguments.joined(separator: ",")] }
                         }
+                        var unboundCallNameStringFallbacks = 0
                         for (slot, raw) in arguments.enumerated() {
                             if raw.isEmpty { continue }
-                            let value = try ScriptExpression.parse(raw).evaluate(read: { name in
-                                if asciiLower(name) == "selffilename",
-                                   let source = candidateRepository?.catalog.reference(forPhysical: program.document.source.relativePath) {
-                                    return .string(source.logicalPath)
+                            let expression = try ScriptExpression.parseCallArgument(raw)
+                            let value: ScriptValue
+                            do {
+                                value = try expression.evaluate(read: { name in
+                                    if asciiLower(name) == "selffilename",
+                                       let source = candidateRepository?.catalog.reference(forPhysical: program.document.source.relativePath) {
+                                        return .string(source.logicalPath)
+                                    }
+                                    return try candidate.read(name)
+                                },
+                                    write: { _,_ in throw ResourceError.rejected("mutating_call_parameter_outside_profile") },
+                                    readIndexed: { try candidate.readIndexed($0,$1) })
+                            } catch ResourceError.unboundScalarNameSHA256(let digest) {
+                                // Static fifth-title call evidence routes type-4 parameters to ParamStr.
+                                // Preserve only a bare unresolved identifier as a string candidate;
+                                // compound expressions and other unknown names still stop.
+                                guard case .name = expression,
+                                      raw.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#,
+                                                options: .regularExpression) != nil else {
+                                    throw ResourceError.unboundScalarNameSHA256(digest)
                                 }
-                                return try candidate.read(name)
-                            },
-                                write: { _,_ in throw ResourceError.rejected("mutating_call_parameter_outside_profile") },
-                                readIndexed: { try candidate.readIndexed($0,$1) })
+                                value = .string(raw)
+                                unboundCallNameStringFallbacks += 1
+                            }
                             switch value {
                             case .integer(let integer):
                                 parameters[slot] = integer
-                                strings[slot] = raw.hasPrefix("$") ? raw : String(integer)
+                                // Script calls also use decimal literals as textual label components.
+                                let paddedDecimal = raw.utf8.count > 1 && raw.hasPrefix("0")
+                                    && raw.utf8.allSatisfy { (48...57).contains($0) }
+                                strings[slot] = raw.hasPrefix("$") || paddedDecimal ? raw : String(integer)
                             case .string(let string):
                                 guard string.utf8.count <= ScriptTextLimits.maximumValueBytes else { throw ResourceError.rejected("call_string_parameter_limit") }
                                 strings[slot] = string
@@ -14359,9 +14929,11 @@ public struct ScriptMachine: Sendable {
                             }
                         }
                         candidate.frames.append(ScriptFrame(returnIndex: pc+1,returnProgram: program,entryLabel: label,parameterCount: Int32(arguments.count),integerParameters: parameters,objectParameterNames: objectNames,stringParameters: strings))
-                        action = activeCallerLabelResolved ? "ancestor_module_call_candidate" :
+                        let callAction = activeCallerLabelResolved ? "ancestor_module_call_candidate" :
                             (Data(nextProgram.document.source.relativePath.utf8) == Data(program.document.source.relativePath.utf8)
                                 ? "local_call" : "module_call")
+                        action = unboundCallNameStringFallbacks > 0
+                            ? "\(callAction)_unbound_name_string_candidate" : callAction
                     } else {
                         let sameProgram = nextProgram.document.source.relativePath == program.document.source.relativePath
                         if sameProgram {
@@ -14462,6 +15034,7 @@ public struct ScriptMachine: Sendable {
                     if allowLabelProgressCandidate, candidate.frames.last?.completedLineReturnCandidate == true, destination > 0 {
                         labelProgressReturnedLine = (returnProgram, destination - 1)
                     }
+                    candidate.releaseLocalMessages(fromFrame: candidate.frames.count - 1)
                     candidate.frames.removeLast(); next = destination
                 default: throw ResourceError.rejected("unsupported_command")
                 }

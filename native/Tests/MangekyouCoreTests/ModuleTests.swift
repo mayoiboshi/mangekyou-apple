@@ -23,6 +23,47 @@ final class ModuleTests: XCTestCase {
             XCTAssertEqual(try result.value(named: "#sum"), .integer(8))
         }
     }
+    func testTrailingHorizontalLabelPaddingCandidateResolvesDirectSub() throws {
+        try temporary { root in
+            let script = try write(root, "root.s", "@@!Start\n\\gvar,int,#calls\n\\sub,@@Work\n\\wait,1\n@@Work\t\n\\cal,#calls=#calls+1\n\\ret")
+            let result = try machine(root, [script])
+            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(try result.value(named: "#calls"), .integer(1))
+        }
+    }
+    func testSatMedianCandidateClampsThreeSignedOperandsAndReplacesResults() throws {
+        try temporary { root in
+            let script = try write(root, "root.s", #"""
+            @@!Start
+            \gvar,int,#value
+            \gvar,int,#lower
+            \gvar,int,#upper
+            \gvar,int,#above
+            \gvar,int,#below
+            \gvar,int,#inside
+            \cal,#lower=-10
+            \cal,#upper=10
+            \cal,#value=25
+            \fmt,"stale",0
+            \sat,#value,#lower,#upper
+            \cal,#above=ResultInt
+            \cal,#value=-15
+            \sat,#value,#lower,#upper
+            \cal,#below=ResultInt
+            \cal,#value=3
+            \sat,#value,#lower,#upper
+            \cal,#inside=ResultInt
+            \wait,1
+            """#)
+            let result = try machine(root, [script])
+            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(try result.value(named: "#above"), .integer(10))
+            XCTAssertEqual(try result.value(named: "#below"), .integer(-10))
+            XCTAssertEqual(try result.value(named: "#inside"), .integer(3))
+            XCTAssertEqual(try result.value(named: "ResultInt"), .integer(3))
+            XCTAssertThrowsError(try result.value(named: "ResultStr"))
+        }
+    }
     func testOptInSummaryListsLoadedScriptsAndIncludedSources() throws {
         try temporary { root in
             let main = try write(root, "root.s", "@@@child.s\n@@Start\n\\wait,1")
@@ -46,7 +87,6 @@ final class ModuleTests: XCTestCase {
             XCTAssertFalse(machine.summary.sourceVisits?.contains { $0.firstLocation.sourceFile == "child.s" } ?? true)
         }
     }
-
     func testFileExistenceRejectsDirectoryTraversalAndTreatsSafeDirectoryAsAbsent() throws {
         let ref = ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s",
                                         sourceSHA256: Data("root".utf8).sha256Hex)
@@ -161,6 +201,36 @@ final class ModuleTests: XCTestCase {
             try ambiguous.run()
             XCTAssertEqual(ambiguous.stopReason, "active_caller_label_ambiguous")
             XCTAssertEqual(try ambiguous.value(named: "#hideCount"), .integer(0))
+        }
+    }
+
+    func testSelfSelectorSubCanResolveCallerLabelWithArguments() throws {
+        try temporary { root in
+            let parent = try write(root, "root.s", #"""
+            @@!Start
+            \gvar,int,#value
+            \sub,@@!Helper,"lib/worker.s"
+            \wait,1
+            @@!ParentCallback
+            \cal,#value=ParamInt[0]
+            \ret
+            """#)
+            let child = try write(root, "copy/worker.s", #"""
+            @@!Helper
+            \sub,@@!ParentCallback,self,7
+            \ret
+            """#, logical: "lib/worker.s")
+            let catalog = try ScriptModuleCatalog(entries: [parent, child])
+            let directory = try SafeDirectory(root)
+            var machine = try ScriptMachine(
+                program: ScriptProgram(ScriptDocument(data: directory.read(parent.sourceFile),
+                                                       relativePath: parent.sourceFile)),
+                allowExperimental: true, entryLabel: "@@!Start",
+                repository: ScriptRepository(directory: directory, catalog: catalog))
+            try machine.run()
+            XCTAssertEqual(machine.phase, .waiting)
+            XCTAssertEqual(try machine.value(named: "#value"), .integer(7))
+            XCTAssertTrue(machine.traces.contains { $0.action == "ancestor_module_call_candidate" })
         }
     }
 
@@ -289,6 +359,87 @@ final class ModuleTests: XCTestCase {
         XCTAssertThrowsError(try mismatchedSource.applySelectionManifest(
             JSONEncoder().encode(wrongSource), catalogData: catalogData))
         XCTAssertThrowsError(try mismatchedSource.resolve("script/title/start_off.png"))
+    }
+    func testSavedBuiltinIdentityDiagnosticNamesAvailableAndMissingHandles() throws {
+        func int32(_ value: Int32) -> Data {
+            var little = value.littleEndian
+            return withUnsafeBytes(of: &little) { Data($0) }
+        }
+        func utf16(_ value: String) -> Data {
+            var length = Int16(value.utf16.count).littleEndian
+            return withUnsafeBytes(of: &length) { Data($0) } + value.data(using: .utf16LittleEndian)!
+        }
+        func builtin(_ name: String) -> Data {
+            var header = Data(repeating: 0, count: 18)
+            header[12] = 2
+            header[13] = 0
+            return header + utf16(name) + utf16(name) + Data(repeating: 0, count: 16) + int32(1)
+                + utf16("0_\(name),0") + Data("objd".utf8) + int32(1) + int32(0)
+        }
+        let state = int32(2) + builtin("sys") + builtin("twitter")
+        let arrays = try SaveVariableArrays(state: state, decodedOffset: 0, inspectVersion11: true)
+        let checks = ScriptStorage().savedBuiltinIdentityChecks(arrays)
+        XCTAssertEqual(checks.map(\.name), ["sys", "twitter"])
+        XCTAssertEqual(checks.map(\.status), [.verified, .inferred])
+        XCTAssertNil(checks[0].issue)
+        XCTAssertNil(checks[0].expectedCapacity)
+        XCTAssertEqual(checks[1].issue, "opaque_saved_builtin_identity_only_no_methods")
+        XCTAssertNil(checks[1].expectedCapacity)
+        XCTAssertEqual(ScriptStorage().verifiedSavedBuiltinIdentityCount(arrays), 1)
+        XCTAssertThrowsError(try ScriptStorage().read("twitter"))
+        var staged = ScriptStorage()
+        staged.allowSavedV11OpaqueBuiltinIdentityCandidates = true
+        guard case .object = try staged.read("twitter") else { return XCTFail("Expected an opaque identity candidate") }
+    }
+
+    func testSavedDirectSoundIdentityReportsComparedCapacity() throws {
+        func int32(_ value: Int32) -> Data {
+            var little = value.littleEndian
+            return withUnsafeBytes(of: &little) { Data($0) }
+        }
+        func utf16(_ value: String) -> Data {
+            var length = Int16(value.utf16.count).littleEndian
+            return withUnsafeBytes(of: &length) { Data($0) } + value.data(using: .utf16LittleEndian)!
+        }
+        var header = Data(repeating: 0, count: 18)
+        header[12] = 2
+        var state = int32(1) + header + utf16("dsnd") + utf16("dsnd") + Data(repeating: 0, count: 16) + int32(15)
+        for index in 0..<15 {
+            state += utf16("0_dsnd,\(index)") + Data("objd".utf8) + int32(1) + int32(0)
+        }
+        let arrays = try SaveVariableArrays(state: state, decodedOffset: 0, inspectVersion11: true)
+
+        var fifteenChannelStorage = ScriptStorage()
+        fifteenChannelStorage.directSoundChannelCount = 15
+        let matched = try XCTUnwrap(fifteenChannelStorage.savedBuiltinIdentityChecks(arrays).first)
+        XCTAssertEqual(matched.expectedCapacity, 15)
+        XCTAssertEqual(matched.elementCount, 15)
+        XCTAssertEqual(matched.status, .verified)
+        XCTAssertNil(matched.issue)
+
+        let defaultStorage = try XCTUnwrap(ScriptStorage().savedBuiltinIdentityChecks(arrays).first)
+        XCTAssertEqual(defaultStorage.expectedCapacity, 16)
+        XCTAssertEqual(defaultStorage.status, .unsupported)
+        XCTAssertEqual(defaultStorage.issue, "saved_builtin_sound_capacity_mismatch")
+    }
+
+    func testV11SelfReferenceScopeMapsOnlyBoundGlobalObjects() throws {
+        var storage = ScriptStorage()
+        try storage.declare("selectbuttonlist", category: "gvar", type: "list")
+        let frame = try XCTUnwrap(storage.frames.first)
+        guard case .object(let systemHandle) = try storage.read("sys"),
+              case .object(let listHandle) = try storage.read("selectbuttonlist") else {
+            return XCTFail("Expected staged global object handles")
+        }
+
+        XCTAssertEqual(try ScriptMachine.restoredScope("0_sys,0", storage: storage, frame: frame,
+                                                       slotHeaderVersion: 11), [systemHandle])
+        XCTAssertEqual(try ScriptMachine.restoredScope("0_selectbuttonlist,0", storage: storage, frame: frame,
+                                                       slotHeaderVersion: 11), [listHandle])
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("1_selectbuttonlist,0", storage: storage,
+                                                             frame: frame, slotHeaderVersion: 11))
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("0_selectbuttonlist,0", storage: storage,
+                                                             frame: frame, slotHeaderVersion: 10))
     }
 
     func testIdenticalAliasesResolveDeterministicallyWithoutMountPriority() throws {

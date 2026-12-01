@@ -100,12 +100,12 @@ struct ScriptStorage: Sendable {
     }
     var exceptTextPrefix: String?
     var noWordLineText: String?
+    var replacementEnabled = true
     var replacementOrder: [Data] = []
     var replacementRules: [Data: ReplacementRule] = [:]
 
     mutating func registerReplacement(key: String, value: String) throws {
-        guard !key.isEmpty, key.utf8.count <= 256, key.utf8.allSatisfy({ $0 < 128 }),
-              !value.isEmpty, value.utf8.count <= 8192 else {
+        guard supportsLiteralReplacementNeedle(key), value.utf8.count <= 8192 else {
             throw ResourceError.rejected("replacement_registration_outside_profile")
         }
         let normalized = Data(asciiLower(key).utf8)
@@ -116,7 +116,8 @@ struct ScriptStorage: Sendable {
         replacementRules[normalized] = ReplacementRule(key: key,value: value)
     }
 
-    mutating func restoreReaderReplacements(_ cursor: SaveReaderCursor, in state: Data) throws {
+    mutating func restoreReaderReplacements(_ cursor: SaveReaderCursor, in state: Data,
+                                           slotHeaderVersion: Int32 = 10) throws {
         guard cursor.replaceEnableByte != 0 else { return }
         guard cursor.replacements.count <= 512 else {
             throw ResourceError.rejected("saved_reader_replacement_limit")
@@ -125,7 +126,7 @@ struct ScriptStorage: Sendable {
         for rule in cursor.replacements {
             let key = try rule.firstText.utf16Text(in: state)
             let value = try rule.secondText.utf16Text(in: state)
-            guard rule.rawField == 0, key.hasPrefix("^"),
+            guard rule.rawField == 0, key.hasPrefix("^") || slotHeaderVersion == 11,
                   candidate.replacementRules[Data(asciiLower(key).utf8)] == nil else {
                 throw ResourceError.rejected("saved_reader_replacement_outside_profile")
             }
@@ -524,6 +525,10 @@ struct ScriptStorage: Sendable {
     private static let skipLockName = Data("_lkskip".utf8)
     private static let autoLockName = Data("_lkauto".utf8)
     private static let screenLockName = Data("_lkscreen".utf8)
+    private static let savedBuiltinScalarNames: Set<Data> = [
+        screenLockName, saveLockName, loadLockName, autoLockName, skipLockName,
+        soundEffectTypeName, linearMotionName, outQuartName
+    ]
     var systemNameSlots = Array(repeating: "", count: 7)
     var serializedMemoryCheckpoints: [SaveEngineState.MemoryCheckpoint] = []
 
@@ -561,6 +566,25 @@ struct ScriptStorage: Sendable {
     private static let memoryDataName = Data("mdat".utf8)
     private static let temporaryDataName = Data("tdat".utf8)
     static let saveDataHandle = UInt64.max
+    static let systemDataHandle = UInt64.max - 47
+    private static let systemDataName = Data("sdat".utf8)
+    static let pathHandle = UInt64.max - 48
+    private static let pathName = Data("path".utf8)
+    static let imagePoolHandle = UInt64.max - 49
+    private static let imagePoolName = Data("ppngpool".utf8)
+    // Static v11 VMT evidence confirms generic objd serialization for these
+    // singleton types, but not their script methods. Expose opaque identity
+    // candidates only while inspecting/restoring a v11 slot; normal playback
+    // continues to report the names as unbound.
+    static let v11OpaqueBuiltinIdentityTypes: Set<String> = ["cam", "clip", "csr", "ext", "reg", "scsr", "twitter"]
+    private static let v11OpaqueBuiltinNames = v11OpaqueBuiltinIdentityTypes.sorted().map { Data($0.utf8) }
+    private static let v11OpaqueBuiltinHandleBase = UInt64.max - 64
+    var allowSavedV11OpaqueBuiltinIdentityCandidates = false
+
+    private static func v11OpaqueBuiltinHandle(for name: Data) -> UInt64? {
+        guard let index = v11OpaqueBuiltinNames.firstIndex(of: name) else { return nil }
+        return v11OpaqueBuiltinHandleBase - UInt64(index)
+    }
     private static let configName = Data("cfg".utf8)
     private static let saveDataName = Data("dat".utf8)
     // Read-only slot names admitted by the host for this session.
@@ -611,6 +635,24 @@ struct ScriptStorage: Sendable {
     // entry means the object was assigned by handle and its spelling is unknown.
     var globalAliasReferences: [Data: [String?]] = [:]
     var system: [Data: ScriptBinding] = [:]
+    struct ReadOnlySystemBank: Sendable {
+        let filename: String
+        let bindings: [Data: ScriptBinding]
+        let fileLog: [Data: Int32]
+        let labelLog: [Data: Int32]
+    }
+    var readOnlySystemBank: ReadOnlySystemBank?
+
+    mutating func reloadReadOnlySystemBank(named name: String) throws {
+        guard let bank = readOnlySystemBank,
+              Data(asciiLower(name).utf8) == Data(asciiLower(bank.filename).utf8) else {
+            throw ResourceError.rejected("system_data_source_not_pinned")
+        }
+        system = bank.bindings
+        fileLogValues = bank.fileLog
+        lineLogValues = bank.labelLog
+        importedLabelHistory = true
+    }
     // Local adapters for TScriptRoutineResult fields, not declarations from a system-data table.
     var transientButtonResultNames: Set<Data> = []
     var configuration: ScriptTable?
@@ -703,12 +745,19 @@ struct ScriptStorage: Sendable {
             mode == 1 || (mode == 3 && (0...1000).contains(strength))
         }
 
-        func sampleSavedAxis(from origin: Int32, to target: Int32, mode: UInt8 = 1, strength: Int32 = 100) -> Int32 {
-            Int32(sampleAxis(from: origin, to: target, mode: mode, strength: strength).rounded(.toNearestOrEven))
+        func sampleSavedAxis(from origin: Int32, to target: Int32, mode: UInt8 = 1, strength: Int32 = 100,
+                             fifthTitle: Bool = false) -> Int32 {
+            let value = sampleAxis(from: origin, to: target, mode: mode, strength: strength, fifthTitle: fifthTitle)
+            return Int32(value.rounded(fifthTitle ? .toNearestOrAwayFromZero : .toNearestOrEven))
         }
 
-        func sampleAxis(from origin: Int32, to target: Int32, mode: UInt8 = 1, strength: Int32 = 100) -> Float {
-            let fraction = quantizedProgress
+        func sampleAxis(from origin: Int32, to target: Int32, mode: UInt8 = 1, strength: Int32 = 100,
+                        fifthTitle: Bool = false) -> Float {
+            // 0x5ce98c stores the fifth game's progress as a Single before
+            // 0x5cfbb6 normalizes it. The fourth game uses integer progress.
+            let fraction = fifthTitle
+                ? Double(Float(1024 - 1024 * Double(duration - elapsed) / Double(duration)) / 1024)
+                : quantizedProgress
             let progress: Double
             if mode == 3 {
                 // 0x5ac36b stores the normalized strength as Single; 0x50ba30
@@ -718,6 +767,9 @@ struct ScriptStorage: Sendable {
                 progress = Double(Float(1 - pow(1 - fraction, Double(exponent))))
             } else {
                 progress = fraction
+            }
+            if fifthTitle {
+                return Float((Double(target) - Double(origin)) * progress + Double(origin))
             }
             return Float(Double(origin) * (1 - progress) + Double(target) * progress)
         }
@@ -1074,14 +1126,20 @@ struct ScriptStorage: Sendable {
                     continue
                 }
                 if fields.count == 2, fields.first == "n",
-                   let advance = Int32(fields[1]), advance > 0 {
-                    output.append(.directive(name: "n", operands: [advance]))
+                   let advance = Int32(fields[1]), advance >= 0 {
+                    output.append(.directive(name: "n", operands: advance == 0 ? [] : [advance]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
                 if fields == ["p", "0", "0"] {
                     // The configuration font preview uses only the zero-offset form.
                     output.append(.directive(name: "p", operands: [0, 0]))
+                    remaining = remaining[remaining.index(after: end)...]
+                    continue
+                }
+                if fields == ["spd"] || fields == ["spd", "0"] {
+                    // Fifth title 0x69f40e stores the explicit value; 0x69f41d restores -1.
+                    output.append(.directive(name: "spd", operands: [fields.count == 1 ? -1 : 0]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
@@ -1476,8 +1534,32 @@ struct ScriptStorage: Sendable {
         let fixedRecord: Data
         let strings: [String]
     }
+    struct SavedButtonTextCandidateCheck: Encodable, Sendable {
+        let objectDecodedOffset: Int
+        let enabled: Bool
+        let imageEnableFlag: UInt8
+        let checkByteAvailable: Bool
+        let lockByteAvailable: Bool
+        let asEnabledFlag: UInt8
+        let apEnabledFlag: UInt8
+        let secondaryDuplicateCandidate: Bool
+        let primaryByteLength: Int
+        let secondaryByteLength: Int
+        let cursor: Int32
+        let status: EvidenceStatus
+        let issueCodes: [String]
+    }
+    var savedButtonTextCandidateChecks: [SavedButtonTextCandidateCheck] = []
     var savedButtonTextOpaque: [UInt64: SavedButtonTextOpaque] = [:]
     var dirtySavedButtonText: Set<UInt64> = []
+
+    static func isV11DuplicateSavedButtonText(primary: SaveReaderCursor.Reference,
+                                              secondary: SaveReaderCursor.Reference,
+                                              cursor: Int32, slotHeaderVersion: Int32) -> Bool {
+        slotHeaderVersion == 11 && cursor >= 0 && primary.length > 0 &&
+            secondary.length == primary.length && secondary.sha256 == primary.sha256 &&
+            primary.length == Int(cursor) * 2
+    }
     var buttonCheckVisual: [UInt64: UInt8] = [:]
     var buttonMI: Set<UInt64> = []
     var buttonTabOrder: [UInt64: Int32] = [:]
@@ -1554,6 +1636,11 @@ struct ScriptStorage: Sendable {
         if name == Self.memoryDataName { return .object(Self.memoryDataHandle) }
         if name == Self.temporaryDataName { return .object(Self.temporaryDataHandle) }
         if name == Self.saveDataName { return .object(Self.saveDataHandle) }
+        if name == Self.systemDataName, readOnlySystemBank != nil { return .object(Self.systemDataHandle) }
+        if name == Self.pathName { return .object(Self.pathHandle) }
+        if name == Self.imagePoolName { return .object(Self.imagePoolHandle) }
+        if allowSavedV11OpaqueBuiltinIdentityCandidates,
+           let handle = Self.v11OpaqueBuiltinHandle(for: name) { return .object(handle) }
         guard let value = frames.last?.locals[name] ?? global[name] ?? system[name]
         else { throw ResourceError.unboundScalarNameSHA256(name.sha256Hex) }
         return value.first
@@ -1577,8 +1664,12 @@ struct ScriptStorage: Sendable {
             return .integer(parameters[Int(index)])
         }
         guard name != Self.configName && name != Self.saveDataName && name != Self.systemKeyName && name != Self.systemName else { throw ResourceError.rejected("object_index_outside_profile") }
-        guard let binding = frames.last?.locals[name] ?? global[name] ?? system[name]
-        else { throw ResourceError.unboundScalarNameSHA256(name.sha256Hex) }
+        guard let binding = frames.last?.locals[name] ?? global[name] ?? system[name] else {
+            // Fifth title 0x6c4894 zeroes the existing integer result slots.
+            // Our sparse representation drops an empty result bank instead.
+            if name == Data("resultint".utf8), (0..<16).contains(index) { return .integer(0) }
+            throw ResourceError.unboundScalarNameSHA256(name.sha256Hex)
+        }
         if case .object(let handle) = binding.first, !globalObjectAliases.contains(name), !((frames.last?.objectAliases.contains(name)) ?? false), name != Data("resultobj".utf8), !buttons.contains(handle), messages[handle] == nil, tables[handle] == nil, images[handle] == nil, bars[handle] == nil,
            lists[handle] == nil || (binding.elements.count == 1 && !binding.explicitArray) {
             throw ResourceError.rejected("object_index_outside_profile")
@@ -1886,7 +1977,9 @@ struct ScriptStorage: Sendable {
         guard type != "obj" || category == "gvar" || (category == "var" && count == 1) else {
             throw ResourceError.rejected("object_alias_declaration_outside_profile")
         }
-        guard type != "msg" || category == "gvar" else {
+        // Fifth title 0x6d8b1e selects the frame-local declaration path.
+        guard type != "msg" || category == "gvar" ||
+                (category == "var" && count == 1 && !explicitArray) else {
             throw ResourceError.rejected("message_declaration_outside_profile")
         }
         // 0x69d048 tests the visible lookup category before allocating a binding.
@@ -2029,6 +2122,7 @@ struct ScriptStorage: Sendable {
     }
     func lookupCategory(_ raw: String) -> Int32 {
         let key = Data(asciiLower(raw).utf8)
+        if key == Self.pathName || key == Self.imagePoolName || (key == Self.systemDataName && readOnlySystemBank != nil) { return 1 }
         return frames.last?.locals[key] != nil ? 3 : global[key] != nil ? 2 : (system[key] != nil || key == Self.cameraName || key == Self.replacementName || key == Self.inputName || key == Self.configName || key == Self.temporaryDataName || key == Self.memoryDataName || key == Self.saveDataName || key == Self.miscName || key == Self.dialogueLogName || key == Self.lineLogName || key == Self.fileLogName || key == Self.dialogName || key == Self.systemKeyName || key == Self.systemName || key == Self.saveLockName || key == Self.loadLockName || key == Self.skipLockName || key == Self.autoLockName || key == Self.screenLockName || key == Self.soundEffectTypeName || key == Self.outQuartName || key == Self.linearMotionName || key == Self.effectName || key == Self.soundName || key == Self.directSoundName) ? 1 : 0
     }
     mutating func deleteGlobalBinding(_ name: String) throws {
@@ -2041,7 +2135,7 @@ struct ScriptStorage: Sendable {
                 // The native local-frame deletion path (0x69f074) also handles the
                 // temporary image allocated by the log jump's load transition.
                 guard local.elements.count == 1, !local.explicitArray,
-                      case .object(let handle) = local.first, images[handle] != nil,
+                      case .object(let handle) = local.first, images[handle] != nil || messages[handle] != nil,
                       !frames[frame].objectAliases.contains(key),
                       !global.values.contains(where: { $0.elements.contains(.object(handle)) }),
                       !frames.contains(where: { scope in
@@ -2076,6 +2170,28 @@ struct ScriptStorage: Sendable {
         global.removeValue(forKey: key)
         deletedGlobalBindings.insert(key)
         removeOwnedObjects(Set(handles))
+    }
+
+    mutating func releaseLocalMessages(fromFrame first: Int) {
+        var removed = Set<UInt64>()
+        for frame in frames.dropFirst(first) {
+            for (name, binding) in frame.locals where !frame.objectAliases.contains(name) {
+                for case .object(let handle) in binding.elements where messages[handle] != nil {
+                    removed.insert(handle)
+                }
+            }
+        }
+        guard !removed.isEmpty else { return }
+        for binding in global.values {
+            for case .object(let handle) in binding.elements { removed.remove(handle) }
+        }
+        for frame in frames.prefix(first) {
+            removed.subtract(frame.objectParameterNames.values)
+            for binding in frame.locals.values {
+                for case .object(let handle) in binding.elements { removed.remove(handle) }
+            }
+        }
+        removeOwnedObjects(removed)
     }
 
     private mutating func removeOwnedObjects(_ removed: Set<UInt64>) {
@@ -2145,16 +2261,36 @@ struct ScriptStorage: Sendable {
         try validate()
     }
 
-    mutating func setButtonResults(handle: UInt64, label: String) throws {
+    mutating func setButtonResults(handle: UInt64, label: String, resultIndex: Int32 = 0) throws {
         clearResultBindings()
         global[Data("resultobj".utf8)] = ScriptBinding(elements: [.object(handle)])
         let strings = buttonUserStrings[handle] ?? [:]
         try setConfigResultArray((0..<4).map { .string(strings[$0] ?? ($0 == 0 ? label : "")) }, string: true)
-        try resultInteger(0)
+        try resultInteger(resultIndex)
     }
 
     /// Script-created bars use monotonic handles; their original manager appends
     /// new objects and gsc scans that list from index zero.
+    mutating func setButtonEventResultRegisters(handle: UInt64) throws {
+        let integerKey = Data("resultbtnint".utf8)
+        let stringKey = Data("resultbtnstr".utf8)
+        var integers = system[integerKey]?.elements ?? Array(repeating: .integer(0), count: 4)
+        var strings = system[stringKey]?.elements ?? Array(repeating: .string(""), count: 4)
+        guard integers.count == 4, strings.count == 4 else {
+            throw ResourceError.rejected("button_event_result_register_shape")
+        }
+        for index in 0..<4 {
+            guard integers[index].integer != nil, case .string = strings[index] else {
+                throw ResourceError.rejected("button_event_result_register_type")
+            }
+            integers[index] = .integer(buttonUserIntegers[handle]?[index] ?? 0)
+            strings[index] = .string(buttonUserStrings[handle]?[index] ?? "")
+        }
+        system[integerKey] = ScriptBinding(elements: integers)
+        system[stringKey] = ScriptBinding(elements: strings)
+        try validate()
+    }
+
     mutating func setBarChangeResults() throws {
         let match = bars.filter { $0.value.changeCyclesRemaining > 0 }.min { $0.key < $1.key }
         guard let (handle, bar) = match else {
@@ -2280,6 +2416,15 @@ struct ScriptStorage: Sendable {
         let issue: String?
     }
 
+    struct SavedBuiltinIdentityCheck: Encodable, Sendable {
+        let name: String
+        let objectType: String
+        let elementCount: Int
+        let expectedCapacity: Int?
+        let status: EvidenceStatus
+        let issue: String?
+    }
+
     /// Candidate lookup for plain names in the staged global container.
     /// Keep text private and preserve each slot's original byte reference.
     func savedResultObjectChecks(from routine: SaveReaderCursor.Routine, in state: Data,
@@ -2309,8 +2454,9 @@ struct ScriptStorage: Sendable {
     }
 
     /// Stage the category-2 scalar bindings independently of object reconstruction.
-    static func stageSavedGlobalScalars(_ arrays: SaveVariableArrays) throws -> ScriptStorage {
+    static func stageSavedGlobalScalars(_ arrays: SaveVariableArrays, slotHeaderVersion: Int32 = 10) throws -> ScriptStorage {
         var staged = ScriptStorage()
+        var seenBuiltinScalars: Set<Data> = []
         for record in arrays.records {
             let name = record.textFields[0]
             let key = Data(asciiLower(name).utf8)
@@ -2329,6 +2475,14 @@ struct ScriptStorage: Sendable {
             case .objectText, .absent:
                 continue
             }
+            if slotHeaderVersion == 11, savedBuiltinScalarNames.contains(key) {
+                // These names are already supplied by the runtime's system bank.
+                guard seenBuiltinScalars.insert(key).inserted, values.count == 1,
+                      case .integer(let saved) = values[0], try staged.read(name).integer == saved else {
+                    throw ResourceError.rejected("save_builtin_scalar_identity")
+                }
+                continue
+            }
             guard staged.global[key] == nil,
                   try staged.declare(name, category: "gvar", type: type, count: values.count, validateAfter: false),
                   staged.global[key] != nil else {
@@ -2340,23 +2494,116 @@ struct ScriptStorage: Sendable {
         return staged
     }
 
+    /// Match neutral saved descriptors to objects already installed by the host.
+    func stageSavedEmptyImagePool(_ arrays: SaveVariableArrays) throws -> Bool {
+        let records = arrays.records.filter { Data(asciiLower($0.textFields[0]).utf8) == Self.imagePoolName }
+        guard !records.isEmpty else { return false }
+        guard records.count == 1, asciiLower(records[0].textFields[1]) == "ppngpool",
+              records[0].header[records[0].header.startIndex + 13] == 0,
+              arrays.hasOwnedObjectReferences(records[0]),
+              case .objectText(let elements) = records[0].values, elements.count == 1,
+              let payload = elements[0].payload, payload.baseField == 0 else {
+            throw ResourceError.rejected("saved_image_pool_identity")
+        }
+        // 0x6b6109 skips preloading for an empty list. This runtime has no
+        // resident PPNG entries, so there is no pool state to mutate here.
+        guard payload.declaredLineCount == 0, payload.lines.isEmpty else {
+            throw ResourceError.rejected("saved_image_pool_preload_unsupported")
+        }
+        return true
+    }
+
+    func savedBuiltinIdentityChecks(_ arrays: SaveVariableArrays,
+                                   searchPathPrepared: Bool = false) -> [SavedBuiltinIdentityCheck] {
+        var runtime = ScriptStorage()
+        runtime.directSoundChannelCount = directSoundChannelCount
+        runtime.readOnlySystemBank = readOnlySystemBank
+        runtime.allowSavedV11OpaqueBuiltinIdentityCandidates = true
+        let named = Dictionary(grouping: arrays.records) { Data(asciiLower($0.textFields[0]).utf8) }
+        return arrays.records.compactMap { record in
+            let name = asciiLower(record.textFields[0])
+            let type = asciiLower(record.textFields[1])
+            guard name == type || (name == "llog" && type == "slog") else { return nil }
+            let key = Data(name.utf8)
+            let elements: [SaveVariableArrays.ObjectElement]
+            if case .objectText(let values) = record.values { elements = values }
+            else { elements = [] }
+            var expectedCapacity: Int?
+            var issue: String?
+            if named[key]?.count != 1 {
+                issue = "saved_builtin_name_not_unique"
+            } else if elements.isEmpty {
+                issue = "saved_builtin_object_payload_unavailable"
+            } else if !elements.allSatisfy({ $0.builtinBaseWord == 0 }) {
+                issue = "saved_builtin_base_word_unsupported"
+            } else if !arrays.hasOwnedObjectReferences(record) {
+                issue = "saved_builtin_reference_ownership_unverified"
+            } else if name == "path" && !searchPathPrepared {
+                issue = "saved_builtin_search_path_not_staged"
+            } else if name == "snd" || name == "dsnd" {
+                let capacity = name == "snd" ? Self.indexedSoundCount : directSoundChannelCount
+                expectedCapacity = Int(capacity)
+                if elements.count != Int(capacity) {
+                    issue = "saved_builtin_sound_capacity_mismatch"
+                } else if !elements.indices.allSatisfy({ index in
+                    if case .object? = try? runtime.readIndexed(name, Int32(index)) { return true }
+                    return false
+                }) {
+                    issue = "saved_builtin_runtime_handle_unavailable"
+                }
+            } else if elements.count != 1 {
+                issue = "saved_builtin_singleton_count_mismatch"
+            } else if case .object? = try? runtime.read(name) {
+                if Self.v11OpaqueBuiltinHandle(for: key) != nil {
+                    issue = "opaque_saved_builtin_identity_only_no_methods"
+                } else {
+                    issue = nil
+                }
+            } else {
+                issue = "saved_builtin_runtime_handle_unavailable"
+            }
+            let status: EvidenceStatus = issue == nil ? .verified :
+                (issue == "opaque_saved_builtin_identity_only_no_methods" ? .inferred : .unsupported)
+            return .init(name: record.textFields[0], objectType: record.textFields[1],
+                         elementCount: elements.count, expectedCapacity: expectedCapacity,
+                         status: status, issue: issue)
+        }
+    }
+
+    func verifiedSavedBuiltinIdentityCount(_ arrays: SaveVariableArrays, searchPathPrepared: Bool = false) -> Int {
+        savedBuiltinIdentityChecks(arrays, searchPathPrepared: searchPathPrepared).count { $0.status == .verified }
+    }
+
     /// Stage only empty and canonical snd[index] reference-only object arrays.
     /// Their relation to native runtime references remains inferred.
-    mutating func stageSavedSoundAliases(_ arrays: SaveVariableArrays) throws -> Int {
+    mutating func stageSavedSoundAliases(_ arrays: SaveVariableArrays, slotHeaderVersion: Int32 = 10) throws -> Int {
         var staged = self
+        var serializedStreamReferences: [String: String] = [:]
+        if slotHeaderVersion == 11 {
+            let streamRecords = arrays.records.filter {
+                asciiLower($0.textFields[0]) == "snd" && asciiLower($0.textFields[1]) == "snd" &&
+                    $0.header[$0.header.startIndex + 13] == 0
+            }
+            if streamRecords.count == 1, case .objectText(let streams) = streamRecords[0].values,
+               streams.count == Int(Self.indexedSoundCount) {
+                for (index, element) in streams.enumerated() where element.reference == "0_snd,\(index)" {
+                    serializedStreamReferences[element.reference] = "snd[\(index)]"
+                }
+            }
+        }
         var count = 0
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "obj", record.header[record.header.startIndex + 13] == 1,
                   case .objectText(let elements) = record.values, !elements.isEmpty else { continue }
             let name = record.textFields[0], key = Data(asciiLower(name).utf8)
-            let isSoundAlias = elements.allSatisfy { element in
-                element.reference.isEmpty || (element.reference.hasPrefix("snd[") && element.reference.hasSuffix("]"))
+            let references = elements.map { serializedStreamReferences[$0.reference] ?? $0.reference }
+            let isSoundAlias = references.allSatisfy { reference in
+                reference.isEmpty || (reference.hasPrefix("snd[") && reference.hasSuffix("]"))
             }
             guard isSoundAlias else { continue }
             guard try staged.declare(name, category: "gvar", type: "obj", count: elements.count),
                   staged.global[key] != nil else { throw ResourceError.rejected("saved_sound_alias_binding_identity") }
-            for (index, element) in elements.enumerated() {
-                let text = element.reference
+            for (index, text) in references.enumerated() {
                 let handle: UInt64
                 if text.isEmpty { handle = Self.nullHandle }
                 else {
@@ -2475,14 +2722,17 @@ struct ScriptStorage: Sendable {
                                                    textureNames: [Int: [Int32: String]] = [:],
                                                    sounds: [Int: [Int32: ScriptLocation]] = [:],
                                                    resourceDetails: [Int: SavedImageResource] = [:],
-                                                   savedState: Data? = nil, program: ScriptProgram? = nil) throws -> Int {
+                                                   savedState: Data? = nil, program: ScriptProgram? = nil,
+                                                   slotHeaderVersion: Int32 = 10) throws -> Int {
         var staged = self
         var count = 0
+        staged.savedButtonTextCandidateChecks = []
         for record in arrays.records {
             let type = asciiLower(record.textFields[1])
             guard ["btn", "sbtn"].contains(type),
                   case .objectText(let elements) = record.values, !elements.isEmpty,
-                  elements.allSatisfy({ $0.reference.isEmpty && $0.buttonPayload != nil }) else { continue }
+                  arrays.hasOwnedObjectReferences(record),
+                  elements.allSatisfy({ $0.buttonPayload != nil }) else { continue }
             guard try staged.declare(record.textFields[0], category: "gvar", type: type, count: elements.count) else {
                 throw ResourceError.rejected("save_global_button_binding_identity")
             }
@@ -2605,30 +2855,62 @@ struct ScriptStorage: Sendable {
                 staged.buttonTextBounds[handle] = [rectangle[0], rectangle[1], right, bottom]
                 let hasSavedOutput = payload.rawTextCursor != 0 ||
                     payload.textStrings.prefix(2).contains(where: { $0.length != 0 })
+                var textRestoreIssueCodes: [String] = []
+                let primary = payload.textStrings[0]
+                let secondary = payload.textStrings[1]
+                let secondaryDuplicateCandidate = Self.isV11DuplicateSavedButtonText(
+                    primary: primary, secondary: secondary, cursor: payload.rawTextCursor,
+                    slotHeaderVersion: slotHeaderVersion)
                 if hasSavedOutput {
                     // TButtonLib and TMessageLib share the 189-byte text
-                    // record. For enabled buttons, accept only a completely
-                    // committed primary buffer and an empty secondary buffer.
-                    let primary = payload.textStrings[0]
-                    if staged.enabledButtons.contains(handle), payload.rawImageEnableFlag == 1,
-                       payload.rawCheckByte != nil, payload.rawLockByte != nil,
-                       payload.rawAsEnabled <= 1, payload.rawApEnabled <= 1,
-                       primary.length > 0, primary.length <= 16_384,
-                       primary.length == Int(payload.rawTextCursor) * 2,
-                       payload.textStrings[1].length == 0, let savedState,
-                       let committed = try? primary.utf16Text(in: savedState),
-                       committed.data(using: .utf16LittleEndian)?.sha256Hex == primary.sha256,
-                       let output = try? MessageObject.parseOutput(committed) {
-                        var restored = text
-                        restored.committedRawOutput = committed
-                        restored.committedOutput = output
-                        if restored.primaryTextWriteCandidate() != nil {
-                            text = restored
+                    // record. V11's duplicated secondary slot is inferred only
+                    // when the saved bytes and full primary cursor match.
+                    if !staged.enabledButtons.contains(handle) { textRestoreIssueCodes.append("button_not_enabled") }
+                    if payload.rawImageEnableFlag != 1 { textRestoreIssueCodes.append("image_enable_flag_not_one") }
+                    if payload.rawCheckByte == nil { textRestoreIssueCodes.append("check_byte_unavailable") }
+                    if payload.rawLockByte == nil { textRestoreIssueCodes.append("lock_byte_unavailable") }
+                    if payload.rawAsEnabled > 1 || payload.rawApEnabled > 1 {
+                        textRestoreIssueCodes.append("text_enable_flags_outside_profile")
+                    }
+                    if primary.length == 0 || primary.length > 16_384 {
+                        textRestoreIssueCodes.append("primary_buffer_length_outside_profile")
+                    }
+                    if primary.length != Int(payload.rawTextCursor) * 2 {
+                        textRestoreIssueCodes.append("primary_cursor_length_mismatch")
+                    }
+                    if secondary.length != 0 && !secondaryDuplicateCandidate {
+                        textRestoreIssueCodes.append("secondary_buffer_nonempty")
+                    }
+                    var committedText: String?
+                    if let savedState,
+                       let value = try? primary.utf16Text(in: savedState),
+                       value.data(using: .utf16LittleEndian)?.sha256Hex == primary.sha256 {
+                        committedText = value
+                    } else {
+                        textRestoreIssueCodes.append(savedState == nil
+                            ? "saved_text_state_unavailable" : "primary_buffer_decode_or_hash_mismatch")
+                    }
+                    if textRestoreIssueCodes.isEmpty, let committedText {
+                        if let output = try? MessageObject.parseOutput(committedText) {
+                            var restored = text
+                            restored.committedRawOutput = committedText
+                            restored.committedOutput = output
+                            if restored.primaryTextWriteCandidate() != nil {
+                                text = restored
+                            } else {
+                                textRestoreIssueCodes.append("primary_text_write_candidate_unavailable")
+                            }
+                        } else {
+                            textRestoreIssueCodes.append("primary_output_parse_unsupported")
                         }
                     }
                 }
-                if hasSavedOutput, text.committedRawOutput == "" {
+                let unresolvedSavedOutput = hasSavedOutput && text.committedRawOutput == ""
+                if unresolvedSavedOutput {
                     staged.unknownSavedButtonText.insert(handle)
+                    if textRestoreIssueCodes.isEmpty { textRestoreIssueCodes.append("committed_primary_buffer_empty") }
+                }
+                if unresolvedSavedOutput || secondaryDuplicateCandidate {
                     if let savedState, rectangle == [rectangle[0], rectangle[1], right, bottom],
                        payload.fixedRecordOffset >= 0, payload.fixedRecordOffset <= savedState.count,
                        189 <= savedState.count - payload.fixedRecordOffset,
@@ -2643,6 +2925,23 @@ struct ScriptStorage: Sendable {
                             fixedRecord: savedState.subdata(in: payload.fixedRecordOffset..<(payload.fixedRecordOffset + 189)),
                             strings: values)
                     }
+                }
+                if hasSavedOutput {
+                    let textRestored = text.committedRawOutput?.isEmpty == false
+                    staged.savedButtonTextCandidateChecks.append(.init(
+                        objectDecodedOffset: payload.decodedOffset,
+                        enabled: staged.enabledButtons.contains(handle),
+                        imageEnableFlag: payload.rawImageEnableFlag,
+                        checkByteAvailable: payload.rawCheckByte != nil,
+                        lockByteAvailable: payload.rawLockByte != nil,
+                        asEnabledFlag: payload.rawAsEnabled,
+                        apEnabledFlag: payload.rawApEnabled,
+                        secondaryDuplicateCandidate: secondaryDuplicateCandidate,
+                        primaryByteLength: payload.textStrings[0].length,
+                        secondaryByteLength: payload.textStrings[1].length,
+                        cursor: payload.rawTextCursor,
+                        status: textRestored ? (secondaryDuplicateCandidate ? .inferred : .verified) : .unsupported,
+                        issueCodes: textRestored ? [] : textRestoreIssueCodes))
                 }
                 staged.buttonText[handle] = text
                 if let placement = payload.staticPlacement {
@@ -2675,9 +2974,8 @@ struct ScriptStorage: Sendable {
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "timer",
                   case .objectText(let elements) = record.values, elements.count == 1,
-                  elements.allSatisfy({ element in
-                      element.reference.isEmpty && element.timerPayload?.isInactiveWithoutCallback == true
-                  }) else { continue }
+                  arrays.hasOwnedObjectReferences(record),
+                  elements[0].timerPayload?.isInactiveWithoutCallback == true else { continue }
             let name = record.textFields[0]
             guard try staged.declare(name, category: "gvar", type: "timer", count: elements.count),
                   let binding = staged.global[Data(asciiLower(name).utf8)],
@@ -2705,7 +3003,7 @@ struct ScriptStorage: Sendable {
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "timer",
                   case .objectText(let elements) = record.values, elements.count == 1,
-                  let element = elements.first, element.reference.isEmpty,
+                  arrays.hasOwnedObjectReferences(record), let element = elements.first,
                   let timer = element.timerPayload, timer.enabledByte != 0 else { continue }
             guard timer.isSupportedEnabledCallbackTimer, let program,
                   timer.callbackStrings.count == 2 else {
@@ -2753,13 +3051,14 @@ struct ScriptStorage: Sendable {
                                             resources: [Int: SavedImageResource]) throws -> Int {
         let messageRecords = arrays.records.filter { asciiLower($0.textFields[1]) == "msg" }
         let complete = messageRecords.allSatisfy { record in
-            guard case .objectText(let elements) = record.values else { return false }
+            guard case .objectText(let elements) = record.values,
+                  arrays.hasOwnedObjectReferences(record) else { return false }
             guard let binding = global[Data(asciiLower(record.textFields[0]).utf8)],
                   binding.elements.count == elements.count else { return false }
             return zip(elements, binding.elements).allSatisfy { element, value in
                 guard let payload = element.messagePayload,
                       case .object(let handle) = value else { return false }
-                return element.reference.isEmpty && payload.decodedOffset >= 0 && messages[handle] != nil
+                return payload.decodedOffset >= 0 && messages[handle] != nil
             }
         }
         if complete { return messageRecords.count }
@@ -2775,7 +3074,7 @@ struct ScriptStorage: Sendable {
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "msg",
                   case .objectText(let elements) = record.values, !elements.isEmpty else { continue }
-            guard elements.allSatisfy({ $0.reference.isEmpty && $0.messagePayload != nil }),
+            guard arrays.hasOwnedObjectReferences(record), elements.allSatisfy({ $0.messagePayload != nil }),
                   try staged.declare(record.textFields[0], category: "gvar", type: "msg", count: elements.count),
                   let binding = staged.global[Data(asciiLower(record.textFields[0]).utf8)],
                   binding.elements.count == elements.count else {
@@ -2827,7 +3126,9 @@ struct ScriptStorage: Sendable {
                         throw ResourceError.rejected("saved_message_background_resource_unresolved:object=\(payload.decodedOffset)")
                     }
                     let resourceSlots = Set(resource.boundTextures.keys)
-                    let savedSlots = Set(payload.textureSlots.map { Int32($0.index) })
+                    let savedSlots = Set(payload.textureSlots.lazy
+                        .filter { !arrays.isRedundantMessageBaseTexture($0, base: payload.imageSource) }
+                        .map { Int32($0.index) })
                     guard resourceSlots == savedSlots else {
                         throw ResourceError.rejected(
                             "saved_message_background_texture_slots_unresolved:object=\(payload.decodedOffset):resource=\(resourceSlots.sorted()):saved=\(savedSlots.sorted())")
@@ -2937,7 +3238,8 @@ struct ScriptStorage: Sendable {
             let type = asciiLower(record.textFields[1])
             guard ["img", "simg"].contains(type),
                   case .objectText(let elements) = record.values, !elements.isEmpty,
-                  elements.allSatisfy({ $0.reference.isEmpty && $0.imagePayload != nil }) else { continue }
+                  arrays.hasOwnedObjectReferences(record),
+                  elements.allSatisfy({ $0.imagePayload != nil }) else { continue }
             guard try staged.declare(record.textFields[0], category: "gvar", type: type, count: elements.count) else {
                 throw ResourceError.rejected("save_global_image_binding_identity")
             }
