@@ -9,6 +9,14 @@ __pycache__/
 # Local research material and tools
 /private/
 /docs/
+/docs/*
+!/docs/
+!/docs/README.md
+!/docs/41-code-architecture.md
+!/docs/42-series-product-vision.md
+!/docs/43-series-support-matrix.md
+!/docs/44-series-technical-architecture.md
+!/docs/45-parallel-worktrees.md
 /reports/
 /tools/
 /tests/
