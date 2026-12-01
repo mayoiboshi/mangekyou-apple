@@ -689,21 +689,34 @@ public struct ScriptMachine: Sendable {
         let sha256: String
         var systemDataSHA256: String? = nil
     }
-    package struct PrimarySaveRequest: Sendable {
-        package let priority: Int32
+    public struct PrimarySaveRequest: Sendable {
+        public enum Kind: Sendable, Equatable {
+            case diskSlot, temporaryLogCheckpoint, persistentMemoryCheckpoint
+        }
+
+        public let priority: Int32
         package let name: String
         fileprivate var memoryOptions: Int32? = nil
         fileprivate var temporaryMode: Int32? = nil
         fileprivate var macSafetyBackupWithoutThumbnail = false
         fileprivate var temporary: Bool { temporaryMode != nil }
-        package var needsThumbnail: Bool { memoryOptions == nil && !macSafetyBackupWithoutThumbnail }
+        public var needsThumbnail: Bool { memoryOptions == nil && !macSafetyBackupWithoutThumbnail }
+        public var kind: Kind {
+            if temporary { return .temporaryLogCheckpoint }
+            return memoryOptions == nil ? .diskSlot : .persistentMemoryCheckpoint
+        }
         package var isMacExceptionBackup: Bool { macSafetyBackupWithoutThumbnail }
         fileprivate let metadata: [String]
         fileprivate let resumeIndex: Int
     }
     package var allowPrimarySave = false
     public var allowTemporaryLogCheckpoints = false
-    package private(set) var primarySaveRequest: PrimarySaveRequest?
+    public private(set) var primarySaveRequest: PrimarySaveRequest?
+
+    /// Enable host-published saves only after the verified save context is configured.
+    public mutating func setFourthTitlePrimarySaveEnabled(_ enabled: Bool) {
+        allowPrimarySave = enabled && saveDirectory != nil && saveHeaderTemplate != nil && systemDataSaveTarget != nil
+    }
     var saveWriteHandler: (@Sendable (String, [String], ScriptStorage, String?) throws -> SlotPublication)?
     private struct SystemDataSaveTarget: Sendable {
         let name: String
@@ -1159,6 +1172,7 @@ public struct ScriptMachine: Sendable {
         let storage: ScriptStorage
         let program: ScriptProgram
         let resumeIndex: Int
+        var failedPublication = false
     }
     private var memoryCheckpoints: [Data: LogJumpCheckpoint] = [:]
     private var logJumpLimit = 16
@@ -2621,7 +2635,7 @@ public struct ScriptMachine: Sendable {
             location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98"
     }
 
-    package var isWaitingForStartupBackupConfirmation: Bool {
+    public var isWaitingForStartupBackupConfirmation: Bool {
         guard isWaitingForLoadConfirmation, storage.linkedPrimaryPlayMode == nil else { return false }
         return storage.frames.contains { frame in
             guard let caller = frame.returnProgram, let next = frame.returnIndex,
@@ -3348,6 +3362,37 @@ public struct ScriptMachine: Sendable {
         phase == .stopped && pendingMemoryCheckpointRestore != nil && storage.linkedPrimaryPlayMode == nil
     }
 
+    public enum FourthTitleInPlaceRestore: Sendable, Equatable {
+        case startupBackup, memoryCheckpoint
+    }
+
+    public var pendingFourthTitleInPlaceRestore: FourthTitleInPlaceRestore? {
+        if stoppedAtStartupBackupLoad { return .startupBackup }
+        if stoppedAtMemoryCheckpointLoad { return .memoryCheckpoint }
+        return nil
+    }
+
+    /// Stage the saved continuation without replacing the current machine on failure.
+    public mutating func resumeFourthTitleInPlaceSave() throws -> Int {
+        guard let request = pendingFourthTitleInPlaceRestore else {
+            throw ResourceError.rejected("in_place_save_restore_not_pending")
+        }
+        var staged = self
+        let audio = request == .startupBackup
+            ? try staged.adoptStartupBackupCandidate(directBufferBytes: nil)
+            : try staged.adoptMemoryCheckpointCandidate(directBufferBytes: nil)
+        guard audio.gaps.isEmpty else { throw ResourceError.rejected(audio.gaps[0].reason) }
+        self = staged
+        return audio.scheduledStreams + audio.scheduledDirectSounds
+    }
+
+    public mutating func declineFourthTitleInPlaceSave() throws {
+        guard pendingFourthTitleInPlaceRestore != nil else {
+            throw ResourceError.rejected("in_place_save_restore_not_pending")
+        }
+        try continueAfterFailedInPlaceSaveRestore()
+    }
+
     package func stageResearchSelectionCheckpointRestore() throws -> (machine: ScriptMachine, sha256: String, boundary: ScriptLocation)? {
         guard storage.linkedPrimaryPlayMode == nil, systemTaskRequest == nil, phase != .stopped, phase != .finished else {
             throw ResourceError.rejected("selection_checkpoint_probe_requires_restored_primary")
@@ -3664,10 +3709,13 @@ public struct ScriptMachine: Sendable {
         restored.saveSources = saveSources
         restored.saveHeaderTemplate = saveHeaderTemplate
         restored.inferSaveStateSeed = inferSaveStateSeed
+        restored.inspectSaveRestoreBoundary = inspectSaveRestoreBoundary
         restored.retainExperimentalSaveCandidate = retainExperimentalSaveCandidate
         restored.saveImageFilterValidator = saveImageFilterValidator
         restored.researchVideoSaveProfiles = researchVideoSaveProfiles
+        // The current host still owns live sound handoffs after adoption.
         restored.allowLiveSoundSwapHandoff = allowLiveSoundSwapHandoff
+        restored.allowLiveSoundPositionQuery = allowLiveSoundPositionQuery
         restored.directSoundLockMilliseconds = directSoundLockMilliseconds
         restored.savedMotionUpdateThreshold = savedMotionUpdateThreshold
         // Explicit label-research options belong to the host session, not to
@@ -3761,6 +3809,7 @@ public struct ScriptMachine: Sendable {
         restored.storage.sessionSaveNames = previous.storage.sessionSaveNames
         restored.storage.sessionSaveMetadata = previous.storage.sessionSaveMetadata
         restored.storage.sessionSaveThumbnails = previous.storage.sessionSaveThumbnails
+        restored.storage.system = previous.storage.system
         restored.storage.systemNameSlots = previous.storage.systemNameSlots
         restored.storage.lineLogValues = previous.storage.lineLogValues
         restored.storage.fileLogValues = previous.storage.fileLogValues
@@ -3782,6 +3831,7 @@ public struct ScriptMachine: Sendable {
         if let skipMode = try? previous.storage.read("#SkipMode").integer {
             try restored.storage.write("#SkipMode", .integer(skipMode))
         }
+        try restored.storage.validate()
         self = restored
     }
 
@@ -4225,6 +4275,35 @@ public struct ScriptMachine: Sendable {
         try failPrimarySave(error)
     }
 
+    /// Complete the suspended save with live audio positions and a host-rendered thumbnail.
+    /// Unsupported audio state or publication failures are returned to the script as a failed save.
+    public mutating func finishFourthTitlePrimarySave(
+        streamPositions: [Int32: Int32],
+        streamPans: [Int32: SavedStreamPanSample], streamVolumes: [Int32: SavedDelayedVolumeSample],
+        streamRepeats: [Int32: SavedFiniteRepeatSample], thumbnail: Data
+    ) throws -> String? {
+        guard let request = primarySaveRequest, !request.temporary else {
+            throw ResourceError.rejected("disk_save_not_pending")
+        }
+        do {
+            if request.needsThumbnail && thumbnail.isEmpty {
+                throw ResourceError.rejected("save_thumbnail_unavailable")
+            }
+            try publishPrimarySave(streamPositions: streamPositions, streamPans: streamPans, streamVolumes: streamVolumes,
+                                   streamRepeats: streamRepeats, thumbnail: thumbnail)
+        } catch {
+            try failPrimarySave(error)
+        }
+        return lastSaveWriteIssue
+    }
+
+    public mutating func declineFourthTitlePrimarySave(_ error: Error) throws {
+        guard let request = primarySaveRequest, !request.temporary else {
+            throw ResourceError.rejected("disk_save_not_pending")
+        }
+        try failPrimarySave(error)
+    }
+
     public func canUseDialogueLogJump(_ handle: UInt64) -> Bool {
         guard let strings = storage.buttonUserStrings[handle],
               strings[0].map(asciiLower) == "@@!logjump", let name = strings[1] else { return false }
@@ -4299,7 +4378,7 @@ public struct ScriptMachine: Sendable {
             // Preserve the bounded runtime snapshot used by the script's retry loop.
             // It remains distinct from an encoded checkpoint that can be adopted.
             memoryCheckpoints[Data(asciiLower(request.name).utf8)] = .init(name: request.name, options: options,
-                mode: 2, storage: storage, program: program, resumeIndex: request.resumeIndex)
+                mode: 2, storage: storage, program: program, resumeIndex: request.resumeIndex, failedPublication: true)
         }
         storage.clearResultBindings()
         try storage.resultInteger(0)
@@ -4642,7 +4721,7 @@ public struct ScriptMachine: Sendable {
         package let position: Int32
         package let remainingFrames: Int32?
 
-        package init?(playbackStep: Int, controlToken: UUID, normalizedPan: Float,
+        public init?(playbackStep: Int, controlToken: UUID, normalizedPan: Float,
                       delay: Int32 = 0, elapsedMilliseconds: Double = 0, started: Bool = false) {
             guard (-1...1).contains(normalizedPan), delay >= 0,
                   elapsedMilliseconds.isFinite, elapsedMilliseconds >= 0 else { return nil }
@@ -4667,7 +4746,7 @@ public struct ScriptMachine: Sendable {
         package let remaining: Int32
         package let positionMilliseconds: Int32
 
-        package init?(playbackStep: Int, requested: Int32, remaining: Int32, positionSeconds: Double) {
+        public init?(playbackStep: Int, requested: Int32, remaining: Int32, positionSeconds: Double) {
             guard requested > 0, (0...requested).contains(remaining), positionSeconds >= 0,
                   let milliseconds = Int32(exactly: (positionSeconds * 1_000).rounded(.down)) else { return nil }
             self.playbackStep = playbackStep
@@ -4683,7 +4762,7 @@ public struct ScriptMachine: Sendable {
         package let remainingFrames: Int32
         package let baselineVolume: Int32?
 
-        package init?(playbackStep: Int, change: SoundControlChange, elapsedMilliseconds: Double,
+        public init?(playbackStep: Int, change: SoundControlChange, elapsedMilliseconds: Double,
                       baselineGain: Float?, started: Bool) {
             guard change.delay > 0, elapsedMilliseconds.isFinite, elapsedMilliseconds >= 0 else { return nil }
             self.playbackStep = playbackStep
@@ -6594,10 +6673,13 @@ public struct ScriptMachine: Sendable {
         if hasActors, let aliases = storage.voiceActorAliases {
             actorHash = try JSONEncoder().encode(aliases).sha256Hex
         } else { actorHash = hasActors ? storage.researchExpectedActorAliasSHA256 : nil }
+        // The next window must apply stored display overrides even when this window already did.
+        let hasDisplayOverrides = !storage.configDisplayOverrides.isEmpty
+        let needsDisplayHostUpdate = hasDisplayOverrides || storage.configDisplayRefreshRequested
         let overlay = ResearchConfigurationOverlay(schemaVersion: 1, baseConfigurationSHA256: sha,
             messageValues: storage.configMessageOverrides, messageAlphaNeedsRendering: storage.configMessageAlphaNeedsRendering,
-            displayValues: storage.configDisplayOverrides.isEmpty ? nil : storage.configDisplayOverrides,
-            displayNeedsHostUpdate: storage.configDisplayNeedsHostUpdate ? true : nil,
+            displayValues: hasDisplayOverrides ? storage.configDisplayOverrides : nil,
+            displayNeedsHostUpdate: needsDisplayHostUpdate ? true : nil,
             displayRefreshRequested: storage.configDisplayRefreshRequested ? true : nil,
             actorVolumes: storage.actorVolumeOverrides, actorMutes: storage.actorMuteOverrides, actorAliasSHA256: actorHash,
             audioVolumes: storage.configVoiceValues, audioMutes: storage.configVoiceModes, fonts: fonts)
@@ -12519,8 +12601,15 @@ public struct ScriptMachine: Sendable {
                             saveResumeBoundary = nil
                         }
                         if usesMemory {
-                            guard memoryCheckpoints[key] == nil else {
-                                throw ResourceError.rejected("memory_checkpoint_restore_unsupported")
+                            if let snapshot = memoryCheckpoints[key] {
+                                guard snapshot.failedPublication, allowPrimarySave, candidate.linkedPrimaryPlayMode == nil else {
+                                    throw ResourceError.rejected("memory_checkpoint_restore_unsupported")
+                                }
+                                // Preserve the failure result for a verified save that could not publish.
+                                candidate.clearResultBindings()
+                                try candidate.resultInteger(0)
+                                action = "memory_checkpoint_restore_publication_failed"
+                                break
                             }
                             if let index = candidate.serializedMemoryCheckpointIndex(named: name) {
                                 memoryStream = candidate.serializedMemoryCheckpoints[index].stream

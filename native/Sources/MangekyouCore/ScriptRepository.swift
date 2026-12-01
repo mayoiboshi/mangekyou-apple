@@ -127,7 +127,12 @@ public struct ScriptModuleCatalog: Sendable {
             let relative = try relativeResourcePath(raw, currentSourceFile: currentSourceFile)
             let key = try Self.key(relative)
             if indexedResourceKeys?.contains(key) == true || groups[key] != nil { return relative }
-            return try Self.normalizedRelativePath(raw, startingAt: [])
+            do {
+                return try Self.normalizedRelativePath(raw, startingAt: [])
+            } catch ResourceError.rejected("resource_path_escapes_catalog") {
+                // The validated source-relative path is the only catalog candidate.
+                return relative
+            }
         }
         _ = try Self.key(raw)
         guard let source = reference(forPhysical: currentSourceFile) else { throw ResourceError.rejected("resource_current_module_not_in_catalog") }
@@ -181,20 +186,19 @@ public struct ScriptModuleCatalog: Sendable {
         guard (0...2000).contains(expectedConflictCount) else {
             throw ResourceError.rejected("data8_replay_conflict_count_outside_profile")
         }
-        var conflictCount = 0
-        for logical in Set(entries.map(\.logicalPath)).sorted() {
-            let variants = try variants(for: logical)
+        var candidates: [Data: Data] = [:]
+        for (key, variants) in groups {
             guard Set(variants.map(\.sourceSHA256)).count > 1 else { continue }
-            conflictCount += 1
             let data8 = variants.filter { $0.sourceFile.lowercased().hasPrefix("data8.pack/") }
             guard data8.count == 1 else {
                 throw ResourceError.rejected("data8_replay_conflict_candidate_not_unique")
             }
-            try select(sourceFile: data8[0].sourceFile)
+            candidates[key] = Data(data8[0].sourceFile.utf8)
         }
-        guard conflictCount == expectedConflictCount else {
+        guard candidates.count == expectedConflictCount else {
             throw ResourceError.rejected("data8_replay_conflict_count_mismatch")
         }
+        selections.merge(candidates, uniquingKeysWith: { _, candidate in candidate })
     }
 
     public func resolve(_ logical: String) throws -> ScriptModuleReference {

@@ -266,7 +266,7 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(interlace.displayConfigurationHostRequest?.interlace, 1)
     }
 
-    func testFullscreenOverrideSurvivesConfigSystemTaskReturn() throws {
+    func testFullscreenOverrideSurvivesConfigSystemTaskReturnAndReopen() throws {
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".build/config-system-task-persistence-test/" + UUID().uuidString)
@@ -288,20 +288,31 @@ final class ScriptTests: XCTestCase {
         let catalog = try ScriptModuleCatalog(entries: sources.map {
             ScriptModuleReference(logicalPath: $0.0, sourceFile: $0.2, sourceSHA256: $0.1.sha256Hex)
         })
-        let repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
+        let safeDirectory = try SafeDirectory(directory)
+        let repository = try ScriptRepository(directory: safeDirectory, catalog: catalog)
         let config = try ScriptTable(data: Data("FullScreen=0\nInterlace=0\n".utf8), relativePath: "config.txt")
-        var primary = try ScriptMachine(
-            program: ScriptProgram(ScriptDocument(data: root, relativePath: "root.s")),
+        let fresh = try ScriptMachine(program: ScriptProgram(ScriptDocument(data: root, relativePath: "root.s")),
             allowExperimental: true, repository: repository, configuration: config)
+        var primary = fresh
+        XCTAssertNil(try primary.restoreFourthTitleConfiguration(from: safeDirectory))
         try primary.run()
         XCTAssertEqual(primary.phase, .waitingForSystemTask)
 
         var task = try primary.startSystemLoadTask()
-        try task.run(stepQuota: 100)
+        try primary.runSystemLoadTask(&task)
         XCTAssertNil(task.stopReason)
         XCTAssertEqual(task.phase, .finished)
-        try primary.finishSystemLoadTask(task)
+        var conflicting = primary
+        let digest = try primary.finishFourthTitleConfiguration(task, in: safeDirectory, expectedSHA256: nil)
         XCTAssertEqual(primary.phase, .ready)
+        XCTAssertThrowsError(try conflicting.finishFourthTitleConfiguration(task, in: safeDirectory, expectedSHA256: nil))
+        XCTAssertEqual(conflicting.phase, .waitingForSystemTask)
+        XCTAssertTrue(conflicting.abortSystemLoad())
+        XCTAssertNil(conflicting.displayConfigurationHostRequest)
+
+        var reopened = fresh
+        XCTAssertEqual(try reopened.restoreFourthTitleConfiguration(from: safeDirectory), digest)
+        XCTAssertEqual(reopened.displayConfigurationHostRequest?.fullScreen, 1)
         let request = try XCTUnwrap(primary.displayConfigurationHostRequest)
         XCTAssertEqual(request.fullScreen, 1)
         XCTAssertTrue(request.refreshRequested)
@@ -309,6 +320,13 @@ final class ScriptTests: XCTestCase {
             appliedFullScreenValue: 1, refreshed: true)
         XCTAssertNil(primary.displayConfigurationHostRequest)
         XCTAssertEqual(primary.summary.displayConfigurationHostStatus, .verified)
+
+        let acknowledgedOverlay = try primary.encodeResearchConfigurationOverlay()
+        try safeDirectory.replaceAtomically("Configuration.json", data: acknowledgedOverlay,
+            expectedDestination: .sha256(digest))
+        var nextWindow = fresh
+        XCTAssertEqual(try nextWindow.restoreFourthTitleConfiguration(from: safeDirectory), acknowledgedOverlay.sha256Hex)
+        XCTAssertEqual(nextWindow.displayConfigurationHostRequest?.fullScreen, 1)
     }
 
     func testInitialMessageConfigurationQueries() throws {
@@ -696,11 +714,11 @@ final class ScriptTests: XCTestCase {
             catalog: ScriptModuleCatalog(entries: [reference]))
         let program = try ScriptProgram(ScriptDocument(data: source, relativePath: sourceFile))
         var safeWait = try ScriptMachine(program: program, allowExperimental: true, repository: repository)
-        safeWait.allowPrimarySave = true
         try safeWait.setReadOnlySaveSlots([], directory: SafeDirectory(directory),
                                           headerTemplate: Data(repeating: 0, count: 40))
         try safeWait.configureSystemDataSave(name: "SystemData.dat", headerTemplate: Data(repeating: 0, count: 44),
                                              expectedSHA256: nil)
+        safeWait.setFourthTitlePrimarySaveEnabled(true)
         try safeWait.run()
         XCTAssertEqual(safeWait.phase, .waitingForEvent)
 
@@ -728,7 +746,24 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(reader.routines.last?.rawState, 2)
         XCTAssertGreaterThan(reader.routines.last?.eventLabel.length ?? 0, 0)
 
-        try safeWait.failPrimarySave(ResourceError.rejected("controlled_write_failure"))
+        var saved = safeWait
+        XCTAssertEqual(saved.primarySaveRequest?.kind, .diskSlot)
+        XCTAssertNil(try saved.finishFourthTitlePrimarySave(
+            streamPositions: [:], streamPans: [:], streamVolumes: [:], streamRepeats: [:], thumbnail: Data()))
+        XCTAssertEqual(saved.phase, .ready)
+        XCTAssertNil(saved.primarySaveRequest)
+        let slot = try SafeDirectory(directory).read("ExceptionBackup.svd")
+        let seed = try SaveEnvelope.validatedSlotSeed(slot, clearTemplate: Data(repeating: 0, count: 40))
+        let state = try SaveEnvelope.decodeSlotState(slot, seed: seed)
+        let savedReader = try SaveReaderCursor(threadState: state)
+        var savedRepository = repository
+        let resume = try savedReader.resolveResumeInstruction(in: state, repository: &savedRepository)
+        XCTAssertEqual(resume.location.sourceFile, sourceFile)
+        XCTAssertEqual(resume.program.document.records[resume.index].location.lineNumber, 3)
+        _ = try SaveSystemData(data: SafeDirectory(directory).read("SystemData.dat"),
+                               headerTemplate: Data(repeating: 0, count: 44))
+
+        try safeWait.declineFourthTitlePrimarySave(ResourceError.rejected("controlled_write_failure"))
         XCTAssertEqual(safeWait.phase, .ready)
         XCTAssertEqual(safeWait.lastSaveWriteIssue, "controlled_write_failure")
         try safeWait.run()

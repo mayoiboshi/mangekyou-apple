@@ -3,32 +3,32 @@ import Foundation
 
 /// Counts finite repeats from successful end-of-stream callbacks. AVAudioPlayer
 /// retains its configured loop count, so it cannot supply this checkpoint.
-package final class StreamRepeatCounter: @unchecked Sendable {
+public final class StreamRepeatCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var requested: Int32 = 0
     private var remaining: Int32 = 0
     private var terminal = false
 
-    package init() {}
+    public init() {}
 
-    package var configuredRepeats: Int32 {
+    public var configuredRepeats: Int32 {
         lock.lock()
         defer { lock.unlock() }
         return requested
     }
 
-    package func configure(_ repeats: Int32, player: AVAudioPlayer) {
+    public func configure(_ repeats: Int32, remaining savedRemaining: Int32? = nil, player: AVAudioPlayer) {
         lock.lock()
         defer { lock.unlock() }
         guard !terminal else { return }
         requested = repeats
-        remaining = repeats
+        remaining = savedRemaining ?? repeats
         player.numberOfLoops = repeats < 0 ? -1 : 0
     }
 
     /// A nil outcome means the active stream has another pass, or the owner
     /// already stopped it and a late delegate callback has nothing to do.
-    package func finished(_ player: AVAudioPlayer, succeeded: Bool) -> Bool? {
+    public func finished(_ player: AVAudioPlayer, succeeded: Bool) -> Bool? {
         lock.lock()
         defer { lock.unlock() }
         guard !terminal else { return nil }
@@ -45,7 +45,7 @@ package final class StreamRepeatCounter: @unchecked Sendable {
         return succeeded
     }
 
-    package func checkpoint(_ player: AVAudioPlayer) -> (seconds: Double, requested: Int32, remaining: Int32)? {
+    public func checkpoint(_ player: AVAudioPlayer) -> (seconds: Double, requested: Int32, remaining: Int32)? {
         lock.lock()
         defer { lock.unlock() }
         guard !terminal, requested > 0, player.isPlaying else { return nil }
@@ -54,7 +54,7 @@ package final class StreamRepeatCounter: @unchecked Sendable {
         return (seconds, requested, remaining)
     }
 
-    package func stop(_ player: AVAudioPlayer) {
+    public func stop(_ player: AVAudioPlayer) {
         lock.lock()
         terminal = true
         lock.unlock()

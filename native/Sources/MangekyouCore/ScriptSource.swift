@@ -56,7 +56,10 @@ public struct ScriptSource: Sendable {
     public init(data: Data, relativePath: String) throws {
         _ = try SafeDirectory.components(relativePath)
         guard data.count <= 16 * 1024 * 1024 else { throw ResourceError.rejected("script_source_byte_limit") }
-        self.data = data; self.relativePath = relativePath; sha256 = data.sha256Hex
+        // Scalar and location ranges use zero-based offsets within the script.
+        self.data = data.startIndex == 0 ? data : Data(data)
+        self.relativePath = relativePath
+        sha256 = data.sha256Hex
         let bytes = Array(data)
         if data.starts(with: [0xff,0xfe]) { encoding = "utf-16-le"; bomBytes = 2 }
         else if data.starts(with: [0xfe,0xff]) { encoding = "utf-16-be"; bomBytes = 2 }

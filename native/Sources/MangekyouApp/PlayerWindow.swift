@@ -398,41 +398,6 @@ private struct PlayerState: Sendable {
     let audioConversions: Int
 }
 
-private struct PlaybackCache<Key: Hashable, Value> {
-    private struct Entry {
-        let value: Value
-        let cost: Int
-        var lastUse: UInt64
-    }
-
-    let byteLimit: Int
-    let entryLimit: Int
-    private var entries: [Key: Entry] = [:]
-    private var bytes = 0
-    private var clock: UInt64 = 0
-
-    mutating func value(for key: Key) -> Value? {
-        guard var entry = entries[key] else { return nil }
-        clock += 1
-        entry.lastUse = clock
-        entries[key] = entry
-        return entry.value
-    }
-
-    mutating func insert(_ value: Value, for key: Key, cost: Int) {
-        guard cost <= byteLimit else { return }
-        if let previous = entries.removeValue(forKey: key) { bytes -= previous.cost }
-        while cost > byteLimit - bytes || entries.count >= entryLimit {
-            guard let oldest = entries.min(by: { $0.value.lastUse < $1.value.lastUse }) else { break }
-            bytes -= oldest.value.cost
-            entries.removeValue(forKey: oldest.key)
-        }
-        clock += 1
-        entries[key] = Entry(value: value, cost: cost, lastUse: clock)
-        bytes += cost
-    }
-}
-
 private func writeDisplayConfigurationTrace(_ message: String) {
     guard ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" else { return }
     let data = Data((message + "\n").utf8)
@@ -530,6 +495,9 @@ private actor PlayerSession {
     private var streamVolumesForSave: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:]
     private var streamRepeatsForSave: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:]
     private let saveDirectory: SafeDirectory?
+    private let configurationDirectory: SafeDirectory?
+    private var configurationDigest: String?
+    let configurationRestoreIssue: String?
     private var saveWriteWarning: String?
     private var restoredDisplay: CGImage?
     private var systemCaptures: [ScriptLocation: CGImage] = [:]
@@ -833,6 +801,16 @@ private actor PlayerSession {
             },
             saveTextureJPEGEncoder: ResourceImage.jpegRepresentation,
             retainFullTrace: false)
+        do {
+            let directory = try Self.openConfigurationDirectory(saveDirectory: saveDirectory,
+                readOnlyRoots: [assets.root, replayDirectory, gameDirectory])
+            configurationDigest = try machine.restoreFourthTitleConfiguration(from: directory)
+            configurationDirectory = directory
+            configurationRestoreIssue = nil
+        } catch {
+            configurationDirectory = nil
+            configurationRestoreIssue = String(describing: error)
+        }
         if let directSoundSettings {
             try machine.configureDirectSoundHost(channelCount: directSoundSettings.channelCount,
                                                  lockMilliseconds: directSoundSettings.lockMilliseconds)
@@ -3636,7 +3614,27 @@ private actor PlayerSession {
         return true
     }
 
+    private static func openConfigurationDirectory(saveDirectory: SafeDirectory?,
+                                                    readOnlyRoots: [URL]) throws -> SafeDirectory {
+        if let saveDirectory {
+            return try saveDirectory.ensureSubdirectory("FourthTitleConfiguration")
+        }
+        let support = try FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: false)
+        let name = "MangekyouFourthTitleConfiguration"
+        let destination = support.appendingPathComponent(name, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
+        for root in readOnlyRoots {
+            let input = root.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
+            guard !destination.starts(with: input), !input.starts(with: destination) else {
+                throw ResourceError.rejected("player_configuration_directory_overlaps_input")
+            }
+        }
+        return try SafeDirectory(support).ensureSubdirectory(name)
+    }
+
     var isTitleQuitTask: Bool { systemLoadTaskEntryLabel?.lowercased() == "@@!quit" }
+    var isConfigurationTask: Bool { systemLoadTaskEntryLabel?.lowercased() == "@@!config" }
     var isDialogueLogTask: Bool { systemLoadTask?.isLinkedLogTask == true }
 
     func cleanShutdownForWindowClose(identity: UUID, steps: Int) throws -> String? {
@@ -3687,6 +3685,15 @@ private actor PlayerSession {
             playbackIdentity = UUID()
             openingPresentationPending = false
             titleExitLayers.removeAll()
+        } else if isConfigurationTask {
+            guard let configurationDirectory else {
+                throw ResourceError.rejected(configurationRestoreIssue ?? "player_configuration_directory_unavailable")
+            }
+            configurationDigest = try machine.finishFourthTitleConfiguration(
+                task, in: configurationDirectory, expectedSHA256: configurationDigest)
+            saveWriteWarning = machine.lastSaveWriteIssue.flatMap {
+                $0.hasPrefix("configuration_committed_directory_sync_unconfirmed_errno_") ? $0 : nil
+            }
         } else {
             try machine.finishSystemLoadTask(task)
         }
@@ -5573,6 +5580,7 @@ struct PlayerWindow: View {
         } catch {
             try Task.checkCancellation()
             let titleQuit = await session.isTitleQuitTask
+            let configuration = await session.isConfigurationTask
             let dialogueLog = await session.isDialogueLogTask
             if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1",
                case .canvasClick(_, _, let titleButton) = input {
@@ -5590,8 +5598,16 @@ struct PlayerWindow: View {
             try Task.checkCancellation()
             let reason = Self.playbackMessage(String(describing: error))
             if state?.isTerminal == false {
-                let message = titleQuit ? "退出失败，已返回标题。" :
-                    (dialogueLog ? "回跳失败，已返回游戏。" : "读取存档失败，已返回游戏。")
+                let message: String
+                if configuration {
+                    message = "设置未能保存，已返回上一画面。"
+                } else if titleQuit {
+                    message = "退出失败，已返回标题。"
+                } else if dialogueLog {
+                    message = "回跳失败，已返回游戏。"
+                } else {
+                    message = "读取存档失败，已返回游戏。"
+                }
                 issue = "\(message)\n\(reason)"
                 if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1",
                    case .canvasClick(_, _, let titleButton) = input {
@@ -7219,7 +7235,7 @@ struct PlayerWindow: View {
                         switch task.entryLabel.lowercased() {
                         case "@@!quit": message = "无法启动退出，已恢复游戏画面。"
                         case "@@!reset": message = "无法返回标题，已恢复游戏画面。"
-                        case "@@!config": message = "无法打开设置，已恢复游戏画面。"
+                        case "@@!config": message = "设置操作失败，已返回上一画面。"
                         default:
                             message = saving ? "保存失败，已返回游戏。" :
                                 (log ? "无法打开日志，已返回游戏。" : "无法打开读档菜单，已返回游戏。")
@@ -8105,8 +8121,13 @@ struct PlayerWindow: View {
     private func show(_ next: PlayerState) {
         state = next
         if let warning = next.saveWriteWarning {
-            issue = "存档内容已更新，但目录持久性同步未确认；断电后是否保留新档尚不确定。\n\(warning)"
-        } else if issue?.hasPrefix("存档内容已更新，但目录持久性同步未确认；") == true {
+            if warning.hasPrefix("configuration_committed_directory_sync_unconfirmed_errno_") {
+                issue = "设置已更新，目录持久性同步未确认。\n\(warning)"
+            } else {
+                issue = "存档内容已更新，但目录持久性同步未确认；断电后是否保留新档尚不确定。\n\(warning)"
+            }
+        } else if issue?.hasPrefix("存档内容已更新，但目录持久性同步未确认；") == true ||
+                    issue?.hasPrefix("设置已更新，目录持久性同步未确认。") == true {
             issue = nil
         }
         if let reason = next.status.stopReason, reason.hasPrefix("mac_exception_backup_written:") {
@@ -8437,6 +8458,11 @@ struct PlayerWindow: View {
                     ]
                     if let saveURL { arguments += ["--save-dir", saveURL.path] }
                     if let saved = try? JSONEncoder().encode(arguments) { lastLaunchPaths = saved }
+                }
+                if let configurationIssue = opened.configurationRestoreIssue {
+                    let message = "无法读取已保存的设置 · \(Self.playbackMessage(configurationIssue))"
+                    if issue == nil { issue = message }
+                    FileHandle.standardError.write(Data("player_configuration_restore_issue=\(configurationIssue)\n".utf8))
                 }
             } catch is CancellationError {
                 if workID == id, pendingWindowControlDuringTimedWait == nil,

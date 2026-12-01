@@ -6,6 +6,32 @@ import ImageIO
 import MangekyouMedia
 
 final class ResourceTests: XCTestCase {
+    func testPlaybackCacheRefreshesHitsAndRejectsInvalidCosts() {
+        var cache = PlaybackCache<String, Int>(byteLimit: Int.max, entryLimit: 2)
+        cache.insert(1, for: "first", cost: 1)
+        cache.insert(2, for: "second", cost: Int.max - 1)
+        XCTAssertEqual(cache.value(for: "first"), 1)
+        cache.insert(3, for: "third", cost: 1)
+        XCTAssertNil(cache.value(for: "second"))
+        cache.insert(4, for: "first", cost: -1)
+        XCTAssertEqual(cache.value(for: "first"), 1)
+        cache.removeValue(for: "first")
+        XCTAssertNil(cache.value(for: "first"))
+
+        var bounded = PlaybackCache<String, Int>(byteLimit: 1, entryLimit: 1)
+        bounded.insert(1, for: "kept", cost: 1)
+        bounded.insert(2, for: "oversize", cost: Int.max)
+        XCTAssertEqual(bounded.value(for: "kept"), 1)
+        XCTAssertNil(bounded.value(for: "oversize"))
+        bounded.insert(3, for: "zero cost", cost: 0)
+        XCTAssertNil(bounded.value(for: "kept"))
+        XCTAssertEqual(bounded.value(for: "zero cost"), 3)
+
+        var disabled = PlaybackCache<String, Int>(byteLimit: 0, entryLimit: 0)
+        disabled.insert(1, for: "disabled", cost: 0)
+        XCTAssertNil(disabled.value(for: "disabled"))
+    }
+
     func testChromaCandidatePreservesAlphaAndChecksBounds() throws {
         let pixels = Data([255, 0, 0, 7, 255, 255, 255, 200, 1, 2, 3, 0])
         let expected = Data([84, 84, 84, 7, 254, 254, 254, 200, 1, 1, 1, 0])
