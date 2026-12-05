@@ -481,31 +481,50 @@ extension SaveReaderCursor {
         let scalars = source.scalars
         var index = range.lowerBound
         let end = range.upperBound
+        var removesTabs = false
         if let lineBuffer {
-            func matchesBuffer(from start: Int) -> Bool {
-                guard let encoded = source.string(start..<end).data(using: .utf16LittleEndian) else { return false }
+            func matchesBuffer(from start: Int, removingTabs: Bool = false) -> Bool {
+                let text = source.string(start..<end)
+                let candidate = removingTabs ? text.replacingOccurrences(of: "\t", with: "") : text
+                guard let encoded = candidate.data(using: .utf16LittleEndian) else { return false }
                 return encoded.count == lineBuffer.length && encoded.sha256Hex == lineBuffer.sha256
             }
             if !matchesBuffer(from: index) {
                 guard acceptsIndentedSource else {
                     throw ResourceError.rejected("save_reader_line_buffer_differs")
                 }
-                // The fifth-game saved reader omits leading indentation on observed lines.
+                // V11 readers omit leading indentation in captured lines.
                 while index < end, scalars[index].value == " " || scalars[index].value == "\t" {
                     index += 1
                 }
-                guard index > range.lowerBound, matchesBuffer(from: index) else {
-                    throw ResourceError.rejected("save_reader_line_buffer_differs")
+                if index > range.lowerBound, matchesBuffer(from: index) {
+                    // Existing V11 samples normalize only leading indentation.
+                } else {
+                    // The Snow V11 auto-save buffer matches only after tabs are removed.
+                    let omittedAfterIndent = matchesBuffer(from: index, removingTabs: true)
+                    let omittedFromLine = matchesBuffer(from: range.lowerBound, removingTabs: true)
+                    guard omittedAfterIndent || omittedFromLine else {
+                        throw ResourceError.rejected("save_reader_line_buffer_differs")
+                    }
+                    if !omittedAfterIndent { index = range.lowerBound }
+                    removesTabs = true
                 }
             }
         }
         var position = Int(utf16Position)
         while index < end, position > 0 {
+            if removesTabs, scalars[index].value == "\t" {
+                index += 1
+                continue
+            }
             position -= scalars[index].value.value > 0xffff ? 2 : 1
             index += 1
         }
         guard position <= 0 else { throw ResourceError.rejected("save_reader_cursor_beyond_line") }
         guard position == 0 else { throw ResourceError.rejected("save_reader_cursor_not_scalar_boundary") }
+        if removesTabs {
+            while index < end, scalars[index].value == "\t" { index += 1 }
+        }
         let byte = index < scalars.count ? scalars[index].bytes.lowerBound : source.data.count
         return source.location(byte..<byte, line: target)
     }
@@ -791,7 +810,8 @@ extension SaveReaderCursor {
         }
         let position = try resolved.program.sourcePosition(for: self, anchor: resolved.location,
                                                            slotHeaderVersion: slotHeaderVersion)
-        let index = try resolved.program.savedResumeIndex(position, reader: self)
+        let index = try resolved.program.savedResumeIndex(position, reader: self,
+                                                          slotHeaderVersion: slotHeaderVersion)
         return (resolved.location, resolved.program, index)
     }
 
@@ -906,7 +926,8 @@ extension ScriptProgram {
         return try SaveReaderCursor.sourceRecordFields(position: cursor, anchor: anchor, source: source)
     }
 
-    package func savedResumeIndex(_ position: ScriptLocation, reader: SaveReaderCursor) throws -> Int {
+    package func savedResumeIndex(_ position: ScriptLocation, reader: SaveReaderCursor,
+                                  slotHeaderVersion: Int32 = 10) throws -> Int {
         if reader.routines.last?.rawState == 2 {
             return try savedWaitSuccessor(position, command: "stop")
         }
@@ -915,6 +936,24 @@ extension ScriptProgram {
         }
         if reader.routines.last?.rawState == 4 {
             return try savedWaitSuccessor(position, command: "clk")
+        }
+        // Inferred from the Snow V11 auto-save: the normalized cursor ends at
+        // the final command's end, so resume at the next authored instruction.
+        if slotHeaderVersion == 11, position.byteLength == 0,
+           reader.lineBuffer.length.isMultiple(of: 2),
+           Int32(exactly: reader.lineBuffer.length / 2) == reader.utf16Position,
+           let command = document.records.indices.last(where: { index in
+               let record = document.records[index]
+               return record.kind == .command &&
+                   record.location.sourceFile.utf8.elementsEqual(position.sourceFile.utf8) &&
+                   record.location.sourceSHA256 == position.sourceSHA256 &&
+                   record.location.lineNumber == position.lineNumber &&
+                   record.location.byteOffset + record.location.byteLength == position.byteOffset
+           }),
+           let next = document.records.indices.dropFirst(command + 1).first(where: {
+               ![.layout, .comment].contains(document.records[$0].kind)
+           }) {
+            return next
         }
         return try saveCommandIndex(position)
     }
