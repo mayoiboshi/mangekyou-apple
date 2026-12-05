@@ -595,6 +595,19 @@ extension SaveReaderCursor {
                 }
             }
         }
+        if slotHeaderVersion == 11, try savedReader.hasNativeV11MemorySaveCursor(in: state) {
+            if let index = try fifthSelectionReturnIndex(block, state: state, reader: savedReader,
+                caller: resolved.program, anchor: resolved.location, fields: lineTagExpansions[Data("^select".utf8)],
+                repository: &repository, nativeMemoryCheckpoint: true) {
+                return (records[index].location, index, resolved.program, resolved.location, .inferred,
+                        "inferred_v11_memory_checkpoint_selection_return")
+            }
+            if let index = Self.nativeV11MemoryWrapperReturnIndex(block, reader: savedReader,
+                anchor: resolved.location, program: resolved.program) {
+                return (records[index].location, index, resolved.program, resolved.location, .inferred,
+                        "inferred_v11_memory_checkpoint_wrapper_return")
+            }
+        }
         let position: ScriptLocation
         do {
             position = try resolvePosition(anchor: resolved.location, source: source,
@@ -662,22 +675,34 @@ extension SaveReaderCursor {
     private static func fifthSelectionReturnIndex(_ block: ControlBlock, state: Data,
                                                    reader: SaveReaderCursor, caller: ScriptProgram,
                                                    anchor: ScriptLocation, fields: [String]?,
-                                                   repository: inout ScriptRepository) throws -> Int? {
+                                                   repository: inout ScriptRepository,
+                                                   nativeMemoryCheckpoint: Bool = false) throws -> Int? {
         let callback = "@@!Avg_SelectExcute"
-        guard block.rawState == 1, reader.routines.count == 2,
+        guard block.rawState == 1,
               fields == ["\\sub", callback, ""], let callbackIndex = try? caller.label(callback) else {
             return nil
         }
-        let active = try reader.resolveLabel(in: state, repository: &repository)
+        let selection: ScriptLocation
+        if nativeMemoryCheckpoint {
+            guard reader.routines[1].controlBlocks.first?.decodedOffset == block.decodedOffset,
+                  let returnBlock = reader.routines[2].controlBlocks.first else { return nil }
+            let path = try returnBlock.stringReferences[0].utf16Text(in: state)
+            let label = try returnBlock.stringReferences[1].utf16Text(in: state)
+            guard asciiLower(label) == asciiLower(callback) else { return nil }
+            selection = try resolveLabel(path: path, name: label, repository: &repository).location
+        } else {
+            guard reader.routines.count == 2 else { return nil }
+            selection = try reader.resolveLabel(in: state, repository: &repository).location
+        }
         let records = caller.document.records
-        guard records[callbackIndex].location == active.location else { return nil }
+        guard records[callbackIndex].location == selection else { return nil }
         let choiceLine = anchor.lineNumber + Int(block.rawValueAt38) - 4
         let choices = records.indices.dropLast(2).filter { index in
             let record = records[index]
             let next = records[index + 2]
             return record.kind == .lineTag && record.command.map(asciiLower) == "select" &&
                 record.location.sourceFile == anchor.sourceFile && record.location.sourceSHA256 == anchor.sourceSHA256 &&
-                record.location.lineNumber == choiceLine && record.fields.count == 2 &&
+                record.location.lineNumber == choiceLine && (2...16).contains(record.fields.count) &&
                 record.fields.allSatisfy { $0.key == nil } && records[index + 1].kind == .layout &&
                 next.kind == .lineTag && next.command.map(asciiLower) == "selectlabel" &&
                 next.location.sourceFile == anchor.sourceFile && next.location.lineNumber == choiceLine + 1
@@ -702,10 +727,45 @@ extension SaveReaderCursor {
                 }
             }
         }
-        guard summary.indexed.status == .verified, summary.indexed.groupCount == 2,
+        guard summary.indexed.status == .verified, summary.indexed.groupCount == reader.routines.count,
               savedCount == Int32(arguments.count), let savedStrings,
               zip(savedStrings, arguments).allSatisfy({ $0.utf8.elementsEqual($1.value.utf8) }) else { return nil }
         return index + 1
+    }
+
+    private static func nativeV11MemoryWrapperReturnIndex(_ block: ControlBlock, reader: SaveReaderCursor,
+                                                           anchor: ScriptLocation, program: ScriptProgram) -> Int? {
+        // The two wrappers save columns without indentation or inline tabs.
+        let callee: String
+        let nextCommand: String
+        if reader.routines[2].controlBlocks.first?.decodedOffset == block.decodedOffset,
+           anchor.sourceFile == "data7.pack/avg/avgsystem_select.s",
+           anchor.sourceSHA256 == "cb6e72ef2572a5ee0aa415002c5c78ff06138e1e05801363265bee036201450d",
+           anchor.lineNumber == 56, block.rawValueAt38 == 24, block.rawValueAt3C == 23 {
+            callee = "@@!Misc_SelectSave"
+            nextCommand = "zero"
+        } else if reader.routines[3].controlBlocks.first?.decodedOffset == block.decodedOffset,
+                  anchor.sourceFile == "data7.pack/misc/misc.s",
+                  anchor.sourceSHA256 == "4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305",
+                  anchor.lineNumber == 391, block.rawValueAt38 == 1, block.rawValueAt3C == 58 {
+            callee = "@@!Misc_MemorySave"
+            nextCommand = "ret"
+        } else { return nil }
+        let records = program.document.records
+        let line = anchor.lineNumber + Int(block.rawValueAt38)
+        let calls = records.indices.filter { index in
+            let record = records[index]
+            return record.location.sourceFile == anchor.sourceFile && record.location.sourceSHA256 == anchor.sourceSHA256 &&
+                record.location.lineNumber == line && record.command.map(asciiLower) == "sub" &&
+                record.fields.first?.raw == callee
+        }
+        guard calls.count == 1, let successor = records.indices.dropFirst(calls[0] + 1).first(where: { index in
+            let kind = records[index].kind
+            return kind != .layout && kind != .empty
+        }) else { return nil }
+        let resume = records[successor]
+        return resume.location.sourceFile == anchor.sourceFile && resume.location.sourceSHA256 == anchor.sourceSHA256 &&
+            resume.command.map(asciiLower) == nextCommand ? successor : nil
     }
 
     /// Resolve a saved label against the explicitly selected script catalog.
@@ -718,10 +778,53 @@ extension SaveReaderCursor {
     func resolveResumeInstruction(in state: Data, repository: inout ScriptRepository, slotHeaderVersion: Int32 = 10) throws
         -> (location: ScriptLocation, program: ScriptProgram, index: Int) {
         let resolved = try resolveLabel(in: state, repository: &repository)
+        if slotHeaderVersion == 11,
+           let successor = try nativeV11MemorySaveSuccessor(in: state, anchor: resolved.location, program: resolved.program),
+           let entry = try? resolved.program.label("@@!Misc_MemorySave") {
+            let entryLocation = resolved.program.document.records[entry].location
+            if entryLocation.sourceFile == resolved.location.sourceFile,
+               entryLocation.sourceSHA256 == resolved.location.sourceSHA256, entryLocation.lineNumber == 402 {
+                // The saved label is the internal restart point. Rebuild the
+                // authored call using the entry named at the caller's sub.
+                return (entryLocation, resolved.program, successor)
+            }
+        }
         let position = try resolved.program.sourcePosition(for: self, anchor: resolved.location,
                                                            slotHeaderVersion: slotHeaderVersion)
         let index = try resolved.program.savedResumeIndex(position, reader: self)
         return (resolved.location, resolved.program, index)
+    }
+
+    private func nativeV11MemorySaveSuccessor(in state: Data, anchor: ScriptLocation, program: ScriptProgram) throws -> Int? {
+        // Original fifth-title memory slots record the end of line 422 with
+        // its internal tabs removed. The save has already executed there.
+        guard anchor.sourceFile == "data7.pack/misc/misc.s",
+              anchor.sourceSHA256 == "4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305",
+              anchor.lineNumber == 414, try hasNativeV11MemorySaveCursor(in: state) else { return nil }
+        let records = program.document.records
+        let saves = records.indices.filter { index in
+            let record = records[index]
+            return record.location.sourceFile == anchor.sourceFile && record.location.sourceSHA256 == anchor.sourceSHA256 &&
+                record.location.lineNumber == 422 && record.command.map(asciiLower) == "s" &&
+                record.fields.map(\.raw) == ["f", "m"]
+        }
+        guard saves.count == 1, let successor = records.indices.dropFirst(saves[0] + 1).first(where: { index in
+            let kind = records[index].kind
+            return kind != .layout && kind != .empty
+        }) else { return nil }
+        let resume = records[successor]
+        guard resume.location.sourceFile == anchor.sourceFile && resume.location.sourceSHA256 == anchor.sourceSHA256,
+              resume.location.lineNumber == 424,
+              resume.command.map(asciiLower) == "scp",
+              resume.fields.map(\.raw) == ["mdat"] else { return nil }
+        return successor
+    }
+
+    private func hasNativeV11MemorySaveCursor(in state: Data) throws -> Bool {
+        guard routines.count == 4, relativeLine == 8, utf16Position == 15, lineBuffer.length == 30,
+              lineBuffer.sha256 == "f789b40910dc9cd434f57bcf75b9d48e827b69172fba9f5cc2bfd82b5c1d8d79",
+              let active = routines.last, active.rawState == 0, let scope = active.scope.first else { return false }
+        return try label.utf16Text(in: state) == "@@!misc_memorysave_point" && scope.utf16Text(in: state) == "0_mdat,0"
     }
 
     private static func resolveLabel(path: String, name: String,

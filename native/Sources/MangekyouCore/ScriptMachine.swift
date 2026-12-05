@@ -708,6 +708,7 @@ public struct ScriptMachine: Sendable {
     private var macExceptionBackupLiveWaitOverride: (remaining: Int32, initial: Int32, mode: UInt8, command: String, stopLabel: String?, commandIndex: Int)?
     private var inferSaveStateSeed = false
     private var saveHeaderTemplate: Data?
+    private var saveWriteHeaderVersion: Int32 = 10
     private var saveSources: [Data: (name: String, sha256: String, verifyHeader: Bool)] = [:]
     package var saveImageFilterValidator: (@Sendable (ScriptLocation, String) throws -> Void)?
     package var researchVideoSaveProfiles: [String: ResearchVideoSaveProfile] = [:]
@@ -1231,7 +1232,7 @@ public struct ScriptMachine: Sendable {
     private var pendingLoadEscape = false
     private var pendingDialogueLogNavigation: DialogueLogNavigation?
     private var pendingDialogueLogWheel: Int32?
-    private var syntheticBarCallbackActive = false
+    private var barInputCallbackActive = false
     private var pendingButton: UInt64?
     private var pointerPosition: (x: Int32, y: Int32)?
     // Last explicitly supplied host sample; it can outlive an event callback.
@@ -1724,11 +1725,32 @@ public struct ScriptMachine: Sendable {
             timedStopRequest == nil && !isWaitingForStoryChoice
     }
 
+    package var dialogueVoiceWaitChannel: Int32? {
+        guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              let callback = researchStopCallbackLocation else { return nil }
+        switch (callback.sourceFile, callback.sourceSHA256, callback.lineNumber) {
+        case ("data7.pack/avg/imoscripter_custom.s", "39791f66bf8989dce3216271a249a588fb2037215d6d1df626625097353c985a", 409),
+             ("data7.pack/avg2/imoscripter_custom.s", "dcc0eeafe437bde8b7973b2ae3230b268fc3ce02b34d3efdbe5464fd79440e25", 414):
+            return (try? storage.read("#VoicePlaySoundChannel"))?.integer
+        default: return nil
+        }
+    }
+
+    private var canResumeAutoVoiceWait: Bool {
+        guard isDialogueAutoActive, let index = dialogueVoiceWaitChannel,
+              (0..<32).contains(index) else { return false }
+        return !activeSoundChannels.contains { Self.streamSaveChannelIndex($0) == index }
+    }
+
     public var dialoguePlaybackClockActive: Bool {
-        isResearchMessageAutoWait && (2...5).contains(researchMessageWaitPlayMode)
+        (isResearchMessageAutoWait && (2...5).contains(researchMessageWaitPlayMode)) || canResumeAutoVoiceWait
     }
 
     public mutating func advanceDialoguePlaybackClock(ticks: Int32) throws {
+        if canResumeAutoVoiceWait {
+            try dispatchStopCallback()
+            return
+        }
         guard dialoguePlaybackClockActive else { return }
         let elapsed = try sampleLiveDialogueSkipClock(ticks: ticks)
         try dispatchStopCallback(elapsedTicks: elapsed)
@@ -1898,6 +1920,21 @@ public struct ScriptMachine: Sendable {
         package var filterOverrides: [Int32: String] = [:]
         package var imageColor: (multiply: Int32, add: Int32, duration: Int32)? = nil
         package var imageBlendMode: Int32? = nil
+    }
+
+    private var usesDefaultCameraRandomTable: Bool {
+        let path = "system/etc/randomtable.dat"
+        guard let catalog = repository?.catalog, catalog.hasResourceIndex,
+              (try? catalog.variants(for: path).isEmpty) == true,
+              (try? catalog.isIndexed(path)) == false else { return false }
+        return true
+    }
+
+    package func sampleFifthTitleCameraForDrawing() throws -> V11CameraSaveState.RenderSample? {
+        guard saveWriteHeaderVersion == 11 else { return nil }
+        return try storage.v11Camera.renderSample(at: storage.visualTicks, priorities: storage.cameraPriorities,
+            textureFilter: storage.cameraTextureFilter, blend: storage.cameraBlendMode,
+            usesDefaultRandomTable: usesDefaultCameraRandomTable)
     }
 
     /// State for the audited window animation's effect on separately drawn controls.
@@ -2303,7 +2340,8 @@ public struct ScriptMachine: Sendable {
             if storage.configDisplayNeedsHostUpdate { unhandledDirectives.insert("config_display_state") }
             // Both native classifiers (0x67bf08/0x67bf3c) return false
             // before consulting their tables when the reserve is zero.
-            if message.kinsokuWordLength != 0 {
+            let lineBreakReserve = message.effectiveKinsokuWordLength
+            if lineBreakReserve != 0 {
                 if !message.prohibitedLineStart.isEmpty { unhandledDirectives.insert("kwb") }
                 if !message.prohibitedLineEnd.isEmpty { unhandledDirectives.insert("kwe") }
             }
@@ -2376,13 +2414,13 @@ public struct ScriptMachine: Sendable {
                     Int64(endpoint) + origin[index % 2]
                 }
             }
-            var lineBreakCandidate = message.kinsokuWordLength.map {
+            var lineBreakCandidate = lineBreakReserve.map {
                 MessageTextLayer.LineBreakCandidate(reserve: $0, prohibitedLineStart: message.prohibitedLineStart,
                                                     prohibitedLineEnd: message.prohibitedLineEnd)
             }
             if message.returnSpacing == nil, unhandledDirectives.contains("kwe"),
                unhandledDirectives.isSubset(of: ["kwe", "kwl"]),
-               (message.kinsokuWordLength ?? 1) == 1, message.prohibitedLineStart.isEmpty {
+               lineBreakReserve == 1, message.prohibitedLineStart.isEmpty {
                 let explicitEndUnits = Set(message.prohibitedLineEnd.utf16)
                 // The fixed executable's default end table contains opening punctuation
                 // and the two less-than signs. With neither table matching any text,
@@ -2654,10 +2692,17 @@ public struct ScriptMachine: Sendable {
             .hasSuffix("/script/dialog/main.s")
     }
 
+    private static let startupBackupSources: [String: Set<String>] = [
+        "data7.pack/script/exceptionbackup/main.s": [
+            "49ed941ece01f3c525dcefa8d99a79d7c5b9e2c9b6f9b9c2248afd820ce99929",
+            "8ead4af5fbbe939b499f99ef6facf64ada0502d586f4f9c43f1e7229dc1bd9d0",
+        ],
+        "data9.pack/script/exceptionbackup/main.s": ["df5bcc09163ade55df4892cbfafd8dfd39ee9232e9b2640a898485b87553128f"],
+    ]
+
     private static func isStartupBackupSite(_ location: ScriptLocation, line: Int) -> Bool {
-        location.sourceFile == "data7.pack/script/exceptionbackup/main.s" &&
-            location.sourceSHA256 == "49ed941ece01f3c525dcefa8d99a79d7c5b9e2c9b6f9b9c2248afd820ce99929" &&
-            location.lineNumber == line
+        location.lineNumber == line &&
+            startupBackupSources[location.sourceFile]?.contains(location.sourceSHA256) == true
     }
 
     private static func isStartupCleanupSite(_ location: ScriptLocation, line: Int) -> Bool {
@@ -2728,12 +2773,19 @@ public struct ScriptMachine: Sendable {
     }
 
     private static func isTitleQuitRequest(_ location: ScriptLocation) -> Bool {
-        location.sourceFile == "data8.pack/script/title/main.s" && location.lineNumber == 81 &&
-            location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
+        switch (location.sourceFile, location.lineNumber) {
+        case ("data8.pack/script/title/main.s", 81):
+            return location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
+        case ("data7.pack/script/title/main.s", 96):
+            return location.sourceSHA256 == "90b4c2a8ab7a4c63c2579ebd779771655d85b7ff5b49f81b8d5813c64f8eaee3"
+        default:
+            return false
+        }
     }
 
     private static func isTitleQuitCompletion(_ location: ScriptLocation) -> Bool {
-        location.sourceFile == "data8.pack/script/sequence/onquit.s" && location.lineNumber == 23 &&
+        (location.sourceFile == "data8.pack/script/sequence/onquit.s" ||
+         location.sourceFile == "data7.pack/script/sequence/onquit.s") && location.lineNumber == 23 &&
             location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98"
     }
 
@@ -3225,6 +3277,7 @@ public struct ScriptMachine: Sendable {
               stopCallbackFrameDepth == nil, storage.frames.count < maximumFrames, elapsedTicks >= 0 else {
             throw ResourceError.rejected("pending_stop_callback_required")
         }
+        var soundmodeBarInput = false
         if click, buttonIndex == nil, let pointer {
             // Soundmode's fixed SeekBar/VolumeBar are type-9 objects whose
             // data8 `l2` layout supplies an empty thumb plus a resource-backed
@@ -3239,10 +3292,12 @@ public struct ScriptMachine: Sendable {
                       let value = SoundmodeBarPointerCandidate.value(callback: callbackName,
                           trackSHA256: track.sourceSHA256, trackSize: size,
                           origin: SIMD2(bar.placement[0], bar.placement[1]), maximum: bar.maximum,
-                          pointer: SIMD2(pointer.x, pointer.y)),
-                    value != bar.value else { continue }
-                bar.movePointer(to: value, changeCycles: 4)
-                storage.bars[handle] = bar
+                          pointer: SIMD2(pointer.x, pointer.y)) else { continue }
+                if value != bar.value {
+                    bar.movePointer(to: value, changeCycles: 4)
+                    storage.bars[handle] = bar
+                }
+                soundmodeBarInput = true
                 break
             }
         }
@@ -3286,7 +3341,9 @@ public struct ScriptMachine: Sendable {
         }
         storage.frames.append(ScriptFrame(returnIndex: pc,returnProgram: program))
         callbackElapsedTicks = elapsedTicks
-        pendingClick = click
+        // The bar consumes a validated pointer release before ordinary button handling.
+        pendingClick = click && !soundmodeBarInput
+        barInputCallbackActive = soundmodeBarInput
         pointerPosition = pointer
         if let pointer { lastPointerPosition = pointer }
         stopCallbackFrameDepth = storage.frames.count
@@ -3329,7 +3386,7 @@ public struct ScriptMachine: Sendable {
             throw ResourceError.rejected("synthetic_bar_change_outside_profile")
         }
         try dispatchStopCallback(pointer: pointer)
-        syntheticBarCallbackActive = true
+        barInputCallbackActive = true
         // 0x67e424 sets the native change marker to four after a value change.
         // Explicit synthetic updates only; generic elapsed ticks do not establish
         // how many times the native host scheduled this object.
@@ -3785,6 +3842,7 @@ public struct ScriptMachine: Sendable {
         restored.systemDataSaveTarget = systemDataSaveTarget
         restored.saveSources = saveSources
         restored.saveHeaderTemplate = saveHeaderTemplate
+        restored.saveWriteHeaderVersion = saveWriteHeaderVersion
         restored.inferSaveStateSeed = inferSaveStateSeed
         restored.retainExperimentalSaveCandidate = retainExperimentalSaveCandidate
         restored.saveImageFilterValidator = saveImageFilterValidator
@@ -4087,6 +4145,7 @@ public struct ScriptMachine: Sendable {
         task.saveDirectory = saveDirectory
         task.inferSaveStateSeed = inferSaveStateSeed
         task.saveHeaderTemplate = saveHeaderTemplate
+        task.saveWriteHeaderVersion = saveWriteHeaderVersion
         task.systemDataSaveTarget = systemDataSaveTarget
         task.inspectSaveRestoreBoundary = inspectSaveRestoreBoundary
         task.listNameLocale = listNameLocale
@@ -4239,17 +4298,25 @@ public struct ScriptMachine: Sendable {
         }
     }
 
-    // Both primary save commands in the fixed fourth-title misc.s return
-    // immediately after the slot write.
-    private static let primarySaveSources = [
-        "data7.pack/misc/misc.s": "2bab8e247a68c514c82533bf4aee67f22009a0827efe7b7f841f82a3fb300c5c",
-        "data8.pack/misc/misc.s": "4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305",
-        "local-cn.pack/script/misc/misc.s": "567caa42ce08c020373dc9e0d647ede683748598c1949aa709f8bb08be469428",
+    // Both primary save commands in these pinned misc.s files return
+    // immediately after the slot write. The fifth title stores the same
+    // bytes as the second fourth-title profile under a different package.
+    private static let primarySaveSources: [String: Set<String>] = [
+        "data7.pack/misc/misc.s": [
+            "2bab8e247a68c514c82533bf4aee67f22009a0827efe7b7f841f82a3fb300c5c",
+            "4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305",
+        ],
+        "data8.pack/misc/misc.s": ["4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305"],
+        "local-cn.pack/script/misc/misc.s": ["567caa42ce08c020373dc9e0d647ede683748598c1949aa709f8bb08be469428"],
     ]
 
-    private static let temporarySaveSources = [
-        "data7.pack/avg/avgsystem_logjump.s": "202d77c8eb8147897c836c3f2ec43061a9e3ccad008fae405a3541117d6c2e8b",
-        "data8.pack/avg/avgsystem_logjump.s": "e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf",
+    private static let temporarySaveSources: [String: Set<String>] = [
+        "data7.pack/avg/avgsystem_logjump.s": [
+            "202d77c8eb8147897c836c3f2ec43061a9e3ccad008fae405a3541117d6c2e8b",
+            "e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf",
+        ],
+        "data7.pack/avg2/avgsystem_logjump.s": ["e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf"],
+        "data8.pack/avg/avgsystem_logjump.s": ["e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf"],
     ]
 
     enum CheckpointScope: String, Sendable {
@@ -4271,7 +4338,7 @@ public struct ScriptMachine: Sendable {
         if isPrimaryMemorySaveResume(resume) { return .memory }
         if resume.kind == .command && resume.command.map(asciiLower) == "ret" && resume.fields.isEmpty &&
             resume.location.lineNumber == 107 &&
-            temporarySaveSources[resume.location.sourceFile] == resume.location.sourceSHA256 {
+            temporarySaveSources[resume.location.sourceFile]?.contains(resume.location.sourceSHA256) == true {
             return .temporary
         }
         return nil
@@ -4284,7 +4351,7 @@ public struct ScriptMachine: Sendable {
               options == 14, (1...2).contains(mode), logJumpLimit > 0,
               candidate.frames.last?.entryLabel.map(asciiLower) == "@@!avg_logjumpgamesave",
               record.location.lineNumber == 106,
-              Self.temporarySaveSources[record.location.sourceFile] == record.location.sourceSHA256,
+              Self.temporarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true,
               let resume = program.document.records.indices.dropFirst(next).first(where: { index in
                   let kind = program.document.records[index].kind
                   return kind != .layout && kind != .empty
@@ -4304,14 +4371,14 @@ public struct ScriptMachine: Sendable {
     private static func isPrimarySaveReturn(_ record: ScriptRecord) -> Bool {
         record.kind == .command && record.command.map(asciiLower) == "ret" && record.fields.isEmpty &&
             [388, 441].contains(record.location.lineNumber) &&
-            primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256
+            primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true
     }
 
     private static func isPrimaryMemorySaveResume(_ record: ScriptRecord) -> Bool {
         record.kind == .command && record.command.map(asciiLower) == "scp" &&
             record.fields.count == 1 && asciiLower(record.fields[0].value) == "mdat" &&
             record.location.lineNumber == 424 &&
-            primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256
+            primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true
     }
 
     private func makePrimaryMemorySaveRequest(record: ScriptRecord, next: Int, name: String,
@@ -4322,7 +4389,7 @@ public struct ScriptMachine: Sendable {
               (key == "selectsavedata.svd" && options == 0x0b) || (key == "scenesavedata.svd" && options == 0x0a),
               candidate.frames.last?.entryLabel.map(asciiLower) == "@@!misc_memorysave",
               record.location.lineNumber == 422,
-              Self.primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256,
+              Self.primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true,
               let resume = program.document.records.indices.dropFirst(next).first(where: { index in
                   let kind = program.document.records[index].kind
                   return kind != .layout && kind != .empty
@@ -4349,7 +4416,7 @@ public struct ScriptMachine: Sendable {
         let auto = line == 387 && label == "@@!misc_autosave" && Self.isPrimaryAutosaveSlotName(name)
         let backup = line == 440 && label == "@@!misc_exceptionerrorsave" && asciiLower(name) == "exceptionbackup.svd"
         guard auto || backup,
-              Self.primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256,
+              Self.primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true,
               let priority = candidate.thumbnailPriorities?.0,
               systemDataSaveTarget != nil, saveDirectory != nil,
               let resumeIndex = program.document.records.indices.dropFirst(next).first(where: { index in
@@ -4398,16 +4465,26 @@ public struct ScriptMachine: Sendable {
         candidate.clearResultBindings()
         try candidate.resultInteger(1)
         if request.memoryOptions != nil {
+            let usesV11Checkpoint = saveWriteHeaderVersion == 11
+            guard saveWriteHeaderVersion == 10 || usesV11Checkpoint else {
+                throw ResourceError.rejected("save_memory_checkpoint_write_version_unsupported")
+            }
             guard let header = saveHeaderTemplate, let name = request.name.data(using: .utf16LittleEndian) else {
                 throw ResourceError.rejected("memory_checkpoint_capture_configuration")
             }
-            let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64), allowsIndexedLocals: true)
-            let template = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            let template: Data
+            if usesV11Checkpoint {
+                template = try makeV11TimedWaitSaveTemplate()
+            } else {
+                let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64), allowsIndexedLocals: true)
+                template = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            }
             let timing = try Self.currentSaveTiming()
             let stream = try encodeTimedWaitResearchSlot(template: template, positions: streamPositions, streamPans: streamPans,
                 streamVolumes: streamVolumes, streamRepeats: streamRepeats, metadata: request.metadata,
                 thumbnail: Data(), savedDays: timing.days, seed: timing.seed, packedCodec: request.temporaryMode == 1 ? 0 : 1,
-                clearHeaderTemplate: header, headerSeed: timing.seed, channelCount: Self.streamSaveChannelCount)
+                clearHeaderTemplate: header, headerSeed: timing.seed, channelCount: Self.streamSaveChannelCount,
+                slotHeaderVersion: saveWriteHeaderVersion)
             _ = try SaveEnvelope.decodeSlotState(stream, seed: SaveEnvelope.validatedSlotSeed(stream, clearTemplate: header))
             let key = Data(asciiLower(request.name).utf8)
             if request.temporary {
@@ -5080,10 +5157,11 @@ public struct ScriptMachine: Sendable {
         }
     }
 
-    /// Observed-stream callers must independently verify playback identities and controls;
-    /// this validates only the machine-side clock and subsystem restrictions.
+    /// Stream callers must independently verify playback identities and controls;
+    /// headless callers may only assert stream identities, not positions or audio timing.
     package func validateResearchTimedStopFrame(allowZeroClock: Bool = false, allowObservedStreams: Bool = false,
                                                allowRealtimeObservedStreams: Bool = false,
+                                               allowHeadlessStreamIdentity: Bool = false,
                                                allowFreshTimedWait: Bool = false) throws {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, timedStopRequest != nil,
               storage.linkedPrimaryPlayMode == nil else {
@@ -5101,8 +5179,9 @@ public struct ScriptMachine: Sendable {
         }
         let activeAudio = storage.soundChannels.filter { $0.value.playing }
         guard !storage.timers.values.contains(where: { $0.enabled }),
-              (activeAudio.isEmpty || ((allowZeroClock || allowRealtimeObservedStreams) && allowObservedStreams &&
-                  activeAudio.keys.allSatisfy(ScriptStorage.isStreamHandle))),
+              (activeAudio.isEmpty ||
+                (((allowZeroClock || allowRealtimeObservedStreams) && allowObservedStreams) || allowHeadlessStreamIdentity) &&
+                    activeAudio.keys.allSatisfy(ScriptStorage.isStreamHandle)),
               !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
             throw ResourceError.rejected("timed_stop_frame_active_subsystem_unsupported")
         }
@@ -5292,7 +5371,7 @@ public struct ScriptMachine: Sendable {
         var positions: [Int: ScriptLocation] = [:]
         for block in blocks {
             let (position, _, _, resolvedAnchor, _, _) = try SaveReaderCursor.routineReturnPosition(
-                block, in: state, repository: &pinned)
+                block, in: state, repository: &pinned, slotHeaderVersion: slotHeaderVersion)
             guard resolvedAnchor == anchor else {
                 throw ResourceError.rejected("saved_active_control_anchor_not_matched")
             }
@@ -6232,11 +6311,15 @@ public struct ScriptMachine: Sendable {
 
     package mutating func setReadOnlySaveSlots(_ entries: [SaveSlotInventory.Entry], directory: SafeDirectory? = nil,
                                                inferStateSeed: Bool = false, headerTemplate: Data? = nil,
-                                               verifyUntransformedHeaders: Bool = true) throws {
+                                               verifyUntransformedHeaders: Bool = true,
+                                               writeHeaderVersion: Int32 = 10) throws {
         guard executedSteps == 0, phase == .ready else {
             throw ResourceError.rejected("save_slots_require_fresh_session")
         }
         if let headerTemplate, headerTemplate.count != 40 || inferStateSeed {
+            throw ResourceError.rejected("invalid_save_header_template_configuration")
+        }
+        guard writeHeaderVersion == 10 || (writeHeaderVersion == 11 && headerTemplate != nil) else {
             throw ResourceError.rejected("invalid_save_header_template_configuration")
         }
         storage.sessionSaveNames = Set(entries.compactMap {
@@ -6248,6 +6331,7 @@ public struct ScriptMachine: Sendable {
         saveDirectory = directory
         inferSaveStateSeed = inferStateSeed
         saveHeaderTemplate = headerTemplate
+        saveWriteHeaderVersion = writeHeaderVersion
         saveSources.removeAll()
         for entry in entries where entry.status == .verified {
             guard let slot = entry.envelope?.slot, let strings = entry.metadata else { continue }
@@ -6401,10 +6485,12 @@ public struct ScriptMachine: Sendable {
                               checkpointScope: CheckpointScope? = nil,
                               slotHeaderVersion: Int32 = 10) throws -> [UInt64] {
         guard let name else { return [] }
-        if let checkpointScope, asciiLower(name) == checkpointScope.rawValue {
+        let loweredName = asciiLower(name)
+        if let checkpointScope,
+           loweredName == checkpointScope.rawValue ||
+            (slotHeaderVersion == 11 && loweredName == "0_\(checkpointScope.rawValue),0") {
             return [checkpointScope.handle]
         }
-        let loweredName = asciiLower(name)
         // V11 routine scopes use the observed self-reference spelling from
         // SaveVariableArrays. Resolve only an exact, unique object identity;
         // frame restoration remains an inferred candidate until method use is checked.
@@ -6480,7 +6566,8 @@ public struct ScriptMachine: Sendable {
 
     /// Serialize the thread of a timed wait with resolved call sites. Other engine state
     /// belongs to subsequent sections of the save stream.
-    package func encodeTimedWaitThread(scriptPath requestedPath: String? = nil, readerOpaqueFields: Data, allowsIndexedLocals: Bool = false) throws -> Data {
+    package func encodeTimedWaitThread(scriptPath requestedPath: String? = nil, readerOpaqueFields: Data,
+                                      allowsIndexedLocals: Bool = false, slotHeaderVersion: Int32 = 10) throws -> Data {
         guard let wait = liveSaveWait else {
             throw ResourceError.rejected("save_thread_live_wait_outside_profile")
         }
@@ -6548,7 +6635,7 @@ public struct ScriptMachine: Sendable {
         let fields = try program.savedReaderFields(commandIndex: wait.commandIndex, anchor: anchor,
                                                    afterWaitCommand: wait.mode == 0 ? nil : wait.command)
         let replacements = try storage.replacementOrder.map { key -> (String, String, Int32) in
-            guard let rule = storage.replacementRules[key], rule.key.hasPrefix("^") else {
+            guard let rule = storage.replacementRules[key], rule.key.hasPrefix("^") || slotHeaderVersion == 11 else {
                 throw ResourceError.rejected("saved_reader_replacement_outside_profile")
             }
             return (rule.key, rule.value, 0)
@@ -6694,7 +6781,7 @@ public struct ScriptMachine: Sendable {
     /// Verify return cursors and active controls against the live, pinned
     /// execution frames before combining with donor state. This is a local
     /// structural check, not a claim about original-engine save equivalence.
-    package func validateTimedWaitReturnCursors(_ thread: Data) throws {
+    package func validateTimedWaitReturnCursors(_ thread: Data, slotHeaderVersion: Int32 = 10) throws {
         guard var pinned = repository else { throw ResourceError.rejected("save_thread_catalog_required") }
         let cursor = try SaveReaderCursor(threadState: thread)
         guard cursor.routines.count == storage.frames.count else {
@@ -6710,7 +6797,8 @@ public struct ScriptMachine: Sendable {
                 throw ResourceError.rejected("save_thread_roundtrip_return_missing: frame=\(index)")
             }
             let (_, resolved, source, anchor, _, _) = try SaveReaderCursor.routineReturnPosition(
-                block, in: thread, repository: &pinned, emptyLineText: emptyPrefix)
+                block, in: thread, repository: &pinned, emptyLineText: emptyPrefix,
+                slotHeaderVersion: slotHeaderVersion)
             guard let resolved else {
                 throw ResourceError.rejected("save_thread_roundtrip_return_unresolved: frame=\(index)")
             }
@@ -6760,13 +6848,15 @@ public struct ScriptMachine: Sendable {
             let allBlocks = cursor.routines[index].controlBlocks
             let blocks = index == 0 ? allBlocks : Array(allBlocks.dropFirst())
             try Self.stageSavedFrameControls(program: caller.program, index: caller.index, anchor: caller.anchor,
-                blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: index)
+                blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: index,
+                slotHeaderVersion: slotHeaderVersion)
             guard staged.frames[index].controls == storage.frames[index].controls,
                   staged.frames[index].ifConditions == storage.frames[index].ifConditions else {
                 throw ResourceError.rejected("save_thread_roundtrip_controls_mismatch: frame=\(index)")
             }
         }
-        let active = try cursor.resolveResumeInstruction(in: thread, repository: &pinned)
+        let active = try cursor.resolveResumeInstruction(in: thread, repository: &pinned,
+                                                         slotHeaderVersion: slotHeaderVersion)
         let activePosition = try Self.mapSavedPosition((active.program, active.index, active.location), to: program)
         if let request = primarySaveRequest, activePosition.index != request.resumeIndex {
             throw ResourceError.rejected("primary_save_resume_instruction_mismatch: request=\(request.resumeIndex) actual=\(activePosition.index) wait=\(macExceptionBackupLiveWaitOverride?.commandIndex ?? -1)")
@@ -6774,7 +6864,8 @@ public struct ScriptMachine: Sendable {
         let last = storage.frames.count - 1
         let blocks = last == 0 ? cursor.routines[last].controlBlocks : Array(cursor.routines[last].controlBlocks.dropFirst())
         try Self.stageSavedFrameControls(program: program, index: activePosition.index, anchor: active.location,
-            blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: last)
+            blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: last,
+            slotHeaderVersion: slotHeaderVersion)
         guard staged.frames[last].controls == storage.frames[last].controls,
               staged.frames[last].ifConditions == storage.frames[last].ifConditions else {
             throw ResourceError.rejected("save_thread_roundtrip_controls_mismatch: frame=\(last)")
@@ -7033,11 +7124,12 @@ public struct ScriptMachine: Sendable {
     /// Encode the template's declared global bindings at the same suspension
     /// boundary used for the experimental thread writer.
     package func encodeTimedWaitGlobals(template: Data,
-                                        objectPayloads: [UInt64: Data] = [:]) throws -> Data {
+                                        objectPayloads: [UInt64: Data] = [:],
+                                        slotHeaderVersion: Int32 = 10) throws -> Data {
         guard liveSaveWait != nil else {
             throw ResourceError.rejected("save_globals_live_wait_outside_profile")
         }
-        let arrays = try SaveVariableArrays.readCalVal(state: template, at: 0)
+        let arrays = try SaveVariableArrays.readCalVal(state: template, at: 0, slotHeaderVersion: slotHeaderVersion)
         let covered = Set(arrays.records.map { Data(asciiLower($0.textFields[0]).utf8) })
         // Result registers are maintained by the interpreter and are separate
         // from ordinary CalVal declarations in the saved routine format.
@@ -7102,12 +7194,20 @@ public struct ScriptMachine: Sendable {
             let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage, newBindingKeys: aliasKeys)
             let decoded = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
             var staged = ScriptStorage()
-            guard try staged.stageSavedSoundAliases(decoded) == aliasKeys.count else {
+            // Owned global images are the lookup context for generated image aliases.
+            staged.images = storage.images
+            if let images = storage.global[Data("imo_image".utf8)] {
+                staged.global[Data("imo_image".utf8)] = images
+            }
+            let sounds = try staged.stageSavedSoundAliases(decoded)
+            let other = try staged.stageSavedObjectAliasReferences(decoded)
+            try staged.resolveSavedGlobalObjectAliases()
+            guard sounds + other == aliasKeys.count else {
                 throw ResourceError.rejected("save_sound_alias_roundtrip_count")
             }
             for key in aliasKeys {
                 guard staged.global[key]?.elements == storage.global[key]?.elements,
-                      staged.savedSoundAliasTexts(key) == storage.savedSoundAliasTexts(key) else {
+                      staged.savedObjectAliasTexts(key) == storage.savedObjectAliasTexts(key) else {
                     throw ResourceError.rejected("save_sound_alias_roundtrip_mismatch")
                 }
             }
@@ -7392,19 +7492,22 @@ public struct ScriptMachine: Sendable {
         }
         return try SaveVariableArrays.encodeCalValValues(template: template, storage: storage,
                                                          newBindingKeys: newBindingKeys,
-                                                         objectPayloads: encodedObjectPayloads)
+                                                         objectPayloads: encodedObjectPayloads,
+                                                         slotHeaderVersion: slotHeaderVersion)
     }
 
-    package func encodeTimedWaitSystemFields(template: Data) throws -> Data {
+    package func encodeTimedWaitSystemFields(template: Data, slotHeaderVersion: Int32 = 10) throws -> Data {
         guard liveSaveWait != nil else {
             throw ResourceError.rejected("save_system_fields_live_wait_outside_profile")
         }
         let updated = try SaveEngineState.replacingSystemFields(in: template, at: 0, names: storage.systemNameSlots,
             releaseArgument: storage.systemReleaseArgument,
             formCloseSaveFilename: storage.formCloseSaveFilename,
-            lockMask: storage.systemLockMask, customLockMask: storage.systemCustomLockMask)
+            lockMask: storage.systemLockMask, customLockMask: storage.systemCustomLockMask,
+            slotHeaderVersion: slotHeaderVersion)
         let checkpoints = (primarySaveRequest?.memoryOptions ?? 0) & 1 == 0 ? storage.serializedMemoryCheckpoints : []
-        return try SaveEngineState(state: updated, at: 0).replacingMemoryCheckpoints(in: updated, with: checkpoints)
+        return try SaveEngineState(state: updated, at: 0, slotHeaderVersion: slotHeaderVersion)
+            .replacingMemoryCheckpoints(in: updated, with: checkpoints)
     }
 
     /// The native slot writer stores seven live system name slots followed by
@@ -7445,15 +7548,26 @@ public struct ScriptMachine: Sendable {
                                              seed: UInt32? = nil, headerVerification: Data? = nil,
                                              packedCodec: UInt32? = nil, clearHeaderTemplate: Data? = nil,
                                              headerSeed: UInt32? = nil,
-                                             channelCount: Int? = nil) throws -> Data {
+                                             channelCount: Int? = nil,
+                                             slotHeaderVersion: Int32 = 10) throws -> Data {
         let state = try assembleTimedWaitResearchState(template: template, positions: positions, streamPans: streamPans,
                                                       streamVolumes: streamVolumes, streamRepeats: streamRepeats,
                                                       displaySurfaces: displaySurfaces,
-                                                      channelCount: channelCount)
+                                                      channelCount: channelCount,
+                                                      slotHeaderVersion: slotHeaderVersion)
         return try SaveEnvelope.encodeSlot(state: state, metadata: metadata, thumbnail: thumbnail,
                                            savedDays: savedDays, seed: seed, headerVerification: headerVerification,
                                            packedCodec: packedCodec, clearHeaderTemplate: clearHeaderTemplate,
-                                           headerSeed: headerSeed)
+                                           headerSeed: headerSeed, headerVersion: slotHeaderVersion)
+    }
+
+    private func makeV11TimedWaitSaveTemplate() throws -> Data {
+        let camera = try storage.v11Camera.encoded(at: storage.visualTicks, priorities: storage.cameraPriorities,
+            movement: storage.cameraMotion, textureFilter: storage.cameraTextureFilter,
+            blend: storage.cameraBlendMode, usesDefaultRandomTable: usesDefaultCameraRandomTable)
+        let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64),
+                                               allowsIndexedLocals: true, slotHeaderVersion: 11)
+        return try TimedWaitSaveTemplate.emptyState(thread: thread, v11Camera: camera)
     }
 
     private mutating func prepareTimedWaitSlotCandidate(_ name: String, metadata: [String],
@@ -7491,6 +7605,7 @@ public struct ScriptMachine: Sendable {
         guard let clearHeaderTemplate = saveHeaderTemplate else {
             throw ResourceError.rejected("save_write_header_template_unavailable")
         }
+        let v11Template = try saveWriteHeaderVersion == 11 ? makeV11TimedWaitSaveTemplate() : nil
         let entry = try directory.entries().first { $0.name == name }
         let stateTemplate: Data
         let thumbnail: Data
@@ -7505,7 +7620,7 @@ public struct ScriptMachine: Sendable {
             guard let slot = envelope.slot else {
                 throw ResourceError.rejected("save_slot_required")
             }
-            guard slot.headerVersion <= 10 else {
+            guard v11Template == nil ? slot.headerVersion <= 10 : slot.headerVersion == 11 else {
                 throw ResourceError.rejected("save_slot_overwrite_version_unsupported")
             }
             guard let indexedSource, indexedSource.name == name,
@@ -7516,7 +7631,12 @@ public struct ScriptMachine: Sendable {
             let existingSeed = indexedSource.verifyHeader
                 ? try SaveEnvelope.validatedSlotSeed(existing, clearTemplate: clearHeaderTemplate)
                 : nil
-            stateTemplate = try SaveEnvelope.decodeSlotState(existing, seed: existingSeed)
+            if let v11Template {
+                guard existingSeed != nil else { throw ResourceError.rejected("save_v11_overwrite_unverified_header") }
+                stateTemplate = v11Template
+            } else {
+                stateTemplate = try SaveEnvelope.decodeSlotState(existing, seed: existingSeed)
+            }
             let thumbStart = slot.thumbnail.offset
             thumbnail = suppliedThumbnail ?? Data(existing[thumbStart..<(thumbStart + slot.thumbnail.length)])
         } else {
@@ -7524,9 +7644,13 @@ public struct ScriptMachine: Sendable {
                 throw ResourceError.rejected("save_slot_changed_since_inventory")
             }
             expectedDestination = .absent
-            let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64),
-                                                   allowsIndexedLocals: true)
-            stateTemplate = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            if let v11Template {
+                stateTemplate = v11Template
+            } else {
+                let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64),
+                                                       allowsIndexedLocals: true)
+                stateTemplate = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            }
             thumbnail = suppliedThumbnail ?? Data()
         }
         guard thumbnail.count <= 1024 * 1024,
@@ -7543,7 +7667,8 @@ public struct ScriptMachine: Sendable {
             displaySurfaces: displaySurfaces,
             metadata: metadata, thumbnail: thumbnail, savedDays: timing.days,
             seed: seed, packedCodec: 1, clearHeaderTemplate: clearHeaderTemplate,
-            headerSeed: seed, channelCount: Self.streamSaveChannelCount)
+            headerSeed: seed, channelCount: Self.streamSaveChannelCount,
+            slotHeaderVersion: saveWriteHeaderVersion)
         try SaveEnvelope.verifySlotHeader(data, clearTemplate: clearHeaderTemplate, seed: seed)
         _ = try SaveEnvelope.decodeSlotState(data, seed: seed)
         return (data, seed, expectedDestination)
@@ -7565,7 +7690,8 @@ public struct ScriptMachine: Sendable {
                                                 streamVolumes: [Int32: SavedDelayedVolumeSample] = [:],
                                                 streamRepeats: [Int32: SavedFiniteRepeatSample] = [:],
                                                 displaySurfaces: [Int: Data] = [:],
-                                                channelCount: Int? = nil) throws -> Data {
+                                                channelCount: Int? = nil,
+                                                slotHeaderVersion: Int32 = 10) throws -> Data {
         guard template.count <= SaveEnvelope.maxFileBytes else {
             throw ResourceError.rejected("save_research_template_size_limit")
         }
@@ -7573,8 +7699,9 @@ public struct ScriptMachine: Sendable {
         let originalPrefix = try SaveStatePrefix(state: template, after: originalReader)
         let opaqueStart = originalReader.decodedOffset + 13
         let opaqueFields = Data(template[(template.startIndex + opaqueStart)..<(template.startIndex + opaqueStart + 64)])
-        let thread = try encodeTimedWaitThread(readerOpaqueFields: opaqueFields, allowsIndexedLocals: true)
-        try validateTimedWaitReturnCursors(thread)
+        let thread = try encodeTimedWaitThread(readerOpaqueFields: opaqueFields, allowsIndexedLocals: true,
+                                              slotHeaderVersion: slotHeaderVersion)
+        try validateTimedWaitReturnCursors(thread, slotHeaderVersion: slotHeaderVersion)
         let logEntries = storage.dialogueLogEntries.map {
             SaveStatePrefix.DialogueLogEntry(speaker: $0.speaker, text: $0.text, voice: $0.voice,
                                              extra: $0.extra, integerFields: $0.integerFields)
@@ -7585,11 +7712,12 @@ public struct ScriptMachine: Sendable {
         // Check the live call-frame variable representation before audio: an
         // audio mismatch must not hide an independently unsupported frame.
         let originalCalVal = try logUpdatedPrefix.locateCalVal(in: logUpdated)
-        let originalGlobalEnd = try SaveVariableArrays.readCalVal(state: logUpdated, at: originalCalVal).nextDecodedOffset
+        let originalGlobalEnd = try SaveVariableArrays.readCalVal(state: logUpdated, at: originalCalVal,
+                                                                  slotHeaderVersion: slotHeaderVersion).nextDecodedOffset
         _ = try SaveVariableArrays.encodeIndexedLocals(in: logUpdated, at: originalGlobalEnd,
-            frames: storage.frames, liveStorage: storage)
+            frames: storage.frames, liveStorage: storage, slotHeaderVersion: slotHeaderVersion)
         let globalTemplate = Data(logUpdated[(logUpdated.startIndex + originalCalVal)..<(logUpdated.startIndex + originalGlobalEnd)])
-        _ = try encodeTimedWaitGlobals(template: globalTemplate)
+        _ = try encodeTimedWaitGlobals(template: globalTemplate, slotHeaderVersion: slotHeaderVersion)
         let directUpdated: Data
         if channelCount != nil {
             guard let repository else { throw ResourceError.rejected("saved_direct_write_catalog_required") }
@@ -7611,14 +7739,17 @@ public struct ScriptMachine: Sendable {
             updated = try audioPrefix.replacingDisplaySurface(in: updated, index: index, payload: payload)
         }
         let calVal = try audioPrefix.locateCalVal(in: updated)
-        let globalEnd = try SaveVariableArrays.readCalVal(state: updated, at: calVal).nextDecodedOffset
+        let globalEnd = try SaveVariableArrays.readCalVal(state: updated, at: calVal,
+                                                          slotHeaderVersion: slotHeaderVersion).nextDecodedOffset
         let indexed = try SaveVariableArrays.encodeIndexedLocals(in: updated, at: globalEnd,
-            frames: storage.frames, liveStorage: storage)
+            frames: storage.frames, liveStorage: storage, slotHeaderVersion: slotHeaderVersion)
         func span(_ start: Int, _ end: Int) -> Data {
             Data(updated[(updated.startIndex + start)..<(updated.startIndex + end)])
         }
-        let globals = try encodeTimedWaitGlobals(template: span(calVal, globalEnd)) + indexed.bytes
-        let tail = try encodeTimedWaitSystemFields(template: span(indexed.end, updated.count))
+        let globals = try encodeTimedWaitGlobals(template: span(calVal, globalEnd),
+                                                 slotHeaderVersion: slotHeaderVersion) + indexed.bytes
+        let tail = try encodeTimedWaitSystemFields(template: span(indexed.end, updated.count),
+                                                    slotHeaderVersion: slotHeaderVersion)
         let middle = span(originalReader.nextDecodedOffset, calVal)
         guard thread.count + middle.count + globals.count + tail.count <= SaveEnvelope.maxFileBytes else {
             throw ResourceError.rejected("save_research_state_size_limit")
@@ -7627,11 +7758,12 @@ public struct ScriptMachine: Sendable {
         let reader = try SaveReaderCursor(threadState: state)
         let prefix = try SaveStatePrefix(state: state, after: reader)
         let rebuiltCalVal = try prefix.locateCalVal(in: state)
-        let rebuiltArrays = try SaveVariableArrays.inspectCalVal(state: state, at: rebuiltCalVal)
+        let rebuiltArrays = try SaveVariableArrays.inspectCalVal(state: state, at: rebuiltCalVal,
+                                                                 slotHeaderVersion: slotHeaderVersion)
         let rebuiltEngine = rebuiltArrays.indexed.nextDecodedOffset ?? rebuiltArrays.nextDecodedOffset
         guard reader.nextDecodedOffset == thread.count, rebuiltCalVal == thread.count + middle.count,
               rebuiltEngine == rebuiltCalVal + globals.count,
-              try SaveEngineState(state: state, at: rebuiltEngine).status == .verified else {
+              try SaveEngineState(state: state, at: rebuiltEngine, slotHeaderVersion: slotHeaderVersion).status == .verified else {
             throw ResourceError.rejected("save_research_state_section_boundary")
         }
         return state
@@ -8294,7 +8426,8 @@ public struct ScriptMachine: Sendable {
                     }
                     if camera {
                         // 0x6b9975 forwards four integers to the camera color component.
-                        candidate.cameraColorRequest = (values[0],values[1],values[2],values.count == 4 ? values[3] : 0)
+                        candidate.v11Camera.color(alpha: values[0], rgb: values[1], duration: values[2],
+                                                  loop: values.count == 4 ? values[3] : 0, at: candidate.visualTicks)
                         action = "camera_color_request_candidate"
                     } else {
                         // 0x6c6d98 forwards the five image operands to 0x5acb8c.
@@ -8926,10 +9059,10 @@ public struct ScriptMachine: Sendable {
                             }
                             let logical = try candidateRepository!.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
                             let (reference, data) = try candidateRepository!.readResource(logical)
-                            _ = try imageLoader(data)
                             let location = ScriptLocation(sourceFile: reference.sourceFile,sourceSHA256: reference.sourceSHA256,
                                 byteOffset: 0,byteLength: data.count,rangeSHA256: data.sha256Hex,lineNumber: 1)
                             resourceLocation = location
+                            _ = try imageLoader(data)
                             if record.fields.count == 5 {
                                 candidate.fadeInRule = (location,try integerOperand(4))
                             } else {
@@ -9802,7 +9935,8 @@ public struct ScriptMachine: Sendable {
                     pendingClick = false
                 case "k2":
                     let albumPointerCycle =
-                        record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s" &&
+                        (record.location.sourceFile == "data7.pack/script/albummode/viewfunction.s" ||
+                         record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s") &&
                         record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
                         record.location.lineNumber == 299
                     if !isLinkedLogTask && !albumPointerCycle { try arity(2) }
@@ -9817,7 +9951,7 @@ public struct ScriptMachine: Sendable {
                     guard candidate.frames.last!.tableScope == [ScriptStorage.inputHandle],
                           stopCallbackFrameDepth != nil,
                           (pointerPosition != nil || pendingLoadEscape || pendingDialogueLogNavigation != nil ||
-                           pendingDialogueLogWheel != nil || syntheticBarCallbackActive),
+                           pendingDialogueLogWheel != nil || barInputCallbackActive),
                           !pendingClick, standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
                         throw ResourceError.rejected("input_key_range_outside_pointer_profile")
                     }
@@ -9858,7 +9992,7 @@ public struct ScriptMachine: Sendable {
                     guard candidate.frames.last!.tableScope == [ScriptStorage.inputHandle], stopCallbackFrameDepth != nil else {
                         throw ResourceError.rejected("input_scope_required")
                     }
-                    if inspectUnrenderedBars, pointerPosition != nil, !syntheticBarCallbackActive,
+                    if inspectUnrenderedBars, pointerPosition != nil, !barInputCallbackActive,
                        candidate.bars.values.contains(where: { $0.enabled }) {
                         throw ResourceError.rejected("bar_pointer_input_unsupported")
                     }
@@ -11044,9 +11178,12 @@ public struct ScriptMachine: Sendable {
                             return integer
                         }
                         // 0x6b9622 evaluates slot eleven. An omitted slot evaluates to zero.
-                        candidate.cameraPlacementRequest = .init(position: Array(values[0..<3]),
+                        let request = ScriptStorage.CameraPlacementRequest(position: Array(values[0..<3]),
                             scale: Array(values[3..<6]),rotation: Array(values[6..<9]),
                             duration: values[9],loop: values.count == 11 ? values[10] : 0)
+                        candidate.v11Camera.place(request, mode: candidate.cameraMotion?.mode ?? 1,
+                                                  strength: candidate.cameraMotion?.strength ?? 100,
+                                                  at: candidate.visualTicks)
                         action = "camera_placement_request_candidate"
                         break
                     }
@@ -11453,6 +11590,8 @@ public struct ScriptMachine: Sendable {
                           !strings[1].contains("\r"), !strings[1].contains("\n") else {
                         throw ResourceError.rejected("list_split_separator_outside_profile")
                     }
+                    // The fifth-title dispatch at 0x6fecfd enables quote tracking.
+                    let honorQuotes = saveWriteHeaderVersion == 11
                     var minimumParts = 0
                     if record.fields.count == 5 {
                         let options = try (2..<5).map { slot -> Int32 in
@@ -11466,12 +11605,12 @@ public struct ScriptMachine: Sendable {
                         // split helper; the last operand pads the temporary
                         // result to a minimum count at 0x4e2aa4–0x4e2ac2.
                         guard options[0] == 0, options[1] == 0,
-                              (0...10_000).contains(options[2]), !strings[1].contains("\"") else {
+                              (0...10_000).contains(options[2]), honorQuotes || !strings[1].contains("\"") else {
                             throw ResourceError.rejected("list_split_options_outside_profile")
                         }
                         minimumParts = Int(options[2])
                     }
-                    var parts = ScriptStringList.splitUnquoted(strings[1], separator: separator)
+                    var parts = ScriptStringList.splitUnquoted(strings[1], separator: separator, honorQuotes: honorQuotes)
                     guard max(parts.count, minimumParts) <= 10_000 - list.lineCount else {
                         throw ResourceError.rejected("list_append_line_outside_profile")
                     }
@@ -11583,9 +11722,7 @@ public struct ScriptMachine: Sendable {
                         try arity(0)
                         // 0x6b9443 resets the camera component via two helpers.
                         candidate.cameraGeneratorFilterRequests.removeAll()
-                        candidate.cameraGeneratorRequests.removeAll()
-                        candidate.cameraPlacementRequest = nil
-                        candidate.cameraColorRequest = nil
+                        candidate.v11Camera.reset(at: candidate.visualTicks)
                         candidate.cameraBlendMode = nil
                         candidate.cameraMotion = nil
                         candidate.cameraTextureFilter = 0
@@ -11773,6 +11910,7 @@ public struct ScriptMachine: Sendable {
                     filters.append(filter)
                     if camera {
                         candidate.cameraGeneratorFilterRequests = filters
+                        candidate.v11Camera.setFilter(filter, reset: reset == 1, at: candidate.visualTicks)
                         action = "camera_generator_filter_request_candidate"
                     } else if candidate.messages[handle] != nil {
                         // 0x6b9394 selects the message receiver before the shared g2 dispatch.
@@ -11780,9 +11918,9 @@ public struct ScriptMachine: Sendable {
                         action = "message_generator_filter_request_candidate"
                     } else {
                         let previous = candidate.images[handle]?.generatorFilterRequests.last
-                        if filter == "mode" {
+                        if let initialClock = V11CameraSaveState.imageFilterInitialClock(filter) {
                             if reset == 1 || previous != filter {
-                                candidate.images[handle]?.generatorFilterModeClock = 1
+                                candidate.images[handle]?.generatorFilterModeClock = initialClock
                             }
                         } else {
                             candidate.images[handle]?.generatorFilterModeClock = nil
@@ -11818,7 +11956,7 @@ public struct ScriptMachine: Sendable {
                         let request = ScriptStorage.GeneratorRequest(index: index,
                             arguments: arguments, persistent: persistent, currentTime: currentTime)
                         if camera {
-                            candidate.cameraGeneratorRequests[index] = request
+                            candidate.v11Camera.setGenerator(request, at: candidate.visualTicks)
                             action = "camera_generator_request_candidate"
                         } else {
                             candidate.images[handle]?.generatorRequests[index] = request
@@ -11966,7 +12104,9 @@ public struct ScriptMachine: Sendable {
                                 throw ResourceError.rejected("divide_options_outside_profile")
                             }
                         }
-                        let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide)
+                        // 0x6d7d05 uses the same quote-aware split mode in the fifth title.
+                        let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide,
+                                                                   honorQuotes: saveWriteHeaderVersion == 11)
                         guard fields.count <= 16 else {
                             throw ResourceError.rejected("divide_field_limit")
                         }
@@ -12797,10 +12937,21 @@ public struct ScriptMachine: Sendable {
                     let logical = try (command == "ls" || imageBinding) && path.hasPrefix("..")
                         ? catalog.relativeResourcePath(path,currentSourceFile: record.location.sourceFile)
                         : catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
-                    let (reference, data) = try candidateRepository!.readResource(logical)
+                    let reference: ScriptModuleReference
+                    let data: Data
+                    do {
+                        (reference, data) = try candidateRepository!.readResource(logical)
+                    } catch {
+                        let operation = command == "li" ? "li_resource_read_failed" : "button_resource_read_failed"
+                        throw ResourceError.rejected("\(operation):\(String(describing: error))")
+                    }
                     if command == "li" {
                         guard let imageLoader else { throw ResourceError.rejected("image_object_decoder_required") }
-                        _ = try imageLoader(data)
+                        do {
+                            _ = try imageLoader(data)
+                        } catch {
+                            throw ResourceError.rejected("li_image_decode_failed:\(String(describing: error))")
+                        }
                     } else {
                         guard data.count >= 12, data.prefix(4) == Data("RIFF".utf8),
                               data[8..<12] == Data("WAVE".utf8) else {
@@ -12839,9 +12990,25 @@ public struct ScriptMachine: Sendable {
                         action = "text_input_requested"
                         break
                     }
+                    let scope = candidate.frames.last!.tableScope
+                    if scope.count == 1, let stream = scope.first, ScriptStorage.isStreamHandle(stream) {
+                        try arity(1)
+                        // Fifth-title 0x6dc849 calls 0x5c4a1c to write the
+                        // stream record's +0x11 type field; ?vtn reads it.
+                        let value = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
+                            write: { _,_ in throw ResourceError.rejected("mutating_sound_operand_outside_profile") },
+                            readIndexed: { try candidate.readIndexed($0,$1) })
+                        guard let volumeType = value.integer else {
+                            throw ResourceError.rejected("sound_volume_type_requires_integer")
+                        }
+                        candidate.ensureStreamChannel(stream)
+                        candidate.soundChannels[stream]?.volumeType = volumeType
+                        action = "sound_volume_type_write_candidate"
+                        break
+                    }
                     try arity(1)
-                    guard candidate.frames.last!.tableScope.count == 1,
-                          let handle = candidate.frames.last!.tableScope.first, candidate.timers[handle] != nil else {
+                    guard scope.count == 1,
+                          let handle = scope.first, candidate.timers[handle] != nil else {
                         throw ResourceError.rejected("timer_interval_requires_timer_scope")
                     }
                     let value = try ScriptExpression.parse(field(0)).evaluate(read: { try candidate.read($0) },
@@ -12854,12 +13021,18 @@ public struct ScriptMachine: Sendable {
                     candidate.timers[handle]?.elapsed = 0
                     action = "timer_interval_candidate"
                 case "?vtn":
-                    guard candidate.frames.last!.tableScope.count == 1,
-                          let handle = candidate.frames.last!.tableScope.first,
+                    try arity(0)
+                    let scope = candidate.frames.last!.tableScope
+                    if scope.count == 1, let stream = scope.first, ScriptStorage.isStreamHandle(stream) {
+                        candidate.clearResultBindings()
+                        try candidate.resultInteger(candidate.soundChannels[stream]?.volumeType ?? 0)
+                        action = "sound_volume_type_query_candidate"
+                        break
+                    }
+                    guard scope.count == 1, let handle = scope.first,
                           ScriptStorage.isDirectSoundHandle(handle) else {
                         throw ResourceError.rejected("direct_sound_type_query_requires_scope")
                     }
-                    try arity(0)
                     candidate.clearResultBindings()
                     try candidate.resultInteger(candidate.directSoundChannels[handle]?.volumeType ?? 0)
                     action = "direct_sound_type_query_candidate"
@@ -12879,7 +13052,23 @@ public struct ScriptMachine: Sendable {
                         var requested = ""
                         if !record.fields.isEmpty, !(try field(0)).isEmpty { requested = try callLabel() }
                         // Fifth-game 0x6dbacb uses the default file when the operand is empty.
-                        try candidate.reloadReadOnlySystemBank(named: requested.isEmpty ? "SystemData.dat" : requested)
+                        let name = requested.isEmpty ? "SystemData.dat" : requested
+                        if saveWriteHeaderVersion == 11, let target = systemDataSaveTarget {
+                            guard Data(asciiLower(name).utf8) == Data(asciiLower(target.name).utf8),
+                                  let directory = saveDirectory, let expected = target.sha256 else {
+                                throw ResourceError.rejected("system_data_source_not_pinned")
+                            }
+                            let committed = try SaveTransaction.withRecoveredDirectory(directory) { _ in
+                                let bytes = try directory.read(target.name, limit: SaveEnvelope.maxFileBytes)
+                                guard bytes.sha256Hex == expected else {
+                                    throw ResourceError.rejected("system_data_changed_since_session_load")
+                                }
+                                return try SaveSystemData(data: bytes, headerTemplate: target.headerTemplate)
+                            }
+                            candidate.readOnlySystemBank = .init(filename: target.name, bindings: try committed.scalarBindings(),
+                                fileLog: committed.fileLog.values, labelLog: committed.labelLog.values)
+                        }
+                        try candidate.reloadReadOnlySystemBank(named: name)
                         try candidate.resultInteger(1)
                         action = "system_data_pinned_reload"
                         break
@@ -13312,25 +13501,32 @@ public struct ScriptMachine: Sendable {
                                 var savedVisualResources: [Int: ScriptStorage.SavedImageResource] = [:]
                                 if !summary.buttonPayloads.isEmpty || !summary.imagePayloads.isEmpty || !summary.messagePayloads.isEmpty {
                                     var remaining = 32 * 1024 * 1024
-                                    func checkImage(offset: Int, source: SaveReaderCursor.Reference?)
+                                    var remainingVideoBytes = ScriptMovieHeader.standaloneVideoByteLimit
+                                    func checkImage(offset: Int, source: SaveReaderCursor.Reference?, imageObject: Bool = false)
                                         -> SaveResumeBoundary.SavedButtonImageCheck {
                                         var result: SaveResumeBoundary.NestedDisplayResourceCheck
                                         var sourceName: String?
                                         var sourceNameSHA256: String?
                                         if let reference = source, var repository = candidateRepository {
                                             do {
-                                                guard remaining > 0 else {
-                                                    throw ResourceError.rejected("saved_button_image_read_budget")
-                                                }
                                                 let path = try reference.utf16Text(in: state)
                                                 sourceName = path
                                                 sourceNameSHA256 = Data(path.utf8).sha256Hex
                                                 guard path.utf8.count <= 4096 else {
                                                     throw ResourceError.rejected("saved_button_image_name_outside_profile")
                                                 }
-                                                let (source, bytes) = try repository.readResource(path,
-                                                    byteLimit: min(16 * 1024 * 1024, remaining))
-                                                remaining -= bytes.count
+                                                let video = imageObject && slot.headerVersion == 11 && path.lowercased().hasSuffix(".ogv")
+                                                let limit = video ? remainingVideoBytes : min(16 * 1024 * 1024, remaining)
+                                                guard limit > 0 else { throw ResourceError.rejected("saved_button_image_read_budget") }
+                                                let (source, bytes) = try repository.readResource(path, byteLimit: limit)
+                                                if video {
+                                                    remainingVideoBytes -= bytes.count
+                                                    guard (try? ScriptMovieHeader.theoraDimensions(bytes)) != nil else {
+                                                        throw ResourceError.rejected("ogg_theora_identification_missing")
+                                                    }
+                                                } else {
+                                                    remaining -= bytes.count
+                                                }
                                                 let signature = InventoryScanner.signature(Data(bytes.prefix(16)))
                                                 result = .init(status: .inferred, sourceSHA256: source.sourceSHA256,
                                                                signature: signature)
@@ -13436,7 +13632,7 @@ public struct ScriptMachine: Sendable {
                                                     resource: .init(status: .verified,
                                                         resolution: "empty_filename_and_no_serialized_texture_slots"))
                                             }
-                                            return checkImage(offset: image.decodedOffset, source: image.imageSource)
+                                            return checkImage(offset: image.decodedOffset, source: image.imageSource, imageObject: true)
                                         }
                                         saveResumeBoundary?.savedImageResourceChecks = checks
                                     }
@@ -13471,6 +13667,7 @@ public struct ScriptMachine: Sendable {
                                     if !summary.buttonPayloads.isEmpty || !summary.imagePayloads.isEmpty || !summary.messagePayloads.isEmpty {
                                         // The original reload pass calls 0x5ae808 for named slots 0–31.
                                         // Only the player's existing ordinary raster binding is staged here.
+                                        let slotHeaderVersion = slot.headerVersion
                                         let owners = summary.imagePayloads.map { ($0.decodedOffset, $0.textureSlots) } +
                                             summary.buttonPayloads.map { ($0.decodedOffset, $0.textureSlots.filter { (0...1).contains($0.index) }) } +
                                             summary.messagePayloads.map { ($0.decodedOffset, $0.textureSlots.filter { (0...1).contains($0.index) }) }
@@ -13502,12 +13699,16 @@ public struct ScriptMachine: Sendable {
                                                                      issue: "saved_embedded_texture_signature_mismatch")
                                                     }
                                                     let originalPath = (path as NSString).deletingPathExtension + ".png"
-                                                    // Recover the original alpha only when recreating the
-                                                    // cached JPEG proves the exact source for the audited
-                                                    // portrait binding. Leave unmatched embedded data intact.
-                                                    if suffix == "jpg", slot.index == 0,
-                                                       savedVisualResources[offset]?.location.sourceSHA256 ==
-                                                        "5b0f2bc31cc6b14311642df53590c1efd3edec3b6a032e13b90424ce70e99b03",
+                                                    let ownerDigest = savedVisualResources[offset]?.location.sourceSHA256
+                                                    let portraitTexture = slot.index == 0 && ownerDigest ==
+                                                        "5b0f2bc31cc6b14311642df53590c1efd3edec3b6a032e13b90424ce70e99b03"
+                                                    let fifthTitleSystemButtonTexture = slotHeaderVersion == 11 &&
+                                                        (0...1).contains(slot.index) && (
+                                                            ownerDigest == "b5fc319a125f6b956448c68b9ed0c9bdcc9e6c36a921e99dc761940413f8e5b8" ||
+                                                            ownerDigest == "8b6f871a0a54047558bd8c4c3d8da41c3bffe4acd71823a33763ab95080c7b4e")
+                                                    // The cached JPEG drops alpha. Recover the named PNG for
+                                                    // these bindings when it reproduces the saved JPEG.
+                                                    if suffix == "jpg", portraitTexture || fifthTitleSystemButtonTexture,
                                                        var repository = candidateRepository,
                                                        let (reference, original) = try? repository.readResource(originalPath,
                                                             byteLimit: min(max(0, remaining - bytes.count), 4 * 1024 * 1024)),
@@ -13773,6 +13974,20 @@ public struct ScriptMachine: Sendable {
                                         let engine = try SaveEngineState(state: state, at: engineOffset,
                                                                          slotHeaderVersion: slot.headerVersion)
                                         saveResumeBoundary?.engineState = engine
+                                        if slot.headerVersion == 11, var savedStorage = staged {
+                                            do {
+                                                let camera = try V11CameraSaveState.restore(engine, in: state,
+                                                                                           at: savedStorage.visualTicks)
+                                                savedStorage.v11Camera = camera.camera
+                                                savedStorage.cameraPriorities = camera.priorities
+                                                savedStorage.cameraMotion = camera.movement
+                                                savedStorage.cameraTextureFilter = camera.textureFilter
+                                                savedStorage.cameraBlendMode = camera.blend
+                                            } catch {
+                                                savedStorage.v11Camera.invalidateRestoredClock(error)
+                                            }
+                                            staged = savedStorage
+                                        }
                                         let names = try engine.systemNameSlots(in: state)
                                         guard names.count == candidate.systemNameSlots.count else {
                                             throw ResourceError.rejected("save_system_name_slot_count")
@@ -13842,14 +14057,19 @@ public struct ScriptMachine: Sendable {
                                     saveResumeBoundary?.globalMessageIdentityIssue == nil && saveResumeBoundary?.globalTextObjectIssue == nil &&
                                     saveResumeBoundary?.globalObjectAliasIssue == nil && saveResumeBoundary?.globalSoundAliasIssue == nil
                                 let storageReadyForCandidate = storageIssue == nil || v11OpaqueIdentityOnlyCandidate
+                                let fullyStagedV11Candidate = slot.headerVersion == 11 && retainCandidate &&
+                                    saveResumeBoundary?.slotHeaderVerification == .verified &&
+                                    storageIssue == nil && saveResumeBoundary?.engineState?.status == .verified &&
+                                    readerPrefixesSupported && readerRulesSupported &&
+                                    candidateRepository != nil && resumeInstruction != nil &&
+                                    savedReturns.count == cursor.routines.count - 1
                                 if v11OpaqueIdentityOnlyCandidate {
                                     saveResumeBoundary?.experimentalV11OpaqueIdentityCandidate = .inferred
                                 }
-                                // An explicit experimental adoption may proceed with only the
-                                // pinned v11 opaque identity candidates; unknown object methods
-                                // still stop at their source location and original equivalence
-                                // remains untested.
-                                guard slot.headerVersion <= 10 || v11OpaqueIdentityOnlyCandidate else {
+                                // V11 uses an experimental adoption path for fully staged
+                                // slots and for the separately pinned opaque-identity profile.
+                                guard slot.headerVersion <= 10 || fullyStagedV11Candidate ||
+                                        v11OpaqueIdentityOnlyCandidate else {
                                     throw ResourceError.rejected("save_restore_slot_version_unsupported")
                                 }
                                 var drawPreview: (() throws -> SavedDisplayDraw)?
@@ -13983,7 +14203,7 @@ public struct ScriptMachine: Sendable {
                                         try Self.stageSavedFrameControls(program: restoredTarget.program, index: restoredTarget.index,
                                             anchor: restoredTarget.anchor, blocks: Array(cursor.routines.last!.controlBlocks.dropFirst()),
                                             state: state, repository: &candidateRepository, storage: &staged,
-                                            frameIndex: cursor.routines.count - 1)
+                                            frameIndex: cursor.routines.count - 1, slotHeaderVersion: slot.headerVersion)
                                         for (index, name) in restoredScopeNames.enumerated() {
                                             let isActive = index == cursor.routines.count - 1 && activeRoutine?.rawState == 0
                                             let resume = restoredTarget.program.document.records[restoredTarget.index]
@@ -14549,6 +14769,7 @@ public struct ScriptMachine: Sendable {
                         } else if case .binary("=", _, .name(let name)) = expression {
                             directName = asciiLower(name); directIndexed = nil
                         } else { directName = nil; directIndexed = nil }
+                        var observedImage: (text: String, handle: UInt64)?
                         var observedSound: (index: Int32, handle: UInt64)?
                         // Capturing a copy permits a single atomic command commit; not original-engine error behavior.
                         evaluated = try expression.evaluate(read: { name in
@@ -14560,6 +14781,10 @@ public struct ScriptMachine: Sendable {
                             return value
                         }, write: { name, value in
                             try candidate.write(name, value)
+                            if let observedImage, value == .object(observedImage.handle) {
+                                try candidate.recordAliasReference(target: name, index: 0, text: observedImage.text,
+                                                                   handle: observedImage.handle)
+                            }
                             if let observedSound, value == .object(observedSound.handle) {
                                 try candidate.recordSoundAliasReference(target: name, index: 0,
                                     soundIndex: observedSound.index, handle: observedSound.handle)
@@ -14567,6 +14792,12 @@ public struct ScriptMachine: Sendable {
                         }, readIndexed: { name, index in
                             let value = try candidate.readIndexed(name, index)
                             if asciiLower(name) == directIndexed, case .object(let handle) = value {
+                                if directIndexed == "imo_image", candidate.images[handle] != nil,
+                                   candidate.frames.last?.locals[Data("imo_image".utf8)] == nil,
+                                   candidate.global[Data("imo_image".utf8)] != nil,
+                                   !candidate.globalObjectAliases.contains(Data("imo_image".utf8)) {
+                                    observedImage = ("imo_image[\(index)]", handle)
+                                }
                                 if directIndexed == "snd" { observedSound = (index, handle) }
                                 else if let soundIndex = candidate.recordedSoundAliasIndex(source: name, index: index, handle: handle) {
                                     observedSound = (soundIndex, handle)
@@ -14722,7 +14953,8 @@ public struct ScriptMachine: Sendable {
                         throw ResourceError.rejected("system_restart_requires_repository")
                     }
                     if allowsLinkedTitleReset, candidate.linkedPrimaryPlayMode != nil,
-                       asciiLower(record.location.sourceFile) == "data8.pack/script/sequence/onreset.s",
+                       ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
+                          .contains(asciiLower(record.location.sourceFile)),
                        record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
                         linkedTitleResetRequested = true
                         systemTaskExitRequested = true
@@ -15023,7 +15255,7 @@ public struct ScriptMachine: Sendable {
                         pendingLoadEscape = false
                         pendingDialogueLogNavigation = nil
                         pendingDialogueLogWheel = nil
-                        syntheticBarCallbackActive = false
+                        barInputCallbackActive = false
                         callbackElapsedTicks = nil
                         pointerPosition = nil
                         if stopCallback != nil { phase = .waitingForEvent }

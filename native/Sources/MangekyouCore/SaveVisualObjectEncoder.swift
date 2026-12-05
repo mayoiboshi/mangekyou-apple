@@ -136,7 +136,7 @@ package enum SaveVisualObjectEncoder {
               textureSlots.count == 33, soundNames.count == 32, auxiliaryNames.count == 32,
               auxiliaryBytes.count == 256, generatorRecords.count == 4,
               ((generatorGroup.isEmpty && generatorGroupRecords.isEmpty) ||
-               (generatorGroup == "mode" && generatorGroupRecords.count == 1)),
+               (V11CameraSaveState.imageFilterInitialClock(generatorGroup) != nil && generatorGroupRecords.count == 1)),
               userIntegers.count == 8, userStrings.count == 8 else {
             throw ResourceError.rejected("save_visual_image_library_shape")
         }
@@ -216,7 +216,7 @@ package enum SaveVisualObjectEncoder {
             throw ResourceError.rejected("save_image_object_identity_unavailable")
         }
         let filter = image.generatorFilterRequests.last ?? ""
-        let supportedGroup = filter == "mode" && image.generatorFilterModeClock != nil
+        let supportedGroup = image.generatorFilterModeClock != nil && V11CameraSaveState.imageFilterInitialClock(filter) != nil
         guard (filter.isEmpty || supportedGroup), image.filterOverrides.keys.allSatisfy({ (0..<32).contains($0) }) else {
             let descriptor = image.generatorFilterRequests.last ?? ""
             throw ResourceError.rejected("save_image_generator_filter_state_unmapped:generator_count=\(image.generatorFilterRequests.count):descriptor_utf16=\(descriptor.utf16.count):descriptor_sha256=\(Data(descriptor.utf8).sha256Hex):override_count=\(image.filterOverrides.count)")
@@ -236,17 +236,37 @@ package enum SaveVisualObjectEncoder {
                 throw ResourceError.rejected("save_standalone_video_clock_unverified")
             }
         } else if image.isTheoraResource {
+            let snapshotLag = image.savedLayerTimeSnapshot.map {
+                storage.visualTicks >= $0.visualTick ? storage.visualTicks - $0.visualTick : -1
+            } ?? -1
+            let storedPosition = image.savedLayerTimeSnapshot?.times.first.map {
+                Float(bitPattern: UInt32(bitPattern: $0))
+            } ?? .nan
+            let elapsedAtSnapshot = image.savedLayerTimeSnapshot.flatMap {
+                image.motionElapsedHundredths(at: $0.visualTick)
+            } ?? -1
+            let elapsedAtCurrent = image.motionElapsedHundredths(at: storage.visualTicks) ?? -1
+            let elapsedForStoredPosition = snapshotLag == 0 ? elapsedAtSnapshot : elapsedAtCurrent
             guard let profile = researchVideo, image.selectedMember == 0, image.memberCount == 1, image.enabled,
-                  let snapshot = image.savedLayerTimeSnapshot, snapshot.visualTick == storage.visualTicks,
+                  let snapshot = image.savedLayerTimeSnapshot,
                   snapshot.times.count == 256, snapshot.auxiliary.count == 256,
                   snapshot.auxiliary[0] == 0,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])).isFinite,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])) >= 0,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])) < Float(profile.duration),
-                  let elapsed = image.motionElapsedHundredths(at: storage.visualTicks), elapsed >= 0,
-                  elapsed % 100 == 0,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])) == Float((elapsed / 100) % Int64(profile.duration)) else {
-                throw ResourceError.rejected("save_image_theora_state_unmapped")
+                  storedPosition.isFinite, storedPosition >= 0, storedPosition < Float(profile.duration),
+                  profile.maximumStaleSnapshotTicks <= 33, snapshotLag >= 0,
+                  snapshotLag <= profile.maximumStaleSnapshotTicks,
+                  elapsedForStoredPosition >= 0, elapsedForStoredPosition % 100 == 0,
+                  storedPosition == Float((elapsedForStoredPosition / 100) % Int64(profile.duration)) else {
+                let source = image.resource?.sourceFile ?? "none"
+                let digest = image.resource?.sourceSHA256 ?? "none"
+                let duration = researchVideo?.duration ?? image.standaloneVideoDuration ?? -1
+                let selected = image.selectedMember.map(String.init) ?? "none"
+                let savedTick = image.savedLayerTimeSnapshot?.visualTick ?? -1
+                let startTick = image.motionStartTick ?? -1
+                let filterState = image.filterOverrides.keys.sorted().compactMap { key in
+                    image.filterOverrides[key].map { "\(key):\(Data($0.utf8).sha256Hex)" }
+                }.joined(separator: ",")
+                throw ResourceError.rejected(
+                    "save_image_theora_state_unmapped:source=\(source):sha256=\(digest):duration=\(duration):selected=\(selected):start_tick=\(startTick):saved_tick=\(savedTick):visual_tick=\(storage.visualTicks):stored_position=\(storedPosition):elapsed_snapshot=\(elapsedAtSnapshot):elapsed_current=\(elapsedAtCurrent):standalone_clock=\(nativeVideo):filters=\(filterState.isEmpty ? "none" : filterState)")
             }
         }
         guard !image.hasExtendedContainerMetadata || image.layerAuxiliaryFlags?.count == 256 else {
@@ -267,8 +287,15 @@ package enum SaveVisualObjectEncoder {
                 }
                 serializedLayerRemainder = rounded
             }
+            let actionSnapshotLag = image.savedLayerTimeSnapshot.map {
+                storage.visualTicks >= $0.visualTick ? storage.visualTicks - $0.visualTick : -1
+            } ?? -1
+            let researchActionSnapshotLagAccepted = researchVideo.map {
+                $0.maximumStaleSnapshotTicks <= 33 && actionSnapshotLag >= 0 &&
+                    actionSnapshotLag <= $0.maximumStaleSnapshotTicks
+            } ?? false
             guard let snapshot = image.savedLayerTimeSnapshot,
-                  snapshot.visualTick == storage.visualTicks,
+                  snapshot.visualTick == storage.visualTicks || researchActionSnapshotLagAccepted,
                   snapshot.times.count == 256, snapshot.auxiliary.count == 256 else {
                 let source = image.resource?.sourceSHA256.prefix(12) ?? "unbound"
                 let member = image.selectedMember.map(String.init) ?? "none"
@@ -371,9 +398,17 @@ package enum SaveVisualObjectEncoder {
                   let elapsedTicks = Int32(exactly: elapsed / 100) else {
                 throw ResourceError.rejected("save_image_action_elapsed_unavailable")
             }
+            // At selected member 0, speed 0, elapsed origin, and no remainder,
+            // native and legacy clock layouts both write zero to +0x808,+0x810,
+            // +0x814 and +0x894. Admit this byte-identical origin case only.
+            let zeroSpeedOriginIsByteEquivalent = nativeClock && image.hasIndependentActionClock &&
+                image.selectedMember == 0 && elapsedTicks == 0 && (image.animationSpeed ?? 100) == 0 &&
+                serializedLayerRemainder == 0
             if nativeClock, image.hasIndependentActionClock, elapsedTicks == 0,
-               (image.animationSpeed ?? 100) != 100 || serializedLayerRemainder != 0 {
-                throw ResourceError.rejected("save_image_native_clock_at_origin_ambiguous")
+               ((image.animationSpeed ?? 100) != 100 || serializedLayerRemainder != 0),
+               !zeroSpeedOriginIsByteEquivalent {
+                throw ResourceError.rejected(
+                    "save_image_native_clock_at_origin_ambiguous:member=\(image.selectedMember ?? -1):speed=\(image.animationSpeed ?? -1):elapsed=\(actionElapsed ?? -1):remainder=\(serializedLayerRemainder):independent=\(image.hasIndependentActionClock ? 1 : 0)")
             }
             store(elapsedTicks, at: [nativeClock ? 0x898 : 0x894])
             if !nativeClock { store(0, at: [0x810]) }
@@ -414,7 +449,12 @@ package enum SaveVisualObjectEncoder {
             store(image.colorRepeatCount ?? 0, at: [0xa42])
         }
         if let snapshot = image.savedLayerTimeSnapshot {
-            guard snapshot.visualTick == storage.visualTicks,
+            let snapshotLag = storage.visualTicks >= snapshot.visualTick
+                ? storage.visualTicks - snapshot.visualTick : -1
+            let researchFrameLagAccepted = researchVideo.map {
+                $0.maximumStaleSnapshotTicks <= 33 && snapshotLag >= 0 && snapshotLag <= $0.maximumStaleSnapshotTicks
+            } ?? false
+            guard snapshot.visualTick == storage.visualTicks || researchFrameLagAccepted,
                   snapshot.times.count == 256, snapshot.auxiliary.count == 256 else {
                 throw ResourceError.rejected("save_image_layer_clock_snapshot_mismatch")
             }
@@ -453,9 +493,7 @@ package enum SaveVisualObjectEncoder {
         }
         let groupRecords: [Data]
         if supportedGroup, let clock = image.generatorFilterModeClock {
-            let request = ScriptStorage.GeneratorRequest(index: 0, arguments: [0, 0, 100, 0, 0, 0, 0, 0],
-                                                         persistent: false, currentTime: clock)
-            groupRecords = [try encodeGeneratorRecord(request, outputWords: [0, 0, 0])]
+            groupRecords = [try V11CameraSaveState.imageFilterRecord(filter, clock: clock)]
         } else {
             groupRecords = []
         }
@@ -464,7 +502,7 @@ package enum SaveVisualObjectEncoder {
             textureSlots: slots, soundNames: Array(repeating: "", count: 32),
             auxiliaryNames: (0..<32).map { image.filterOverrides[Int32($0)] ?? "" },
             auxiliaryBytes: Data(image.layerAuxiliaryFlags ?? Array(repeating: 1, count: 256)),
-            generatorRecords: generatorRecords, generatorGroup: supportedGroup ? "mode" : "",
+            generatorRecords: generatorRecords, generatorGroup: filter,
             generatorGroupRecords: groupRecords,
             userIntegers: integerWords, userStrings: stringWords, finalString: storage.visualAnchorNames[handle] ?? "")
         return try encodeImageObjectPayload(baseRecordWord: baseWord, imageLibrary: library)
@@ -690,7 +728,7 @@ package enum SaveVisualObjectEncoder {
             userIntegers: (0..<8).map { integers[$0] ?? 0 },
             userStrings: (0..<8).map { userStrings[$0] ?? "" }, finalString: storage.visualAnchorNames[handle] ?? "")
         return try encodeButtonObjectPayload(baseRecordWord: baseWord, imageLibrary: library,
-            fixedRecord: buttonRecord, strings: strings, buttonTail: tail)
+            fixedRecord: buttonRecord, strings: strings, buttonTail: tail, v12TextTail: opaqueText?.v12Tail)
     }
 
     static func encodeMessageObjectPayload(handle: UInt64, storage: ScriptStorage,
@@ -755,10 +793,7 @@ package enum SaveVisualObjectEncoder {
         }
         let margins = message.textMargins ?? [0, 0]
         guard margins.count == 2 else { throw ResourceError.rejected("save_message_text_margins_shape") }
-        // 0x67be57 initializes the reserve to one. An explicit table can
-        // become active with later text, so preserve that reserve in its slot.
-        let hasLineTable = !message.prohibitedLineStart.isEmpty || !message.prohibitedLineEnd.isEmpty
-        let kinsoku = message.kinsokuWordLength ?? (hasLineTable ? 1 : 0)
+        let kinsoku = message.effectiveKinsokuWordLength ?? 0
 
         var imageFixed = defaultImageFixedRecord()
         func storeImage(_ value: Int32, at offsets: [Int]) {
@@ -848,7 +883,8 @@ package enum SaveVisualObjectEncoder {
         }
         messageRecord[0x9a] = message.asEnabled ? 1 : 0
         messageRecord[0x9b] = message.apEnabled ? 1 : 0
-        let strings = [text.displayed, text.pending, message.prohibitedLineStart,
+        // The UTF-16 cursor separates drawn and queued text in the primary buffer.
+        let strings = [text.displayed + text.pending, "", message.prohibitedLineStart,
                        message.prohibitedLineEnd, message.ignoredReturnWords]
         return try encodeMessageObjectPayload(baseRecordWord: baseWord, imageLibrary: library,
             fixedRecord: messageRecord, strings: strings)
@@ -862,9 +898,10 @@ package enum SaveVisualObjectEncoder {
 
     package static func encodeButtonObjectPayload(baseRecordWord: Int32, imageLibrary: Data,
                                                   fixedRecord: Data, strings: [String],
-                                                  buttonTail: Data) throws -> Data {
+                                                  buttonTail: Data, v12TextTail: Data? = nil) throws -> Data {
         try encodeSharedVisualObjectPayload(baseRecordWord: baseRecordWord, imageLibrary: imageLibrary,
-                                            fixedRecord: fixedRecord, strings: strings, buttonTail: buttonTail)
+                                            fixedRecord: fixedRecord, strings: strings, buttonTail: buttonTail,
+                                            v12TextTail: v12TextTail)
     }
 
     private static func encodeObjectPayloadHeader(baseRecordWord: Int32, imageLibrary: Data) throws -> Data {
@@ -880,10 +917,15 @@ package enum SaveVisualObjectEncoder {
 
     private static func encodeSharedVisualObjectPayload(baseRecordWord: Int32, imageLibrary: Data,
                                                         fixedRecord: Data, strings: [String],
-                                                        buttonTail: Data?) throws -> Data {
+                                                        buttonTail: Data?, v12TextTail: Data? = nil) throws -> Data {
         guard fixedRecord.count == 189, strings.count == 5,
               buttonTail == nil || buttonTail?.count == 42 else {
             throw ResourceError.rejected("save_visual_shared_record_shape")
+        }
+        let textVersion = fixedRecord.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }
+        guard (textVersion == 12) == (v12TextTail != nil),
+              (v12TextTail?.count ?? 28) >= 28 else {
+            throw ResourceError.rejected("save_visual_v12_text_tail_shape")
         }
         var output = try encodeObjectPayloadHeader(baseRecordWord: baseRecordWord, imageLibrary: imageLibrary)
         guard fixedRecord.count <= SaveEnvelope.maxFileBytes - output.count else {
@@ -899,6 +941,10 @@ package enum SaveVisualObjectEncoder {
             append(units, to: &output)
             output.append(bytes)
         }
+        guard (v12TextTail?.count ?? 0) + (buttonTail?.count ?? 0) <= SaveEnvelope.maxFileBytes - output.count else {
+            throw ResourceError.rejected("save_visual_object_payload_size_limit")
+        }
+        if let v12TextTail { output.append(v12TextTail) }
         if let buttonTail { output.append(buttonTail) }
         return output
     }
@@ -917,16 +963,26 @@ package enum SaveVisualObjectEncoder {
             guard let fallback else { throw ResourceError.rejected("save_visual_resource_name_unavailable") }
             return fallback
         }
-        let bytes = try repository.directory.read(location.sourceFile, limit: 32 * 1024 * 1024)
-        guard bytes.sha256Hex == location.sourceSHA256,
-              location.byteOffset >= 0, location.byteOffset <= bytes.count,
-              location.byteLength >= 0, location.byteLength <= bytes.count - location.byteOffset else {
-            throw ResourceError.rejected("save_visual_resource_name_identity")
-        }
-        let start = bytes.startIndex + location.byteOffset
-        let range = Data(bytes[start..<(start + location.byteLength)])
-        guard range.sha256Hex == location.rangeSHA256 else {
-            throw ResourceError.rejected("save_visual_resource_range_identity")
+        if location.sourceFile.lowercased().hasSuffix(".ogv"), location.byteOffset == 0,
+           location.rangeSHA256 == location.sourceSHA256 {
+            try repository.directory.withFile(location.sourceFile) { fd, size in
+                guard size == Int64(location.byteLength), size <= ScriptMovieHeader.standaloneVideoByteLimit,
+                      try SafeDirectory.movieSHA256(fd: fd, size: size) == location.sourceSHA256 else {
+                    throw ResourceError.rejected("save_visual_resource_name_identity")
+                }
+            }
+        } else {
+            let bytes = try repository.directory.read(location.sourceFile, limit: 32 * 1024 * 1024)
+            guard bytes.sha256Hex == location.sourceSHA256,
+                  location.byteOffset >= 0, location.byteOffset <= bytes.count,
+                  location.byteLength >= 0, location.byteLength <= bytes.count - location.byteOffset else {
+                throw ResourceError.rejected("save_visual_resource_name_identity")
+            }
+            let start = bytes.startIndex + location.byteOffset
+            let range = Data(bytes[start..<(start + location.byteLength)])
+            guard range.sha256Hex == location.rangeSHA256 else {
+                throw ResourceError.rejected("save_visual_resource_range_identity")
+            }
         }
         if let packRange = location.sourceFile.range(of: ".pack/") {
             let logicalName = String(location.sourceFile[packRange.upperBound...])

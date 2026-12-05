@@ -62,7 +62,11 @@ package struct SaveVariableArrays {
         var issue: String?
     }
 
-    private static func inspectValIdx(state: Data, at offset: Int, visit: ((Int, Int, Self) -> Void)?) throws -> IndexedSummary {
+    private static func inspectValIdx(state: Data, at offset: Int, inspectVersion11: Bool = false,
+                                      visit: ((Int, Int, Self) -> Void)?) throws -> IndexedSummary {
+        guard (0...state.count).contains(offset) else {
+            throw ResourceError.rejected("invalid_validx_offset")
+        }
         let start = state.startIndex + offset
         let tag = state[start..<min(start + 8, state.endIndex)]
         guard tag.prefix(while: { $0 != 0 }).elementsEqual("ValIdx".utf8) else {
@@ -84,7 +88,7 @@ package struct SaveVariableArrays {
         var objects = 0
         var spans: [IndexedSummary.GroupSpan] = []
         for slot in 0..<count {
-            let group = try Self(state: state, decodedOffset: cursor)
+            let group = try Self(state: state, decodedOffset: cursor, inspectVersion11: inspectVersion11)
             visit?(slot, cursor, group)
             spans.append(.init(decodedOffset: cursor, byteLength: group.nextDecodedOffset - cursor))
             cursor = group.nextDecodedOffset
@@ -167,9 +171,9 @@ package struct SaveVariableArrays {
     }
 
     static func encodeIndexedLocals(in state: Data, at offset: Int, frames: [ScriptFrame],
-                                   liveStorage: ScriptStorage? = nil) throws
+                                   liveStorage: ScriptStorage? = nil, slotHeaderVersion: Int32 = 10) throws
         -> (bytes: Data, end: Int) {
-        let indexed = try inspectValIdx(state: state, at: offset, visit: nil)
+        let indexed = try inspectValIdx(state: state, at: offset, inspectVersion11: slotHeaderVersion == 11, visit: nil)
         let needsGroups = frames.contains { !$0.locals.isEmpty || ($0.parameterCount ?? 0) != 0 }
         if indexed.issue == "validx_tag_absent", needsGroups {
             return (try generatedIndexedLocals(frames, liveStorage: liveStorage), offset)
@@ -189,9 +193,10 @@ package struct SaveVariableArrays {
         }
         var output = Data(state.dropFirst(offset).prefix(16))
         for (span, frame) in zip(groups, frames) {
-            let group = try Self(state: state, decodedOffset: span.decodedOffset)
-            var template = try ScriptStorage.stageSavedGlobalScalars(group)
-            _ = try template.stageSavedSoundAliases(group)
+            let group = try Self(state: state, decodedOffset: span.decodedOffset,
+                                 inspectVersion11: slotHeaderVersion == 11)
+            var template = try ScriptStorage.stageSavedGlobalScalars(group, slotHeaderVersion: slotHeaderVersion)
+            _ = try template.stageSavedSoundAliases(group, slotHeaderVersion: slotHeaderVersion)
             var values = ScriptStorage()
             values.global = frame.locals
             values.globalObjectAliases = frame.objectAliases
@@ -217,7 +222,8 @@ package struct SaveVariableArrays {
             }
             let header = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0])
             let source = Data(state.dropFirst(span.decodedOffset).prefix(span.byteLength))
-            let encoded = try encodeCalValValues(template: header + source, storage: values)
+            let encoded = try encodeCalValValues(template: header + source, storage: values,
+                                                 slotHeaderVersion: slotHeaderVersion)
             guard encoded.count - header.count <= SaveEnvelope.maxFileBytes - output.count else {
                 throw ResourceError.rejected("save_indexed_locals_size_limit")
             }
@@ -275,7 +281,8 @@ package struct SaveVariableArrays {
         return Summary(decodedOffset: offset, integerArrayCount: integerCount,
                        stringArrayCount: stringCount, objectArrayCount: objectCount, absentValueCount: absentCount, buttonPayloads: buttonPayloads, imagePayloads: imagePayloads, messagePayloads: messagePayloads, timerPayloads: timerPayloads,
                        nextDecodedOffset: nextDecodedOffset,
-                       indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset, visit: visitIndexedGroup))
+                       indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset,
+                                                       inspectVersion11: inspectVersion11, visit: visitIndexedGroup))
     }
 
     enum Values {
@@ -435,6 +442,7 @@ package struct SaveVariableArrays {
         let drawableRectangle: [Int32]
         let stringOffsets: [Int]
         let textStrings: [SaveReaderCursor.Reference]
+        let v12TextTail: SaveReaderCursor.Reference?
         let rawTextCursor: Int32
         let rawTextMargins: [Int32]
         let rawKinsokuWordLength: Int32
@@ -468,7 +476,7 @@ package struct SaveVariableArrays {
         // Keep raw user values in memory; reports expose only offsets and hashes.
         enum CodingKeys: String, CodingKey {
             case decodedOffset, imageLibraryOffset, imageSource, anchorName, fixedRecordOffset, drawableRectangle
-            case stringOffsets, textStrings, rawTextCursor, rawTextMargins, rawKinsokuWordLength, rawAsEnabled, rawApEnabled
+            case stringOffsets, textStrings, v12TextTail, rawTextCursor, rawTextMargins, rawKinsokuWordLength, rawAsEnabled, rawApEnabled
             case returnSpacing
             case userStrings, userIntegerReferences, soundNames, textureSlots
             case rawImageDrawGate, rawImageEnableFlag, rawButtonState, rawCheckByte, rawLockByte
@@ -875,8 +883,9 @@ package struct SaveVariableArrays {
 
     static func encodeCalValValues(template: Data, storage: ScriptStorage,
                                    newBindingKeys: Set<Data> = [],
-                                   objectPayloads: [UInt64: Data] = [:]) throws -> Data {
-        let arrays = try readCalVal(state: template, at: 0)
+                                   objectPayloads: [UInt64: Data] = [:],
+                                   slotHeaderVersion: Int32 = 10) throws -> Data {
+        let arrays = try readCalVal(state: template, at: 0, slotHeaderVersion: slotHeaderVersion)
         guard arrays.nextDecodedOffset == template.count, template.count <= SaveEnvelope.maxFileBytes else {
             throw ResourceError.rejected("save_scalar_template_boundary")
         }
@@ -1236,7 +1245,7 @@ package struct SaveVariableArrays {
             let count = UInt32(arrays.records.count + newBindingKeys.count - removedBindingCount)
             withUnsafeBytes(of: count.littleEndian) { output.replaceSubrange(16..<20, with: $0) }
         }
-        let decoded = try readCalVal(state: output, at: 0)
+        let decoded = try readCalVal(state: output, at: 0, slotHeaderVersion: slotHeaderVersion)
         guard decoded.nextDecodedOffset == output.count else {
             throw ResourceError.rejected("save_scalar_encoding_boundary")
         }
@@ -1682,9 +1691,11 @@ package struct SaveVariableArrays {
                                 }
                                 return start
                             }
+                            var v12TextTail: SaveReaderCursor.Reference?
                             if inspectVersion11,
                                fixed.withUnsafeBytes({ Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }) == 12 {
                                 // 0x69e0b8 calls the v12 message tail reader at 0x69b2ec.
+                                let tailStart = offset
                                 guard try integer() == 1 else {
                                     throw ResourceError.rejected("unsupported_saved_message_tail_version")
                                 }
@@ -1702,6 +1713,10 @@ package struct SaveVariableArrays {
                                 for _ in 0..<entries {
                                     _ = try string()
                                     _ = try integer()
+                                }
+                                if isButton {
+                                    let tail = Data(state[(state.startIndex + tailStart)..<(state.startIndex + offset)])
+                                    v12TextTail = .init(decodedOffset: tailStart, length: tail.count, sha256: tail.sha256Hex)
                                 }
                             }
                             if isMessage {
@@ -1746,7 +1761,7 @@ package struct SaveVariableArrays {
                                 buttonPayload: .init(decodedOffset: objectOffset, baseRecordWord: baseRecordWord,
                                     imageLibraryOffset: libraryOffset, imageSource: imageSource, anchorName: imageAnchorName,
                                     fixedRecordOffset: fixedOffset, drawableRectangle: rectangle, stringOffsets: strings,
-                                    textStrings: textReferences,
+                                    textStrings: textReferences, v12TextTail: v12TextTail,
                                     rawTextCursor: fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x44, as: Int32.self)) },
                                     rawTextMargins: fixed.withUnsafeBytes { bytes in [0x90, 0x94].map { Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int32.self)) } },
                                     rawKinsokuWordLength: fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x8c, as: Int32.self)) },

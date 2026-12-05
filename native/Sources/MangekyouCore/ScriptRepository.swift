@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct ScriptModuleReference: Codable, Sendable, Equatable {
     public let logicalPath: String
@@ -332,6 +333,7 @@ public struct ScriptRepository: Sendable {
     private var suppliedResources: [Data: ScriptModuleReference] = [:]
     private let supplyResource: (@Sendable (String) throws -> ScriptModuleReference)?
     private let materializePinnedResource: (@Sendable (ScriptModuleReference) throws -> Void)?
+    private let loadPinnedResourceData: (@Sendable (ScriptModuleReference) throws -> Data)?
     package private(set) var resourceProviderWait: Duration = .zero
     public private(set) var snapshotBytes = 0
     public var loadedModuleCount: Int { cache.count }
@@ -376,18 +378,21 @@ public struct ScriptRepository: Sendable {
                 maximumBytes: Int = 128*1024*1024,
                 supplyResource: (@Sendable (String) throws -> ScriptModuleReference)? = nil) throws {
         try self.init(directory: directory, catalog: catalog, maximumModules: maximumModules,
-                      maximumBytes: maximumBytes, materializePinnedResource: nil, supplyResource: supplyResource)
+                      maximumBytes: maximumBytes, materializePinnedResource: nil,
+                      loadPinnedResourceData: nil, supplyResource: supplyResource)
     }
 
     package init(directory: SafeDirectory, catalog: ScriptModuleCatalog, maximumModules: Int = 512,
                  maximumBytes: Int = 128*1024*1024,
                  materializePinnedResource: (@Sendable (ScriptModuleReference) throws -> Void)?,
+                 loadPinnedResourceData: (@Sendable (ScriptModuleReference) throws -> Data)? = nil,
                  supplyResource: (@Sendable (String) throws -> ScriptModuleReference)?) throws {
         guard (1...512).contains(maximumModules), (1...128*1024*1024).contains(maximumBytes)
         else { throw ResourceError.rejected("module_repository_limits") }
         self.directory = directory; self.catalog = catalog; self.maximumModules = maximumModules; self.maximumBytes = maximumBytes
         self.supplyResource = supplyResource
         self.materializePinnedResource = materializePinnedResource
+        self.loadPinnedResourceData = loadPinnedResourceData
     }
 
     mutating func attachRoot(_ program: ScriptProgram) throws -> ScriptProgram {
@@ -475,6 +480,7 @@ public struct ScriptRepository: Sendable {
                   catalog.reference(forPhysical: entry.sourceFile).map({ $0 == entry }) ?? true else {
                 throw ResourceError.rejected("supplied_resource_identity")
             }
+            suppliedResources[logicalKey] = entry
         } else {
             if pendingVariants.isEmpty { try catalog.requireResourceCopyIfIndexed(logical) }
             entry = try catalog.resolve(logical)
@@ -505,8 +511,19 @@ public struct ScriptRepository: Sendable {
                                             expectedSHA256: entry.sourceSHA256)
     }
 
+    private func contextualizeBadFileDescriptor(_ error: Error, operation: String) -> Error {
+        let underlying = error as NSError
+        guard underlying.domain == NSPOSIXErrorDomain, underlying.code == EBADF else { return error }
+        return ResourceError.rejected("\(operation):bad_file_descriptor")
+    }
+
     public mutating func readResource(_ logical: String, byteLimit: Int = 64 * 1024 * 1024) throws -> (ScriptModuleReference, Data) {
-        let entry = try resolveResource(logical)
+        let entry: ScriptModuleReference
+        do {
+            entry = try resolveResource(logical)
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_resolve")
+        }
         let logicalKey = try ScriptModuleCatalog.key(logical)
         let key = Data(entry.sourceFile.utf8)
         if let data = dataCache[key] {
@@ -514,7 +531,6 @@ public struct ScriptRepository: Sendable {
             return (entry, data)
         }
         let foldedPath = asciiLower(entry.sourceFile)
-        try materializeIfPinned(entry)
         let resourceLimit: Int
         if foldedPath.hasSuffix(".b") {
             resourceLimit = 32 * 1024 * 1024
@@ -524,8 +540,34 @@ public struct ScriptRepository: Sendable {
         } else {
             resourceLimit = 16 * 1024 * 1024
         }
-        let data = try localResource(entry) {
-            try directory.read(entry.sourceFile, limit: min(byteLimit, resourceLimit))
+        do {
+            try materializeIfPinned(entry)
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_materialize")
+        }
+        let data: Data
+        do {
+            data = try localResource(entry) {
+                try directory.read(entry.sourceFile, limit: min(byteLimit, resourceLimit))
+            }
+        } catch ResourceError.missingLocalResource(_, _) {
+            guard let loadPinnedResourceData,
+                  catalog.reference(forPhysical: entry.sourceFile) == entry || suppliedResources[logicalKey] == entry else {
+                throw ResourceError.missingLocalResource(relativePath: "assets/" + entry.sourceFile,
+                                                        expectedSHA256: entry.sourceSHA256)
+            }
+            let started = ContinuousClock.now
+            defer { resourceProviderWait += started.duration(to: .now) }
+            do {
+                data = try loadPinnedResourceData(entry)
+            } catch {
+                throw contextualizeBadFileDescriptor(error, operation: "resource_provider_payload")
+            }
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_local_read")
+        }
+        guard data.count <= min(byteLimit, resourceLimit) else {
+            throw ResourceError.rejected("resource_read_byte_limit")
         }
         guard data.sha256Hex == entry.sourceSHA256 else {
             throw mismatchedResource(entry, fallback: "module_source_identity")
@@ -581,7 +623,9 @@ public struct ScriptRepository: Sendable {
             program = try ScriptProgram(ScriptDocument(expandedSource: document.source,records: records),
                 sources: state.sources,includesExpanded: true)
         } else { program = try ScriptProgram(document) }
-        guard try directory.read(entry.sourceFile).sha256Hex == entry.sourceSHA256 else { throw ResourceError.rejected("module_source_changed_during_load") }
+        // The parsed data was already digest checked by readResource. A
+        // memory-backed research resource has no file to re-open here.
+        guard data.sha256Hex == entry.sourceSHA256 else { throw ResourceError.rejected("module_source_changed_during_load") }
         try store(program); pendingVariants = []; return program
     }
 

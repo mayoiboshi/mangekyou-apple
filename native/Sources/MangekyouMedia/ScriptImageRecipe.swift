@@ -1373,6 +1373,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                                           hostScale: SIMD2<Double>, anchorOverride: SIMD2<Double>?,
                                           layerOpacity: UInt8, sampling2CandidateSlot: Int32? = nil,
                                           allowTinyAnchorCandidate: Bool = false,
+                                          projection: CGAffineTransform = .identity,
+                                          projectionSampling: UInt8? = nil,
                                           canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         guard (1...64).contains(entries.count) else {
             throw ResourceError.rejected("texture_preview_draw_limit")
@@ -1391,7 +1393,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             let drew = try drawFullTexturePreview(entry.texture, container: container,
                 boundTextures: boundTextures, origin: origin, hostScale: hostScale,
                 anchorOverride: anchorOverride, layerOpacity: layerOpacity, states: entry.states,
-                sampling2CandidateSlot: sampling2CandidateSlot, allowTinyAnchorCandidate: allowTinyAnchorCandidate, canvas: &staged)
+                sampling2CandidateSlot: sampling2CandidateSlot, allowTinyAnchorCandidate: allowTinyAnchorCandidate,
+                projection: projection, projectionSampling: projectionSampling, canvas: &staged)
             covered = covered || drew
         }
         if covered { canvas = staged }
@@ -1410,6 +1413,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                                         fractionalHostOrigin: SIMD2<Double> = .zero,
                                         projectedTitleRaster: Bool = false,
                                         textureCache: TexturePixelsCache? = nil,
+                                        projection: CGAffineTransform = .identity,
+                                        projectionSampling: UInt8? = nil,
                                         canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         guard key.type == 4 else { throw ResourceError.rejected("unsupported_texture_preview_key") }
         guard key.blend != nil, key.sampling != nil,
@@ -1420,7 +1425,8 @@ public struct ScriptImageRecipe: Decodable, Sendable {
               (modes.blend == 1 || modes.blend == 4) else {
             throw ResourceError.rejected("unsupported_texture_preview_raster_modes")
         }
-        let sampling = inheritedSampling.flatMap { $0 == 0 ? nil : $0 } ?? modes.sampling
+        let sampling = projectionSampling ?? inheritedSampling.flatMap { $0 == 0 ? nil : $0 } ?? modes.sampling
+        let projectedBilinear = projectionSampling == 2 && modes.blend == 1
         let sampling2Candidate = sampling == 2 && modes.blend == 1 &&
             sampling2CandidateSlot != nil && key.texture_numbers?.first == sampling2CandidateSlot &&
             sampling2CandidateSlot.flatMap { boundTextures[$0] } != nil
@@ -1429,7 +1435,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             (key.position_mode_input == 3 || key.position_mode_input == 4)
         let embeddedBilinear = sampling == 2 && modes.blend == 1 &&
             (key.sampledNestedDrawStateIsLiteral || animatedLamp) && states.isEmpty && boundTextures.isEmpty
-        guard sampling == 0 || sampling2Candidate || embeddedBilinear else {
+        guard sampling == 0 || sampling2Candidate || embeddedBilinear || projectedBilinear else {
             throw ResourceError.rejected("unsupported_texture_preview_raster_modes")
         }
         guard let keyOpacity = composedOpacity(texture: key, states: states) else {
@@ -1518,7 +1524,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             // The selected 0x5342c8 branch uses a direct scan when the
             // quantized source and target spans match. Keep this candidate
             // limited to unscaled, zero-origin source rectangles.
-            guard modes.blend == 4, states.isEmpty, decodedRaster == nil,
+            guard projection.isIdentity, projectionSampling == nil, modes.blend == 4, states.isEmpty, decodedRaster == nil,
                   area[0] == 0, area[1] == 0, area[2] > 0, area[3] > 0,
                   area[2] <= Float(size.width), area[3] <= Float(size.height),
                   hostScale == SIMD2(1, 1), anchorOverride == nil,
@@ -1579,17 +1585,30 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                                width: w, height: h).applying(host)
         } else { localRect = nil }
         guard let localRect,
-              let rect = applyingAxisAlignedState(states, to: localRect,
-                                                  target: CGSize(width: width, height: canvas.count)),
+              let unprojected = applyingAxisAlignedState(states, to: localRect,
+                                                         target: CGSize(width: width, height: canvas.count)),
               hostScale.x != 0, hostScale.y != 0,
-              let state = axisAlignedState(states), state.scaleX > 0, state.scaleY > 0,
-              let left = Int(exactly: rect.minX.rounded()), let top = Int(exactly: rect.minY.rounded()),
-              let rasterWidth = Int(exactly: rect.width.rounded()), (1...65536).contains(rasterWidth),
-              let rasterHeight = Int(exactly: rect.height.rounded()), (1...65536).contains(rasterHeight),
-              (-65536...65536).contains(left), (-65536...65536).contains(top) else {
+              let state = axisAlignedState(states), state.scaleX > 0, state.scaleY > 0 else {
             let local = axisAlignedState([key])
             let scoped = axisAlignedState(states)
             throw ResourceError.rejected("unsupported_texture_preview_geometry:local=\(local != nil):rect=\(localRect != nil):scoped=\(scoped != nil):texture=\(Int(size.width))x\(Int(size.height)):host_scale=\(hostScale.x),\(hostScale.y):anchor=\(key.literalAnchorRatio != nil)")
+        }
+        if projectedBilinear || projection.b != 0 || projection.c != 0 || projection.a < 0 || projection.d < 0 {
+            guard fullArea, modes.blend == 1, inheritedSampling == nil else {
+                throw ResourceError.rejected("camera_projected_texture_raster_unsupported")
+            }
+            let raster = try decodedRaster ?? ResourceImage.decode(payload)
+            let opacity = UInt8((Int(keyOpacity) * Int(layerOpacity) + 127) / 255)
+            return try raster.drawRasterPreview(bounds: unprojected, opacity: opacity,
+                flipX: hostScale.x < 0, flipY: hostScale.y < 0, interpolation: sampling == 0 ? .none : .low,
+                projection: projection, canvas: &canvas)
+        }
+        let rect = unprojected.applying(projection)
+        guard let left = Int(exactly: rect.minX.rounded()), let top = Int(exactly: rect.minY.rounded()),
+              let rasterWidth = Int(exactly: rect.width.rounded()), (1...65536).contains(rasterWidth),
+              let rasterHeight = Int(exactly: rect.height.rounded()), (1...65536).contains(rasterHeight),
+              (-65536...65536).contains(left), (-65536...65536).contains(top) else {
+            throw ResourceError.rejected("unsupported_texture_preview_projected_bounds")
         }
         guard (fullArea && modes.blend == 1) ||
                           (hostScale.x == 1 && hostScale.y == 1 && state.scaleX == 1 && state.scaleY == 1 &&
@@ -2340,7 +2359,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     /// Restricted storage-clock candidate for the native per-layer time routine.
-    /// Only literal mode 0 and mode 1 with zero variable lookups are admitted.
+    /// Supports mode 0, literal mode 1, and a held mode 8 sound cue.
     public func advanceSavedLayerClockCandidate(_ container: ScriptLocation, selectedMember: Int32,
                                                  layerTimes: [Int32], auxiliary: [Int32], delta: Float)
         -> (times: [Int32], auxiliary: [Int32])? {
@@ -2376,7 +2395,12 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             let active = layer.lastIndex(where: { Float($0.time) <= next }) ?? 0
             guard layer.indices.contains(active) else { return nil }
             let activeControl = layer[active].time_control_inputs ?? []
-            if activeControl == [0, 0, 0, 0] {
+            // Fifth-title 0x59ee58 calls the sound routine for mode 8 only
+            // when the selected action or key changes. A held cue does not
+            // alter either stored clock. This clock API does not dispatch cues.
+            let heldSoundCue = activeControl.first == 8 &&
+                active == (layer.lastIndex(where: { Float($0.time) <= current }) ?? 0)
+            if activeControl == [0, 0, 0, 0] || heldSoundCue {
                 let crossed = layer.enumerated().filter { $0.offset > active && Float($0.element.time) <= next }
                 guard crossed.allSatisfy({ $0.element.time_control_inputs == [0, 0, 0, 0] }) else { return nil }
                 times[index] = min(next, endTime)

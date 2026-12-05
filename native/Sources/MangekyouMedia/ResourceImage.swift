@@ -327,7 +327,19 @@ public struct ResourceImage: Sendable {
         guard let image = context.makeImage() else { throw ResourceError.rejected("text_preview_image") }
         var notes = ["native_font_metrics", "missing_glyphs:\(missingGlyphCount)",
                      textTruncated ? "text_truncated" : "text_complete"]
-        if plainSpacing != nil, lines.count <= explicitBreaks + candidateBreaks + 1, !textTruncated {
+        let fitsOnOneLine: Bool
+        if let candidate, (0...32).contains(candidate.reserve), lines.count == 1,
+           explicitBreaks == 0, candidateBreaks == 0, candidateRubyRuns == 0, candidateIndentRuns == 0,
+           layer.returnSpacing == nil,
+           Set(layer.unhandledDirectives).isSubset(of: ["kwb", "kwe", "kwl"]) {
+            // Keep enough room for the native reserve and the stricter
+            // line-end class before accepting a capture without a wrap.
+            let declaredAdvance = layer.runs.map { Int64($0.width) + Int64($0.estimatedTracking) }.max() ?? 0
+            fitsOnOneLine = candidatePen + Double(declaredAdvance * Int64(candidate.reserve + 2)) <= Double(width)
+        } else {
+            fitsOnOneLine = false
+        }
+        if !textTruncated && (fitsOnOneLine || (plainSpacing != nil && lines.count <= explicitBreaks + candidateBreaks + 1)) {
             notes.append("plain_line_layout_applied")
         } else if let candidate,
            candidate.reserve != 0 || candidateBreaks > 0 || lines.count > 1 || candidateRubyRuns > 0 || candidateIndentRuns > 0 {
@@ -639,14 +651,21 @@ public struct ResourceImage: Sendable {
 
     package func drawRasterPreview(bounds: CGRect, opacity: UInt8,
                                    flipX: Bool = false, flipY: Bool = false,
-                                   interpolation: CGInterpolationQuality = .none, canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+                                   interpolation: CGInterpolationQuality = .none,
+                                   projection: CGAffineTransform = .identity,
+                                   canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         let width = bounds.size.width
         let height = bounds.size.height
         guard width > 0, width <= 65_536, height > 0, height <= 65_536,
               bounds.origin.x.isFinite, bounds.origin.y.isFinite else {
             throw ResourceError.rejected("raster_preview_size_outside_profile")
         }
-        let clipped = bounds.intersection(CGRect(x: 0, y: 0, width: canvas.first?.count ?? 0, height: canvas.count))
+        let projectedBounds = bounds.applying(projection)
+        guard [projectedBounds.minX, projectedBounds.maxX, projectedBounds.minY, projectedBounds.maxY]
+            .allSatisfy(\.isFinite) else {
+            throw ResourceError.rejected("raster_preview_projection_bounds")
+        }
+        let clipped = projectedBounds.intersection(CGRect(x: 0, y: 0, width: canvas.first?.count ?? 0, height: canvas.count))
         guard opacity > 0, !clipped.isEmpty else { return false }
         let pixels = clipped.integral
         let left = Int(pixels.minX)
@@ -661,10 +680,10 @@ public struct ResourceImage: Sendable {
         context.clear(CGRect(x: 0, y: 0, width: right - left, height: bottom - top))
         context.interpolationQuality = interpolation
         context.setAlpha(CGFloat(opacity) / 255)
-        let x = bounds.minX - CGFloat(left)
-        let y = CGFloat(bottom) - bounds.maxY
-        context.translateBy(x: CGFloat(x + (flipX ? width : 0)), y: CGFloat(y + (flipY ? height : 0)))
-        context.scaleBy(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
+        let imageToScene = CGAffineTransform(a: flipX ? -1 : 1, b: 0, c: 0, d: flipY ? 1 : -1,
+            tx: flipX ? bounds.maxX : bounds.minX, ty: flipY ? bounds.minY : bounds.maxY)
+        let sceneToBitmap = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -CGFloat(left), ty: CGFloat(bottom))
+        context.concatenate(imageToScene.concatenating(projection).concatenating(sceneToBitmap))
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let bytes = data.assumingMemoryBound(to: UInt8.self)
         var coveredPixels = false

@@ -1,6 +1,8 @@
 import Foundation
 
 public enum ScriptMovieHeader {
+    static let standaloneVideoByteLimit = 64 * 1024 * 1024
+
     static func validateVorbis(_ data: Data) throws {
         _ = try packetOffset(data, identification: Data([0x01]) + Data("vorbis".utf8), minimumPacket: 30,
                      failure: "ogg_vorbis_identification_missing")
@@ -34,7 +36,10 @@ public enum ScriptMovieHeader {
     /// Count frame packets and cross-check their page granules (Theora I, A.2).
     public static func standaloneTheoraDuration(_ data: Data) throws -> Int32 {
         let failure = ResourceError.rejected("standalone_theora_timing_outside_profile")
-        guard data.count <= 16 * 1024 * 1024 else { throw failure }
+        // Match the repository OGV read budget. Packet, frame and page bounds below
+        // apply independently to the standalone loop clock.
+        let maximumFrames = 540
+        guard data.count <= standaloneVideoByteLimit else { throw failure }
         let identification = try packetOffset(data, identification: Data([0x80]) + Data("theora".utf8),
                                               minimumPacket: 42, failure: "ogg_theora_identification_missing")
         let (width, height) = try theoraDimensions(data)
@@ -77,7 +82,7 @@ public enum ScriptMovieHeader {
                 packets += completed
                 continued = bytes[body - 1] == 255
                 let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+6, as: UInt64.self))
-                guard packets <= 303 else { throw failure }
+                guard packets <= maximumFrames + 3 else { throw failure }
                 if completed == 0 {
                     guard granule == UInt64.max else { throw failure }
                 } else if packets <= 3 {
@@ -91,7 +96,7 @@ public enum ScriptMovieHeader {
                 sequence += 1
             }
             let frames = packets - 3
-            guard ended, !continued, (30...300).contains(frames), frames % 3 == 0 else { throw failure }
+            guard ended, !continued, (30...maximumFrames).contains(frames), frames % 3 == 0 else { throw failure }
             return Int32(frames * 1000 / 30)
         }
     }

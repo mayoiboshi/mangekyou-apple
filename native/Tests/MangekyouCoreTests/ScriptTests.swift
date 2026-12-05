@@ -25,6 +25,15 @@ final class ScriptTests: XCTestCase {
         delayed[0] = 1
         XCTAssertNil(StandaloneVideoClockCandidate.advance(times: times, auxiliary: delayed, delta: 1, duration: 3600))
     }
+    func testFifthTitleQuotedGeneratorFieldsSurviveBothSeparators() throws {
+        let operation = #"genfilter:"mode:sin,cycle:100",reset:1"#
+        let items = ScriptStringList.splitUnquoted(operation, separator: ",", honorQuotes: true)
+        XCTAssertEqual(items, [#"genfilter:"mode:sin,cycle:100""#, "reset:1"])
+        let filter = try XCTUnwrap(items.first)
+        XCTAssertEqual(ScriptStringList.splitUnquoted(filter, separator: ":", honorQuotes: true),
+                       ["genfilter", #""mode:sin,cycle:100""#])
+    }
+
     func testCameraFilterAndPriorityUseBoundCameraWithoutLocalInitFlag() throws {
         let filterMachine = try run(#"""
         \scp,camex
@@ -852,13 +861,16 @@ final class ScriptTests: XCTestCase {
     }
 
     func testMessagePreviewRetainsLineEndOverridesThatCanAffectText() throws {
-        for (text, expected) in [("name", []), ("0", ["kwe", "kwl"]), ("（name", ["kwe", "kwl"])] {
+        let cases = [("name", true, []), ("0", true, ["kwe", "kwl"]),
+                     ("（name", true, ["kwe", "kwl"]), ("（名", false, ["kwe"])]
+        for (text, setReserve, expected) in cases {
+            let reserve = setReserve ? "\\kwl,1" : ""
             let script = #"""
             \gvar,msg,sample
             \scp,sample
             \ts,0,0,240,80
             \kwe,0
-            \kwl,1
+            \#(reserve)
             \p,0,0,1
             \e
             \o,"\#(text)"

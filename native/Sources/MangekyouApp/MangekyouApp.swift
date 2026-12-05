@@ -28,7 +28,10 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
 
     func validateGame(_ url: URL, verifyContents: Bool) throws {
         let original = try SafeDirectory(url)
-        let names = ["GameData/System/config.txt"] + (0...8).map { "GameData/data\($0).pack" }
+        var names = ["GameData/System/config.txt"] + (0...8).map { "GameData/data\($0).pack" }
+        if files["GameData/data9.pack"] != nil {
+            names.append("GameData/data9.pack")
+        }
         for name in names {
             guard let expected = files[name], (1...4_294_967_296).contains(expected.size) else {
                 throw LibraryError.profileUnavailable

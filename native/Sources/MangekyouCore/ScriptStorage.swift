@@ -84,9 +84,7 @@ struct ScriptStorage: Sendable {
         var currentTime: UInt32 = 1
     }
     var cameraGeneratorFilterRequests: [String] = []
-    var cameraGeneratorRequests: [Int32: GeneratorRequest] = [:]
-    var cameraPlacementRequest: CameraPlacementRequest?
-    var cameraColorRequest: (alpha: Int32, color: Int32, duration: Int32, loop: Int32)?
+    var v11Camera = V11CameraSaveState()
     var cameraMotion: (mode: Int32, strength: Int32)?
     var cameraBlendMode: Int32?
     var cameraTextureFilter: UInt8 = 0
@@ -244,6 +242,7 @@ struct ScriptStorage: Sendable {
             (oldPan?.duration ?? 0) == 0 && (oldPan?.delay ?? 0) == 0
         let previousIsInvariant = sound.panControlIsInvariant && oldPan != nil &&
             sound.panInvariantPlaybackStep == sound.playbackStartStep && sound.playbackStartStep != nil
+        let stationaryImmediate = duration == 0 && delay == 0 && (oldPan?.position ?? 0) == position
         let stoppedDelayFrames = (!sound.playing && sound.resource != nil && duration == 0 && delay > 0)
             ? Int32(exactly: Double(delay) * 44.1) : nil
         // An immediate setter on a loaded, stopped stream does not need a
@@ -254,7 +253,7 @@ struct ScriptStorage: Sendable {
         let diagnostic = "previous_position=\(oldPan?.position ?? 0):previous_duration=\(oldPan?.duration ?? 0):previous_delay=\(oldPan?.delay ?? 0):previous_pending=\(sound.panChangePending):previous_token=\(sound.panControlToken != nil):previous_invariant=\(sound.panControlIsInvariant):previous_step_matches=\(previousIsInvariant):playing=\(sound.playing):has_playback_step=\(sound.playbackStartStep != nil):has_resource=\(sound.resource != nil)"
         sound.panControlIsInvariant = sound.playing && sound.playbackStartStep != nil &&
             (previousIsStable || previousIsInvariant) && (oldPan?.position ?? 0) == position &&
-            (-256...256).contains(position) && duration > 0 && delay == 0
+            (-256...256).contains(position) && ((duration > 0 && delay == 0) || stationaryImmediate)
         sound.panInvariantPlaybackStep = sound.panControlIsInvariant ? sound.playbackStartStep : nil
         sound.panInvariantDiagnostic = sound.panControlIsInvariant ? nil : diagnostic
         sound.panRequest = (position, duration, delay)
@@ -789,8 +788,7 @@ struct ScriptStorage: Sendable {
     struct ImageObject: Sendable {
         var generatorRequests: [Int32: GeneratorRequest] = [:]
         var generatorFilterRequests: [String] = []
-        // Only the statically decoded single `mode` descriptor is tracked;
-        // nil means the group is absent or outside this candidate profile.
+        // Enabled images advance this clock for a supported single-generator group.
         var generatorFilterModeClock: UInt32?
         mutating func advanceGeneratorFilterModeClock(_ ticks: UInt32) {
             if let clock = generatorFilterModeClock {
@@ -1378,6 +1376,11 @@ struct ScriptStorage: Sendable {
         var kinsokuWordLength: Int32?
         var prohibitedLineStart = ""
         var prohibitedLineEnd = ""
+        var effectiveKinsokuWordLength: Int32? {
+            // 0x67be57 initializes the reserve to one. Keep the implicit
+            // reserve when an explicit table relies on it.
+            kinsokuWordLength ?? (prohibitedLineStart.isEmpty && prohibitedLineEnd.isEmpty ? nil : 1)
+        }
         var textBounds: [Int32]?
         var textMargins: [Int32]?
         var returnSpacing: (Int32, Int32)?
@@ -1533,6 +1536,7 @@ struct ScriptStorage: Sendable {
     struct SavedButtonTextOpaque: Sendable {
         let fixedRecord: Data
         let strings: [String]
+        let v12Tail: Data?
     }
     struct SavedButtonTextCandidateCheck: Encodable, Sendable {
         let objectDecodedOffset: Int
@@ -1802,15 +1806,19 @@ struct ScriptStorage: Sendable {
     // The caller supplies an index observed during the same direct expression
     // evaluation; do not re-evaluate the original index expression.
     mutating func recordSoundAliasReference(target: String, index: Int32, soundIndex: Int32, handle: UInt64) throws {
+        guard try readIndexed("snd", soundIndex) == .object(handle) else { return }
+        try recordAliasReference(target: target, index: index, text: "snd[\(soundIndex)]", handle: handle)
+    }
+
+    mutating func recordAliasReference(target: String, index: Int32, text: String, handle: UInt64) throws {
         let key = Data(asciiLower(target).utf8), frameIndex = frames.count - 1
-        guard index >= 0, try readIndexed("snd", soundIndex) == .object(handle) else { return }
+        guard index >= 0 else { return }
         let local = frames[frameIndex].locals[key] != nil
         let binding = local ? frames[frameIndex].locals[key] : global[key]
         let references = local ? frames[frameIndex].objectAliasReferences[key] : globalAliasReferences[key]
         guard local ? frames[frameIndex].objectAliases.contains(key) : globalObjectAliases.contains(key),
               let binding, binding.elements.indices.contains(Int(index)), binding.elements[Int(index)] == .object(handle),
               let references, references.indices.contains(Int(index)) else { return }
-        let text = "snd[\(soundIndex)]"
         guard aliasReferenceBytes() - (references[Int(index)]?.utf8.count ?? 0) + text.utf8.count <= 8 * 1024 * 1024 else {
             throw ResourceError.rejected("object_alias_reference_storage_limit")
         }
@@ -2921,9 +2929,21 @@ struct ScriptStorage: Sendable {
                         }) else {
                             throw ResourceError.rejected("saved_button_text_roundtrip_identity")
                         }
+                        let v12Tail = try payload.v12TextTail.map { reference in
+                            guard reference.decodedOffset >= 0, reference.decodedOffset <= savedState.count,
+                                  reference.length <= savedState.count - reference.decodedOffset else {
+                                throw ResourceError.rejected("saved_button_v12_text_tail_bounds")
+                            }
+                            let start = savedState.startIndex + reference.decodedOffset
+                            let tail = Data(savedState[start..<(start + reference.length)])
+                            guard tail.sha256Hex == reference.sha256 else {
+                                throw ResourceError.rejected("saved_button_v12_text_tail_identity")
+                            }
+                            return tail
+                        }
                         staged.savedButtonTextOpaque[handle] = .init(
                             fixedRecord: savedState.subdata(in: payload.fixedRecordOffset..<(payload.fixedRecordOffset + 189)),
-                            strings: values)
+                            strings: values, v12Tail: v12Tail)
                     }
                 }
                 if hasSavedOutput {
@@ -3265,20 +3285,19 @@ struct ScriptStorage: Sendable {
                     throw ResourceError.rejected("saved_image_filter_names_state_required")
                 }
                 if let group = payload.generatorGroup {
-                    guard let savedState, try group.utf16Text(in: savedState) == "mode",
+                    guard let savedState,
                           payload.generatorGroupRecords.count == 1 else {
                         throw ResourceError.rejected("saved_image_generator_group_unmapped")
                     }
                     let generator = payload.generatorGroupRecords[0]
-                    guard generator.version == 3, generator.rawFlagsAt1C == [0, 0, 0],
-                          generator.rawWordsAt04.count == 6,
-                          generator.rawWordsAt04[0] <= 0x0fff_ffff,
-                          Array(generator.rawWordsAt04.dropFirst()) == [1, 100, 0, 0, 0],
-                          generator.rawWordsAt24 == [0, 0, 0], generator.rawByteAt1F == 0,
-                          generator.rawWordAt20 == 0 else {
+                    let descriptor = try group.utf16Text(in: savedState)
+                    guard generator.version == 3, let clock = generator.rawWordsAt04.first,
+                          generator.decodedOffset >= 0, generator.decodedOffset <= savedState.count - 56,
+                          let expected = try? V11CameraSaveState.imageFilterRecord(descriptor, clock: clock),
+                          savedState.dropFirst(generator.decodedOffset).prefix(56).elementsEqual(expected) else {
                         throw ResourceError.rejected("saved_image_generator_group_state_unmapped")
                     }
-                    staged.images[handle]?.generatorFilterRequests = ["mode"]
+                    staged.images[handle]?.generatorFilterRequests = [descriptor]
                     staged.images[handle]?.generatorFilterModeClock = generator.rawWordsAt04[0]
                 }
                 let resource = resources[payload.decodedOffset]

@@ -42,6 +42,10 @@ final class ResourceTests: XCTestCase {
             "motion_clock_timelines": ["0": [[
                 ["time": 0, "time_control_inputs": [0, 0, 0, 0]],
                 ["time": 1_000, "time_control_inputs": [0, 0, 0, 0]]
+            ]], "1": [[
+                ["time": 0, "time_control_inputs": [0, 0, 0, 0]],
+                ["time": 10, "time_control_inputs": [8, 1, 255, 0]],
+                ["time": 1_000, "time_control_inputs": [0, 0, 0, 0]]
             ]]]
         ]])
         let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: recipeData)
@@ -56,6 +60,14 @@ final class ResourceTests: XCTestCase {
         XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: advanced.times[0])), 7.5)
         XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: advanced.auxiliary[0])), 0)
         XCTAssertEqual(advanced.times.dropFirst().allSatisfy({ $0 == 0 }), true)
+
+        var holdingCue = times
+        holdingCue[0] = Int32(bitPattern: Float(10).bitPattern)
+        let held = try XCTUnwrap(recipe.advanceSavedLayerClockCandidate(location,
+            selectedMember: 1, layerTimes: holdingCue, auxiliary: auxiliary, delta: 7.5))
+        XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: held.times[0])), 17.5)
+        XCTAssertNil(recipe.advanceSavedLayerClockCandidate(location,
+            selectedMember: 1, layerTimes: times, auxiliary: auxiliary, delta: 10))
     }
 
     func testPitchShiftCandidateKeepsSpectralStateAcrossBlocks() throws {
@@ -220,6 +232,8 @@ final class ResourceTests: XCTestCase {
         layer.lineBreakCandidate = .init(reserve: 1, prohibitedLineStart: "、", prohibitedLineEnd: "（")
         let constrained = try ResourceImage.textPreview(layer, width: 100, height: 80)
         XCTAssertTrue(constrained.notes.contains("line_break_candidate:1"))
+        let wide = try ResourceImage.textPreview(layer, width: 640, height: 80)
+        XCTAssertTrue(wide.notes.contains("plain_line_layout_applied"))
         layer.lineBreakCandidate = .init(reserve: 1, prohibitedLineStart: "、", prohibitedLineEnd: "")
         let plain = try ResourceImage.textPreview(layer, width: 100, height: 80)
         XCTAssertTrue(plain.notes.contains("line_break_candidate:0"))

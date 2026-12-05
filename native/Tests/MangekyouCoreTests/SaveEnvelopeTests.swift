@@ -4,6 +4,47 @@ import MangekyouMedia
 @testable import MangekyouCore
 
 final class SaveEnvelopeTests: XCTestCase {
+    func testV11PositionFadeImageFilterGeneratorRoundTripsKnownDurations() throws {
+        let descriptors = [
+            ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:10,y:0,z:0", 400, Float(9.375)),
+            ("mode:sin,cycle:100,fade:out,time:800,delay:0,infinity:false,target:position,x:10,y:0,z:0", 800, Float(9.6875)),
+        ]
+        let template = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+
+        for (descriptor, duration, expectedX) in descriptors {
+            var live = ScriptStorage()
+            try live.declare("Picture", category: "gvar", type: "img")
+            let handle = try XCTUnwrap(live.images.keys.first)
+            live.savedObjectBaseWords[handle] = 0
+            live.images[handle]?.generatorFilterRequests = [descriptor]
+            live.images[handle]?.generatorFilterModeClock = 25
+
+            let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+                handle: handle, storage: live, repository: nil)
+            let encoded = try SaveVariableArrays.encodeCalValValues(
+                template: template, storage: live, newBindingKeys: [Data("picture".utf8)],
+                objectPayloads: [handle: payload])
+            let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+            let image = try XCTUnwrap(arrays.summary(in: encoded, at: 0).imagePayloads.first)
+            let group = try XCTUnwrap(image.generatorGroup)
+            XCTAssertEqual(try group.utf16Text(in: encoded), descriptor)
+            let generator = try XCTUnwrap(image.generatorGroupRecords.first)
+            XCTAssertEqual(generator.rawWordsAt04, [25, UInt32(duration), 100, Float(10).bitPattern, 0, 0])
+            XCTAssertEqual(generator.generatorOutputsAt24[0], expectedX)
+            XCTAssertEqual(generator.generatorOutputsAt24[1], 0)
+            XCTAssertEqual(generator.generatorOutputsAt24[2], 0)
+
+            var restored = ScriptStorage()
+            XCTAssertEqual(try restored.stageSavedGlobalImageIdentities(arrays, savedState: encoded), 1)
+            let restoredHandle = try XCTUnwrap(restored.images.keys.first)
+            XCTAssertEqual(restored.images[restoredHandle]?.generatorFilterRequests, [descriptor])
+            XCTAssertEqual(restored.images[restoredHandle]?.generatorFilterModeClock, 25)
+        }
+
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(
+            "mode:sin,cycle:100,fade:out,time:600,delay:0,infinity:false,target:position,x:10,y:0,z:0"))
+    }
+
     func testLayerClockWordsConvertBetweenSerializedIntegersAndRuntimeFloats() throws {
         let saved: [Int32] = [0, 1, 7, 12345]
         let runtime = SaveLayerClockWords.runtimeFloatBitPatterns(fromSavedWords: saved)
@@ -77,6 +118,30 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(position.lineNumber, stop.location.lineNumber)
         XCTAssertEqual(position.byteLength, 0)
         XCTAssertEqual(position.byteOffset, stop.location.byteOffset + stop.location.byteLength)
+    }
+
+    func testV11LiveThreadPreservesLiteralReplacement() throws {
+        let source = Data([0xef, 0xbb, 0xbf]) + Data("""
+        @@Start
+        \\scp,rep
+        \\a,"雪","空"
+        \\scp,
+        \\clk,100
+        \\ret
+        """.utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "v11-replacement.s"))
+        var live = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
+        try live.run()
+        let opaque = Data(repeating: 0, count: 64)
+
+        XCTAssertThrowsError(try live.encodeTimedWaitThread(readerOpaqueFields: opaque)) { error in
+            XCTAssertEqual(String(describing: error), "saved_reader_replacement_outside_profile")
+        }
+        let thread = try live.encodeTimedWaitThread(readerOpaqueFields: opaque, slotHeaderVersion: 11)
+        let cursor = try SaveReaderCursor(threadState: thread)
+        var restored = ScriptStorage()
+        try restored.restoreReaderReplacements(cursor, in: thread, slotHeaderVersion: 11)
+        XCTAssertEqual(restored.replacementRules[Data("雪".utf8)]?.value, "空")
     }
 
     func testTimedStopSaveFindsCommandAcrossTrailingLayoutSpans() throws {
@@ -341,6 +406,59 @@ final class SaveEnvelopeTests: XCTestCase {
                                                                                   repository: nil, researchVideoProfiles: [sourceHash: profile]))
     }
 
+    func testResearchVideoSaveAllowsOneFrameStaleUnfilteredCandidate() throws {
+        var storage = ScriptStorage()
+        try storage.declare("Video", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(storage.images.keys.first)
+        let sourceHash = String(repeating: "d", count: 64)
+        let profile = ResearchVideoSaveProfile(sourceSHA256: sourceHash,
+            filterSHA256: Data().sha256Hex, duration: 13_466, maximumStaleSnapshotTicks: 33)
+        storage.savedObjectBaseWords[handle] = 0
+        storage.images[handle]?.resource = ScriptLocation(sourceFile: "opening.ogv", sourceSHA256: sourceHash,
+            byteOffset: 0, byteLength: 12, rangeSHA256: sourceHash, lineNumber: 1)
+        storage.images[handle]?.resourceName = "opening.ogv"
+        storage.images[handle]?.isTheoraResource = true
+        storage.images[handle]?.memberCount = 1
+        storage.images[handle]?.selectedMember = 0
+        storage.images[handle]?.motionStartTick = 0
+        storage.images[handle]?.enabled = true
+        storage.visualTicks = 350
+        var times = [Int32](repeating: 0, count: 256)
+        times[0] = Int32(bitPattern: Float(350).bitPattern)
+        storage.images[handle]?.savedLayerTimeSnapshot = .init(times: times,
+            auxiliary: [Int32](repeating: 0, count: 256), visualTick: 317)
+
+        XCTAssertNoThrow(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: profile]))
+        times[0] = Int32(bitPattern: Float(317).bitPattern)
+        storage.images[handle]?.savedLayerTimeSnapshot = .init(times: times,
+            auxiliary: [Int32](repeating: 0, count: 256), visualTick: 317)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: profile]))
+        times[0] = Int32(bitPattern: Float(350).bitPattern)
+        storage.images[handle]?.savedLayerTimeSnapshot = .init(times: times,
+            auxiliary: [Int32](repeating: 0, count: 256), visualTick: 317)
+        let tooShort = ResearchVideoSaveProfile(sourceSHA256: sourceHash,
+            filterSHA256: Data().sha256Hex, duration: 13_466, maximumStaleSnapshotTicks: 32)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: tooShort]))
+        let filtered = ResearchVideoSaveProfile(sourceSHA256: sourceHash,
+            filterSHA256: String(repeating: "e", count: 64), duration: 13_466, maximumStaleSnapshotTicks: 33)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: filtered]))
+    }
+
+    func testV11DefaultRandomCameraSampleUsesSeparateAxisOffsets() throws {
+        var state = V11CameraSaveState()
+        state.setFilter("mode:random,cycle:100,time:500,x:10,y:10,z:10", reset: true, at: 0)
+        XCTAssertThrowsError(try state.encoded(at: 300, priorities: nil, movement: nil, textureFilter: 0, blend: nil))
+        let data = try state.encoded(at: 300, priorities: nil, movement: nil, textureFilter: 0,
+                                     blend: nil, usesDefaultRandomTable: true)
+        let pose = try data.withUnsafeBytes { try SaveCameraTransform(bytes: $0, offset: 182) }
+        XCTAssertEqual([pose.position.x.bitPattern, pose.position.y.bitPattern, pose.position.z.bitPattern],
+                       [0xc0f45dbe, 0x405bbe9a, 0x3fd01174])
+    }
+
     func testStandaloneVideoPauseAndResumeKeepActionAndLayerClocksTogether() throws {
         var storage = ScriptStorage()
         try storage.declare("Clip", category: "gvar", type: "img")
@@ -450,6 +568,38 @@ final class SaveEnvelopeTests: XCTestCase {
         try machine.run()
         machine.advanceVisualClock(ticks: 1500)
         XCTAssertEqual(machine.staticImageLayers.first?.motionElapsedTicks, 15)
+    }
+
+    func testZeroSpeedNativeClockAtOriginMatchesLegacyBytes() throws {
+        let sourceHash = String(repeating: "f", count: 64)
+        let source = ScriptLocation(sourceFile: "cursorimage.bin", sourceSHA256: sourceHash,
+            byteOffset: 0, byteLength: 12, rangeSHA256: sourceHash, lineNumber: 1)
+        func storage(nativeClock: Bool) throws -> (ScriptStorage, UInt64) {
+            var value = ScriptStorage()
+            try value.declare("Cursor", category: "gvar", type: "img")
+            let handle = try XCTUnwrap(value.images.keys.first)
+            var image = try XCTUnwrap(value.images[handle])
+            image.resource = source
+            image.resourceName = "cursorimage.bin"
+            image.hasExtendedContainerMetadata = true
+            image.hasIndependentActionClock = true
+            image.memberCount = 2
+            image.animationSpeed = 0
+            image.enabled = true
+            image.selectNativeMotion(0, at: 0, rowFlags: [1])
+            image.hasIndependentActionClock = nativeClock
+            value.images[handle] = image
+            value.savedObjectBaseWords[handle] = 0
+            return (value, handle)
+        }
+
+        let (native, nativeHandle) = try storage(nativeClock: true)
+        let (legacy, legacyHandle) = try storage(nativeClock: false)
+        let nativeBytes = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: nativeHandle, storage: native, repository: nil)
+        let legacyBytes = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: legacyHandle, storage: legacy, repository: nil)
+        XCTAssertEqual(nativeBytes, legacyBytes)
     }
 
     func testImageAlphaOnlyColorRequestSavesAndResumesOpacity() throws {
@@ -973,6 +1123,23 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertNoThrow(try SaveEnvelope.verifySlotHeader(encoded, clearTemplate: clearHeader, seed: seed))
         XCTAssertEqual(try SaveEnvelope.validatedSlotSeed(encoded, clearTemplate: clearHeader), seed)
         XCTAssertThrowsError(try SaveEnvelope.decodeSlotState(encoded))
+    }
+
+    func testV11SlotEncodingUsesPlaintextFeedbackInHeaderAndState() throws {
+        let state = Data("thread\0\0".utf8) + Data((0..<41).map { UInt8(truncatingIfNeeded: $0 * 37) })
+        let clearHeader = Data((0..<40).map { UInt8(truncatingIfNeeded: $0 * 11 + 7) })
+        let seed: UInt32 = 0x34a9_17c2
+        let metadata = ["slot"] + Array(repeating: "", count: 7)
+        let thumbnail = Data([0xff, 0xd8, 0xff, 0xd9])
+
+        let encoded = try SaveEnvelope.encodeSlot(state: state, metadata: metadata, thumbnail: thumbnail,
+            savedDays: 45_000.5, seed: seed, clearHeaderTemplate: clearHeader, headerVersion: 11)
+
+        // Oracle assembled independently with Python struct and save_slot_probe.
+        XCTAssertEqual(encoded.sha256Hex, "7904c8a086f2da971527ccca8c4f8b32a76d35fc550d1701f8187fba03ed0caf")
+        XCTAssertEqual(try SaveEnvelope(encoded).slot?.headerVersion, 11)
+        XCTAssertEqual(try SaveEnvelope.validatedSlotSeed(encoded, clearTemplate: clearHeader), seed)
+        XCTAssertEqual(try SaveEnvelope.decodeSlotState(encoded, inferSeed: true), state)
     }
 
     func testSystemDataCanStartWithoutDonorAndRollBackNewFile() throws {
@@ -1827,6 +1994,18 @@ final class SaveEnvelopeTests: XCTestCase {
             catalog: catalog, positions: [0: 1250], channelCount: 32)
         XCTAssertEqual(try SaveStatePrefix(state: repeatedBank, after: reader).ssndReferences[0]
             .streamChannel?.rawPanControlArgumentAt21, 400)
+        var stationaryImmediatePan = ScriptStorage()
+        guard case .object(let stationaryChannel) = try stationaryImmediatePan.readIndexed("snd", 0) else {
+            return XCTFail("Expected stationary stream channel")
+        }
+        stationaryImmediatePan.soundChannels[stationaryChannel] = .init(playing: true, playbackStartStep: 42,
+            loopRequest: -1,
+            panRequest: (0, 0, 0), volume: 256, resource: sound.wholeFileLocation(byteLength: 1),
+            requestedSourceName: "a.ogg")
+        stationaryImmediatePan.requestStreamPan(stationaryChannel, position: 0, duration: 0, delay: 0)
+        XCTAssertEqual(stationaryImmediatePan.soundChannels[stationaryChannel]?.panControlIsInvariant, true)
+        stationaryImmediatePan.requestStreamPan(stationaryChannel, position: 32, duration: 0, delay: 0)
+        XCTAssertEqual(stationaryImmediatePan.soundChannels[stationaryChannel]?.panControlIsInvariant, false)
         var replacedPlayback = invariantPanAudio
         replacedPlayback.soundChannels[liveChannel]?.playbackStartStep = 43
         replacedPlayback.requestStreamPan(liveChannel, position: -48, duration: 400, delay: 0)
@@ -3226,6 +3405,18 @@ final class SaveEnvelopeTests: XCTestCase {
         liveMessage.asEnabled = true
         liveMessage.textBounds = [-8, 3, 392, 203]
         liveMessage.textMargins = [5, 7]
+        let handle: UInt64 = 1
+        var liveStorage = ScriptStorage()
+        liveStorage.messages[handle] = liveMessage
+        liveStorage.savedObjectBaseWords[handle] = 0
+        let objectRecordOffset = libraryOffset - 12
+        let messageWrite = Data(messageObject.prefix(objectRecordOffset)) + (try SaveVisualObjectEncoder
+            .encodeMessageObjectPayload(handle: handle, storage: liveStorage, repository: nil))
+        let messageWriteArrays = try SaveVariableArrays(state: messageWrite, decodedOffset: 0)
+        let messageWritePayload = try XCTUnwrap(messageWriteArrays.summary(in: messageWrite, at: 0).messagePayloads.first)
+        let messageWriteText = try messageWritePayload.primaryText(in: messageWrite)
+        XCTAssertEqual(messageWriteText.displayed, "你好[s,24,24]字")
+        XCTAssertEqual(messageWriteText.pending, pendingText)
         let layoutWritten = try SaveVariableArrays.replacingMessageLayoutCandidate(in: liveWritten,
             decodedOffset: 0, recordIndex: 0, elementIndex: 0, message: liveMessage)
         let layoutPayload = try XCTUnwrap(SaveVariableArrays(state: layoutWritten, decodedOffset: 0)

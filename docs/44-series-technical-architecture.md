@@ -41,6 +41,8 @@ flowchart TB
 
 另一个主线输入 `[1,0,1×9]` 的 `fifth-sat-first-choice10-extended-route.json` 同样消费 11 项并返回标题，覆盖 K00–K22；与 `[1×11]` 相比，554 个目标覆盖行计数和 sourceVisits 行跨度完全相同。该结果确认不同的前两项选择输入可到达同一候选就绪状态，尚未给出不同结局证据。
 
+该替代输入现已在标题新开路径上按原生资源清单复跑。输入 `[1,0,1×9]` 消费 11 个选择、18,063 次对白推进，回到标题，并在 `k22_01.s` 第 737 行后停下。实际执行的 47 个场景脚本摘要均匹配固定来源。 [K 路线替代选择的真实回放](../private/title-05/reports/compat-r26/fresh-k-alternate-prefix-verified.json)
+
 首选改为 0 后，精确输入 `[0,1]` 和 `[0,0]` 两次均消费两个选项并严格返回标题，分别执行 37,004,518、36,945,653 步。两次都访问 18 个场景脚本，包含 `krroute`，末次访问 `kromake_02@.s` 第 5,362 行后回到标题；目前可确认相同路径上的两种选项输入均完成，尚不能证明它们形成不同结局。两份报告仍为 `inferred`，媒体解码不代表可听播放，原版同步及 PC 对照仍为 `not_tested`。
 
 选择 `[1,1,0,0]` 的 manifest 版严格回放 `fifth-sat-main-choice300-manifest-route.json` 执行 61,215,467 步、消费四项并返回标题。sourceVisits 记录 57 个脚本、15 个场景脚本，第三项分支后经过 `mroute`，末次访问 `moyokaend.s` 第 3,096 行后抵达标题等待。报告为 `inferred`。它扩大了候选分支覆盖，但尚未验证 PC 端结局语义、音画同步和完整游戏兼容性。私有媒体供给器保留单阶段 256 项/128 MiB 上限，并将累计界限设为 2,048 项/1 GiB；原版包仅只读，资源摘要通过固定上游解析器复核。
@@ -66,12 +68,91 @@ r47 至 r52 记录了选择等待处未消费的通用按钮和点击预算。�
 共享解释器与报告校验器的 step ceiling 已提高至 128,000,000，以便在 96m 处继续已确认的长路线；具体回放另限 host iteration 与 20 分钟 wall time。最新严格返回回放耗时约 15 分钟、执行 100,631,114 步，证明可在有界预算中到达标题就绪门槛，但也显示端到端路线验证成本较高。完整兼容性仍为 `not_tested`。详情见[第五作私有研究进度](../private/series-04-05/fifth-native-progress.md)。
 
 
-`list.txt` 实际单行最长 17,536 UTF-8 字节，列表行/结果值预算调整为 32 KiB，并以合成用例覆盖读取、拆分与 ParamStr 传递；文件、行数、处理时间和总字符串预算保持有界。album-mode 主脚本探针现能越过列表与 ABMP 配方，随后在 albummode/main.s 第 141 行因 #SysEffectSpeed 未初始化而以 undefined_or_unbound_scalar 停止；config/value.s 中有该字段的检查/读取/赋值引用，但独立入口未执行配置引导。从 startup 请求 album 时，Extra 标题按钮状态仍为 lock byte=1，目标入口不可用。详细状态与脱敏证据见第五作本机研究记录。
+`list.txt` 实际单行最长 17,536 UTF-8 字节，列表行/结果值预算调整为 32 KiB，并以合成用例覆盖读取、拆分与 ParamStr 传递。独立探针在 `albummode/main.s` 第 141 行缺少配置字段 `#SysEffectSpeed`。从 `startup.s` 加载已核对的原版系统数据后，真实标题按钮序列可进入三个鉴赏菜单。已验证的操作范围见[系列支持矩阵](43-series-support-matrix.md)。
 
-研究 CLI 在标题读档事务采纳候选并完成音频准备后，才对恢复会话执行 Auto 帧采样。r103 的模式 0 来自首轮宿主调用，当时标题读档子任务尚未执行。r104 的采样与读档后的模式 2 一致。r107 等到 Auto 按钮可用并运行原脚本回调，再交还宿主处理音频流交换。它与 r106 的普通点击都推进到同一场景位置和可见对白摘要。SaveData9 的 Auto 锁保留，音频流交换的证据限本机静音回放。存档写回、完整分支、鉴赏及 PC 视听对照仍为 `not_tested`。 [第五作私有研究进度](../private/series-04-05/fifth-native-progress.md)
+音乐鉴赏的 `soundmode/main.s` 第 301 行调用 `gsc` 查询滑条。宿主将命中已核对音轨的指针释放登记为滑条回调，并消费该次击点。SeekBar 回调继续由第 68 行的 `sk` 定位，VolumeBar 回调通过第 62 行更新增益。两首曲目均从坐标映射的时间点继续播放，音量滑条也确认了原脚本的增益换算。Windows 的边界命中与取整仍待对照。 [音轨命中与实际播放](../private/title-05/reports/compat-r16/music-pointer-verified.json)
+
+CG 查看器当前资源目录的 `data7.pack` 与已支持的 `data8.pack` 查看脚本副本字节一致。输入处理对两条固定路径核验同一摘要及第 299 行的 `k2` 查询。CLI 在查看器等待期间按原脚本的输出遮罩绘制，保留图像和计数层。末页的 Theora 文件以 30 Hz 划分 1,349 个时间位置，共解码 1,195 帧。预览从实际帧时间戳选取对应或之前最近的画面，44 秒处取到时间戳 1318 的帧。 [脚本字节范围](../private/title-05/reports/compat-r17/album-view-source-evidence.json) · [缩放与视频画面对照](../private/title-05/reports/compat-r17/album-navigation-verified.json)
+
+第五作的回想脚本在 `Replay_Function` 中保存当前页，调用剧情和回想结束例程后以原页码重建列表。CLI 核验当前选择的 `data7.pack/script/memorymode/main.s` 摘要，并在第 16 行的列表等待点继续派发真实按钮。第二页末项完成后可在同一会话打开该页另一项，后续可见对白与直接点开一致。 [回想脚本字节范围](../private/title-05/reports/compat-r18/memory-menu-source-evidence.json) · [同页重入与对照](../private/title-05/reports/compat-r18/memory-menu-replay-verified.json)
+
+第五作第二十章的六个独立 Theora 视频使用每秒 30 帧，完整帧包计数分别为 360、420 或 540。共享读取器在 32 MiB 和 540 帧范围内核对逐页粒度位置、序号和结束标记。第 9 槽同一路径复跑后，74 次视频状态编码错误消失。这 74 次临时日志保存仍因图像别名的目标引用缺失而失败，两次回放均生成 129 个检查点。 [视频时长对照](../private/title-05/reports/compat-r26/theora-period-r172.json) · [检查点对照](../private/title-05/reports/compat-r26/checkpoint-comparison-r172.json)
+
+AVG2 第 683 行从全局图像数组读取动态索引并给别名赋值。共享核心保留当次实际读取的索引，在生成 CalVal 检查点时核对读回的引用文本及目标句柄。第 9 槽相同输入下，检查点从 129 个增至 203 个，74 次图像别名保存失败全部消失，最终可见文字摘要和脚本位置一致。另有 11 次图像滤镜和 9 次镜头生成器保存失败。原版 V11 图像别名写入格式对照为 `not_tested`。[脚本范围](../private/title-05/reports/compat-r26/imgmoveobj-source-r172.json) · [检查点对照](../private/title-05/reports/compat-r26/image-alias-checkpoints-r173.json)
+
+第五作两套对白脚本的语音结束回调分别位于 AVG 第 409 行和 AVG2 第 414 行。两个回调到下一个标签前的 1,152 字节相同。共享核心按文件路径、完整摘要和行号识别回调，读取脚本选择的语音声道。CLI 的实时观测及模拟语音等待复用这个入口。AVG 开场有实时回放，AVG2 的这项对照范围为静态字节。 [回调字节范围](../private/title-05/reports/compat-r26/voice-callback-r166.json) · [开场实时回放](../private/title-05/reports/compat-r26/shared-clock-voice-r165.json)
+
+研究 CLI 在标题读档事务采纳候选并完成音频准备后，才对恢复会话执行 Auto 帧采样。r103 的模式 0 来自首轮宿主调用，当时标题读档子任务尚未执行。r104 的采样与读档后的模式 2 一致。r107 等到 Auto 按钮可用并运行原脚本回调，再交还宿主处理音频流交换。它与 r106 的普通点击都推进到同一场景位置和可见对白摘要。SaveData9 的 Auto 锁保留，音频流交换的证据限本机静音回放。 [第五作私有研究进度](../private/series-04-05/fifth-native-progress.md)
+
+新游戏 Auto 的 headless 路线候选 r159 使用 6,626 次消息点击和两次选择索引 0，执行 36,909,970 步后通过严格标题返回检查，停在 `data7.pack/script/title/main.s` 第 39 行，报告 `issue=null`、`stopReason=null`、`routeTitleReady=true`，并记录 13 次 headless 语音完成。为通过该路线中实际遇到的资源边界，固定 qlie 上游只读核验了 9 个 ABMP 容器并登记 15 个逐项点名的 DPNG 脸图收据；图像配方仍是 `inferred`，动画语义、原版 Auto 计时、音频输出、剧情结局与 PC 对照均为 `not_tested`。此候选不改变整作兼容状态。 [R159 报告](../private/title-05/reports/compat-r26/new-game-auto-headless-window-choice00-nine-images-fifteen-faces-r158-24000-clicks-1280000ticks-40msteps-r159.json) · [私有研究进度](../private/series-04-05/fifth-native-progress.md)
 
 存档引用的 JPEG 使用 ImageIO 解码至不透明位图，再通过共享模糊滤镜。原版静态派发器在复制已解码位图后运行滤镜。r108 中，SaveData1 校验整文件摘要和滤镜参数后通过候选采纳，报告 `experimentalAdoptionValidatedImageFilters=1`。本机像素转换与 PC 原版对照仍为 `not_tested`。 [共享栅格处理](../native/Sources/MangekyouMedia/ResourceImage.swift)
 
 列表名称比较属于会话配置。恢复执行状态时沿用宿主显式选择的语言环境。r111 使用 `ja_JP` 候选配置，使 SaveData1 在曾停止的 `include_route.s` 第 298 行完成两次查询，再消费两次普通点击并停在可见对白。Windows 列表排序等价为 `not_tested`。 [恢复会话构造](../native/Sources/MangekyouCore/ScriptMachine.swift)
+
+### 第五作 V11 写入边界
+
+以固定 EXE SHA-256 识别 V11 槽，槽头验证和状态压缩流按 V11 使用明文反馈。真实槽的重新封装经 Swift 与独立 Python 读回逐字节对照，并通过标题选槽续玩。实况写入复用活动线程、CalVal、ValIdx、音频、画面与引擎尾部编码，按 V11 结构验证后发布。覆盖时仍检查目标摘要和槽头。 [实况菜单写入报告](../private/title-05/reports/compat-r05/overwrite-live.json)
+
+原版静态写入链 `0x6a7b78 → 0x6a6620 → 0x6a62ec` 先保存镜头的当前、起始、目标姿态及其时钟，再写入版本 1 的变换记录。该记录保存位置、缩放、旋转与两组 4×4 矩阵。镜头指令 `p` 经 `0x6e0974 → 0x6a7c1c → 0x6a66fc` 更新姿态目标，`0x6a6970` 求值当前姿态并合成生成器结果。五份原版槽的矩阵都与无旋转的 1280×720 变换逐字节吻合，包含槽 1 的 115% 缩放。有效范围为这五份序列化样本。 [REA 镜头证据](../private/title-05/reports/compat-r04/v11-camera-rea.json) · [矩阵字节对照](../private/title-05/reports/compat-r04/v11-unrotated-camera-matrices.json)
+
+Swift 已按上述结构解码 V11 镜头。更新系统尾部字段时逐项核对镜头姿态与矩阵。五份原档的隔离重写中，引擎尾部的镜头对象字节保持一致，所有改写槽都能从标题载入并继续对白。 [独立进程校验](../private/title-05/reports/compat-r04/tail-read.log)
+
+首次对白之前的真实回放调用了镜头定位、运动、颜色和生成器指令。到存档点时镜头静止且生成器无有效输出。实况编码采样视觉时钟，保存过渡、色彩、生成器描述符和时钟。此处的新建、确认覆盖和跨进程续玩均为 `verified`。采样与 Windows 原版逐帧对照为 `not_tested`。 [镜头时钟静态证据](../private/title-05/reports/compat-r05/v11-clock-generator-rea.json) · [可见对白对照](../private/title-05/reports/compat-r05/visible-dialogue-verified.json)
+
+第五作在空存档目录执行原版开场后，可以通过普通存档菜单发布首个 V11 槽及系统数据。独立进程读回时，存档对白及接下来两次推进均匹配连续回放。另一次实测从标题走完 KR 路线，返回标题后继续使用同一脚本会话触发原开始按钮。第二次开场停在原脚本的对白等待，推进四次所得脚本位置与可见对白匹配独立启动。 [空目录首次存读档](../private/title-05/reports/compat-r19/fresh-bank-first-save-verified.json) · [完整路线后重开](../private/title-05/reports/compat-r19/cold-kr-and-restart-verified.json)
+
+沿第五作 M 路线续玩时，V11 普通槽恢复到原对白和调用上下文；仅提供该槽的目录也已实测续行。从此槽至结局没有后续剧情选择，CLI 在确认读档后仍可对返标题与重开执行检查。M 路线另以标题新开独立回放四处选择，经过固定 data8 场景并在同一脚本会话中重开。两个路径的下一局开场均与独立启动一致。 [M 路线实况存读档](../private/title-05/reports/compat-r20/m-checkpoint-and-ending-verified.json) · [新开 M 路线与重开](../private/title-05/reports/compat-r20/fresh-m-and-restart-verified.json)
+
+读档时以槽内镜头姿态、起止位置、生成器时钟和已保存输出重建本机镜头状态。五个原版镜头对象在同一采样时刻的重编码逐字节一致。独立进程读取本机生成的槽 10，推进一条对白后再次覆盖。重启读入第二次保存并继续对白，停点和可见对白与连续运行对齐。 [原版镜头字节对照](../private/title-05/reports/compat-r05/camera-recover-originals.log) · [第二次读回对照](../private/title-05/reports/compat-r05/visible-dialogue-resave-verified.json)
+
+原版 `0x67be57` 将行禁则保留宽度初始化为 1。文本预览与存档编码均在只有显式禁则表时补入该默认值。对没有自动折行、延续缩进或注音，且留有足够行末余量的单行，缩略图接受已完成的布局。KR 路线实况测试覆盖原版槽 0 续玩到第 80 次推进时的 `kwe` 短文字，以及新槽重启后两次对白。其他自定义折行条件沿用现有诊断。 [实况保存与续玩](../private/title-05/reports/compat-r14/kr-checkpoint-verified.json)
+
+在槽 9 与 13 的隔离覆盖流程中，已恢复的系统按钮会保持当前音频提示关键帧。按照原版派发分支 `0x59ee58 → 0x59f9e8`，保持同一关键帧时仅推进保存时钟，新进入音频提示关键帧仍需独立派发。按钮写入保留通过范围和摘要校验的 V12 文本扩展字段，放在五段文本与计算出的按钮尾部之间。两槽覆盖后分别由独立进程续玩，均与对应的连续回放停在同一位置，两块可见对白摘要一致。每槽 18 段扩展字段的摘要及出现次数均一致。 [图层时钟回归](../native/Tests/MangekyouCoreTests/ResourceTests.swift) · [槽 9 验证](../private/title-05/reports/compat-r06/slot9-verified.json) · [槽 13 验证](../private/title-05/reports/compat-r06/slot13-verified.json)
+
+会话内的快速保存和快速读档走各自的原版系统任务，共用普通槽的 V11 写入及恢复路径。首处对白分别新建和覆盖快速槽，独立进程通过确认后恢复并消费两次点击，两次都与普通槽 10 的隔离对照显示相同的对白并抵达同一停点。取消分支保留当前等待位置。 [快速槽回放对照](../private/title-05/reports/compat-r06/quick-cycle-verified.json)
+
+对白日志使用会话的临时检查点环。第五作两个 AVG 路径的写入及返回指令通过全文件与字节范围摘要核对，写入复用 V11 线程、画面和镜头编码，将结果保存在内存。日志的恢复截图验证了临时槽可解析，并由原脚本结束系统任务后恢复主会话。写入按 UTF-16 游标将已显示文字和待显示队列存入同一主缓冲区，读回时按游标拆分。第五次推进后从日志跳转，落地时恢复优先级 1100、1105 的两层对白并匹配连续推进三次的对照。进一步推进一、两次也匹配相应的连续回放。 [临时写入源码范围](../private/title-05/reports/compat-r06/log-checkpoint-source-binding.json) · [真实跳转与连续回放](../private/title-05/reports/compat-r07/log-jump-message-queue-verified.json)
+
+从 KR 普通 V11 槽重启后，实际脚本生成该会话的日志检查点。第 36 次推进后，向上翻六页使早期条目的按钮从画布外移动到可点击区域，点击后恢复该条对白并继续执行。原脚本的返回按钮恢复打开日志前的等待上下文。重播按钮通过 `script/log/main.s` 请求声道 16 播放。CLI 使用独立的静音播放观测器，实测确认同一音频摘要的播放进度和结束回执。 [读档后的翻页、跳转与播放验证](../private/title-05/reports/compat-r15/post-load-backlog-verified.json)
+
+第五作系统数据使用固定 EXE 摘要核对的格式常量。普通和快速保存复用配对发布事务，以剧情槽发布为提交点。独立解析确认两次发布都更新原有标量并新增两条标签记录，随后新进程可从保存的剧情和系统数据继续对白。用真实槽及系统数据在隔离目录构造提交前后两种中断状态与冲突状态，CLI 恢复分别得到旧系统数据、保留已发布的一对文件、拒绝冲突。确认从标题退出时，第五作入口为 `script/title/main.s` 第 96 行，写回后执行既有启动清理；重新启动可以读取发布结果。 [标量和日志对照](../private/title-05/reports/compat-r07/system-semantic-deltas.json) · [原版退出源码范围](../private/title-05/reports/compat-r07/system-quit-source-probe.json) · [退出与恢复对照](../private/title-05/reports/compat-r07/system-quit-and-recovery-verified.json)
+
+镜头正逆矩阵按原版 `0x6a5e4c` 与 `0x6a5fa8` 所用的变换及 `0x4fc638` 所示行向量旋转重建。活动方波、三角波及绝对值变体按原版分支采样，淡入淡出使用原版 `0x5ca31c` 路径推导的包络。正弦变体按静态分支的 1,024 级索引建立候选表，原版表值尚未比对，支持范围为 `inferred`。合成输入验证了旋转矩阵、确定性波形和淡出。现有原版槽仅覆盖已到期的镜头生成器。活动随机模式继续报告 `unsupported`。 [原版静态证据](../private/title-05/reports/compat-r06/v11-waveforms-rea.json) · [合成输入检查](../private/title-05/reports/compat-r06/check-waveforms.log) · [已有原档生成器采样](../private/title-05/reports/compat-r06/existing-camera-generator-samples.json)
+
+第五作原版 `0x6d22d0 → 0x6b148c → 0x6b06f8` 将镜头矩阵传入图层绘制，`0x6b0810` 对优先级做含上下界的比较。CLI 从同一视觉时钟采样保存与绘制。普通栅格和已接入的纹理键应用相同的二维矩阵，模式 2 使用本机插值候选。真实槽 1 的背景边界与 115% 矩阵计算一致，屏幕选择按钮位于镜头范围外。隔离槽重建 150 毫秒的过渡起点后，在本机继续采样到 300、600 毫秒，终点画布与该真实槽的本机参考一致。其他混合与复杂纹理组合仍按诊断边界处理。 [原版绘制静态链](../private/title-05/reports/compat-r08/camera-draw-rea.json) · [本机合成对照](../private/title-05/reports/compat-r08/camera-preview-verified.json)
+
+原版槽 5 的隔离副本进入第二章，从 `k02_01.s` 第 23572 行触发 80 秒的镜头过渡。普通保存菜单在 1,000 和 1,250 毫秒写入当前、起始及目标姿态。独立进程从保存点恢复后，在 1,000、1,250、1,750 毫秒的镜头变换和画布均匹配连续回放，随后两次对白推进也一致。继续推进后再次覆盖存档，独立进程读回到 1,500 毫秒，与连续回放的画布和对白一致。 [运动中保存、重启和覆盖对照](../private/title-05/reports/compat-r12/active-camera-save-verified.json)
+
+恢复第二章场景时，存档内嵌的 JPEG 让两组系统按钮失去透明度。V11 恢复先匹配按钮容器摘要，再用本机已选定的原 PNG 重新编码。只有输出逐字节匹配内嵌 JPEG 时才恢复 PNG。两份实况槽的 20 个按钮纹理均满足该校验。恢复后的 1280×720 本机画布与连续回放逐像素一致。 [纹理与缓存字节对照](../private/title-05/reports/compat-r12/chapter2-moving-slot-50-0-resolved-fields.json)
+
+第五作的 `data7.pack/misc/misc.s` 与已核对的第四作 `data8.pack/misc/misc.s` 摘要一致，复用第 387 行写入和第 388 行返回的约束。启动备份按所选脚本摘要校验第 25 行确认与第 31 行读档，并复用 V11 恢复。真实 CLI 回放覆盖确认、拒绝、损坏备份、退出清理以及按指定自动槽名恢复。配对发布时预留的系统数据摘要同时约束 `sdat,l` 的重载，读档采纳后可校验当前已提交数据。实际观察器只在核验过的对白等待脚本位置推进音频时钟，并等待所选声道报告结束。后续选项回放也验证了剧情触发的自动槽写入。 [确认、对照和回归报告](../private/title-05/reports/compat-r09/fifth-recovery-verified.json) · [原版脚本字节范围](../private/title-05/reports/compat-r09/save-recovery-script-sites.json)
+
+原版第五作 `0x6d5218` 从实例 `+0x154` 写入 419 字节固定块，`0x6d9434` 从实例 `+0x15c/+0x160` 读写普通锁和自定义锁。V11 使用固定块内的 `+8/+12`。早期本机槽按已知零初始化块的旧形态读回，重新写入采用原版版本字和位置。原版槽 9 选择分支后，原脚本在第二个选项前写出 `AutoSaveData1.svd` 并更新系统数据。独立进程从 `misc.s` 第 388 行继续到相同选项，推进两次后的对白和停点与连续回放一致。 [第五作原版锁字段](../private/title-05/reports/compat-r10/v11-system-lock-rea.json) · [选项自动保存和读回](../private/title-05/reports/compat-r10/natural-autosave-verified.json)
+
+第五作 `ad` 和 `div` 调用 `0x4e65b4` 时启用引号跟踪，分隔符只有在引号和括号之外才切分。Swift 依据 V11 槽头配置启用此行为。第七槽进入第十三章下一场景时，原脚本的引号内镜头参数完整进入生成器并捕获对白检查点。推进 24 次后正常等待。 [原版分隔调用](../private/title-05/reports/compat-r10/v11-script-split-rea.json) · [第七槽回放](../private/title-05/reports/compat-r10/slot7-camera-latest.json)
+
+第五作 `misc.s` 第 422 行通过 `mdat` 保存选择内存检查点。V11 持久内存槽复用普通保存的槽封装和线程校验。第十九章的检查点随后随普通槽写入，独立 CLI 进程读回内嵌槽并从第 424 行恢复到选择，重新选择后两次推进与连续回放一致。 [内存槽发布与读回](../private/title-05/reports/compat-r11/generated-selection-verified.json)
+
+本机 12 份原版内嵌选择槽都将活动游标保存为去除制表符后的第 422 行行尾。恢复前校验脚本摘要、行缓冲区摘要和 `mdat` 作用域，随后从第 424 行继续。原版局部标签 `@@!Misc_MemorySave_Point` 用来定位游标，调用帧依据脚本中的 `@@!Misc_MemorySave` 入口和三个已核对的返回位置构造。选择调用需匹配脚本展开后的列位置、`ParamCount` 和每个已保存的 `ParamStr`。第 2 槽的第三个选项已实测续行。检查的 12 份槽内均只包含 `SelectSaveData.svd`。 [原版游标和十二槽对照](../private/title-05/reports/compat-r11/original-selection-verified.json) · [内嵌槽记录](../private/title-05/reports/compat-r11/all-original-memory-streams.log)
+
+第五作设置脚本沿用核验过的滑钮和两种滑轨摘要，可复用现有指针坐标映射。背景音乐、主音量和语音音量经脚本回调进入 `SystemData.dat`。透明度和文字速度是引擎配置字段，CLI 通过第四作已有的 `Configuration.json` 接口原子写入隔离目录。文件绑定原始配置摘要。独立进程读回后，五项的原脚本滑条位置均匹配已保存值。 [设置保存与读回](../private/title-05/reports/compat-r21/config-bgm-verified.json)
+
+第五作的 KR 结尾在 `root.s` 第 1,639 至 1,640 行设置通关和鉴赏标志，标题第 229 行据此判断鉴赏按钮是否锁定。空目录完整回放在正常退出时发布系统数据。独立解析确认新文件有 361 个文件日志项及 139 个标签日志项。重启后，CG 和回想依各自脚本的 `flog`、`llog` 查询显示本路线已开启的条目。两个菜单各抽查一个仍锁定的条目，点击均未消费。此结果覆盖主动启用候选历史记录的本机 CLI 路径。 [脚本字节范围](../private/title-05/reports/compat-r22/unlock-and-return-source-evidence.json) · [首次通关与鉴赏对照](../private/title-05/reports/compat-r22/fresh-kr-gallery-verified.json)
+
+游戏内返回标题经过独立的系统确认任务。第五作 `data7.pack/script/sequence/onreset.s` 与第四作 data8 的同名文件逐字节一致。共享运行时在链接任务中按路径和完整摘要识别两份脚本的第 23 行，确认时恢复标题，取消时恢复暂停的对白。两作均通过原按钮、原确认框和后续对白回放。 [脚本字节对照](../private/title-05/reports/compat-r23/window-reset-source-evidence.json) · [确认与取消实测](../private/title-05/reports/compat-r23/window-reset-verified.json)
+
+从第五作原版槽 7 走到 R 结局后正常退出，实际触发成对的 `SystemData.dat` 写回。独立进程重新验证系统头、63 个标量数组，以及 1,315 个文件日志键和 450 个标签日志键；R 通关标志仍为 1，其他已有值与日志摘要保持一致。槽 7 的摘要不变。此输入原先已有 R 通关标志，因此回放验证了退出写回保留结局状态，不测量首次解锁转换。 [R 结局后的系统数据写回](../private/title-05/reports/compat-r23/slot7-r-persisted-system-verified.json)
+
+第五作原版槽 1 也从标题恢复，经 M 路线结局及正常退出完成系统写回。独立进程读回后，校验通过的 1,315 个文件日志摘要相同，标签日志由 450 项变为 451 项；五份原版普通槽均保持逐字节不变。输入系统数据已有 M 通关标志，因此本次验证覆盖结局之后的日志和系统数据写入。静音观察器在路线后段记录 230 次播放启动及 6 次播放完成。 [M 结局后的系统数据写回](../private/title-05/reports/compat-r24/slot1-m-persisted-system-verified.json)
+
+第五作原版槽 9 从标题读回到 K 路线后段，选择两项并走至 `k22_01.s` 结束，正常退出写入配对系统数据。独立检查确认文件日志摘要相同、标签日志增加三项，原版普通槽的字节保持不变。 [K 结局后的系统数据写回](../private/title-05/reports/compat-r24/slot9-k-persisted-system-verified.json)
+
+从第五作标题新开后，研究 CLI 触发原标题 Auto 按钮回调，播放模式由 0 变为 2。静音 AVAudioPlayer 上记录三帧实时时钟，首句原始语音收到结束事件。Release CLI 后续处理实测到 `timedStopRequest=1,500 ms`，以七个实时时钟采样推进，完成六次 stop 回调、一次媒体交接和一次声道切换；随后脚本进入日志跳转临时主存档请求。该续行是 `inferred`，最终输入等待及原版时序仍为 `not_tested`。[首句自动播放](../private/title-05/reports/compat-r26/new-game-auto-verified.json) · [timed-stop 候选](../private/title-05/reports/compat-r26/new-game-auto-timed-stop-release-r3.json)
+
+空存档 Release 复跑将 Auto 候选延长到 16 条后续行，记录八次 channel 16 语音完成和两个 1,000 ms stop 回调，最终在第 406 行等待输入。随后 8 次 source-limited `sysbutton[1]` 候选输入均被宿主消费，但机器仍停在同一事件等待、前后可见文字摘要一致；事件行号未逐项记录，具体按钮效果未判定。[多行 Auto 续行候选](../private/title-05/reports/compat-r26/new-game-auto-empty-bank-after-timed-stop-release-r8.json) · [事件输入复跑](../private/title-05/reports/compat-r26/new-game-auto-empty-bank-button-followthrough-r10.json)
+
+第四作与第五作的静态声音分派都将声音作用域的 `t` 参数写到声道记录 `+0x11 + index*0x83`；两版 setter 函数体 28 字节相同。第五作 `?vtn` 查询读取同一字段。本地解释器将 `t` 和流声道 `?vtn` 映射到 `SoundChannel.volumeType`，并保留独立 TimerObject 分支。Release r20 实际执行 `t/v/p` 后回到第 406 行等待；r21 对第 409 行回调重复 8 次仍停在同一等待点。原版播放时序和对白继续仍为 `not_tested`。[跨版本静态与回放证据](../private/title-05/reports/compat-r27/sound-t-dispatch-evidence.json)
+开场窗口 Skip 的 Release 研究 CLI 已实际派发跳过并越过临时日志检查点，报告累计 `skipTimeConsumed=35,892`、处理 26 次跳过音频帧。Theora 时钟 `13,466 ms` 是由静态 `TheoraLib.dll` 帧率/总帧转换得到的 `inferred` 候选。后续日志主存档仍在 `cursorimage` 的 member 0、speed 1、elapsed 66、remainder 1 处因原生时钟布局歧义而停止；该运行不等同原版 Skip，PC 原版对照为 `not_tested`。[Release 停点报告](../private/title-05/reports/compat-r26/opening-window-skip-theora-404-release-r21-summary.json)
 
 [OpenSpec 技术设计](../openspec/changes/support-series-library/design.md) · [实施任务](../openspec/changes/support-series-library/tasks.md)
