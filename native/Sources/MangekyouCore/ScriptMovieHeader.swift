@@ -96,6 +96,80 @@ public enum ScriptMovieHeader {
         }
     }
 
+    /// Reads exact frame count and duration (ms) from a multi-stream Ogg Theora 3.2.1 bitstream.
+    public static func theoraVideoTiming(_ data: Data) throws -> (durationTicks: Int32, frameCount: Int64) {
+        let failure = ResourceError.rejected("theora_video_timing_outside_profile")
+        guard !data.isEmpty, data.count <= 64 * 1024 * 1024 else { throw failure }
+        return try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var offset = 0
+            var pageCount = 0
+            var theoraSerial: UInt32?
+            var shift = 0
+            var fpsNum: UInt32 = 0
+            var fpsDen: UInt32 = 0
+            var lastGranule: UInt64 = 0
+            var theoraEnded = false
+            while offset < bytes.count {
+                guard pageCount < 131_072, bytes.count - offset >= 27,
+                      bytes[offset..<offset + 4].elementsEqual([79, 103, 103, 83]),
+                      bytes[offset + 4] == 0 else {
+                    throw failure
+                }
+                pageCount += 1
+                let flags = bytes[offset + 5]
+                let segCount = Int(bytes[offset + 26])
+                let table = offset + 27
+                guard flags & ~7 == 0, segCount >= 0, segCount <= bytes.count - table else {
+                    throw failure
+                }
+                var bodyLength = 0
+                for idx in table..<(table + segCount) {
+                    bodyLength += Int(bytes[idx])
+                }
+                let body = table + segCount
+                guard bodyLength <= bytes.count - body else { throw failure }
+                let serial = bytes.loadUnaligned(fromByteOffset: offset + 14, as: UInt32.self)
+                if flags & 2 != 0, bodyLength >= 42,
+                   bytes[body..<(body + 7)].elementsEqual([0x80, 116, 104, 101, 111, 114, 97]) {
+                    guard theoraSerial == nil,
+                          bytes[(body + 7)..<(body + 10)].elementsEqual([3, 2, 1]) else {
+                        throw failure
+                    }
+                    func bigEndianUInt32(_ rel: Int) -> UInt32 {
+                        (0..<4).reduce(UInt32(0)) { ($0 << 8) | UInt32(bytes[body + rel + $1]) }
+                    }
+                    fpsNum = bigEndianUInt32(22)
+                    fpsDen = bigEndianUInt32(26)
+                    shift = Int(bytes[body + 40] & 3) * 8 + Int(bytes[body + 41] >> 5)
+                    guard fpsNum > 0, fpsDen > 0, shift <= 31 else { throw failure }
+                    theoraSerial = serial
+                }
+                if let theoraSerial, serial == theoraSerial {
+                    let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 6, as: UInt64.self))
+                    if granule != UInt64.max, granule > 0 {
+                        lastGranule = granule
+                    }
+                    if flags & 4 != 0 {
+                        theoraEnded = true
+                    }
+                }
+                offset = body + bodyLength
+            }
+            guard offset == bytes.count, theoraSerial != nil, theoraEnded, lastGranule > 0 else {
+                throw failure
+            }
+            let mask = (UInt64(1) << shift) - 1
+            let frames = (lastGranule >> shift) + (lastGranule & mask)
+            guard frames > 0, frames <= UInt64(Int64.max / 1000) else { throw failure }
+            let frameCount = Int64(frames)
+            let (msNum, overflow) = (frameCount * 1000).multipliedReportingOverflow(by: Int64(fpsDen))
+            guard !overflow else { throw failure }
+            let durationMs = msNum / Int64(fpsNum)
+            guard (1...Int64(Int32.max)).contains(durationMs) else { throw failure }
+            return (Int32(durationMs), frameCount)
+        }
+    }
+
     private static func packetOffset(_ data: Data, identification: Data, minimumPacket: Int, failure: String) throws -> Int {
         let magic = Data("OggS".utf8)
         var start = data.startIndex

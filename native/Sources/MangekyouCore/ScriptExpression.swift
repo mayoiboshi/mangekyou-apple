@@ -57,6 +57,21 @@ public indirect enum ScriptExpression: Sendable {
         return value
     }
 
+    static func parseCallArgument(_ text: String) throws -> Self {
+        let expression = try parse(text)
+        guard case .literal(let raw) = expression, raw == text,
+              raw.utf8.contains(where: { !(48...57).contains($0) }),
+              raw.range(of: #"\A[0-9]+[A-Za-z_][A-Za-z0-9_]*\z"#,
+                        options: .regularExpression) != nil else { return expression }
+        do {
+            _ = try integerLiteral(raw)
+            return expression
+        } catch ResourceError.rejected("invalid_integer_digits_or_range") {
+            // The call dispatcher retains direct route tokens such as 04a in ParamStr.
+            return .string(raw)
+        }
+    }
+
     private func validate(root: Bool, depth: Int) throws {
         guard depth <= 64 else { throw ResourceError.rejected("expression_tree_depth_limit") }
         switch self {
@@ -133,6 +148,10 @@ public indirect enum ScriptExpression: Sendable {
             if op == "==" || op == "!=", case .string(let left) = av, case .string(let right) = bv {
                 let equal = asciiLower(left).utf8.elementsEqual(asciiLower(right).utf8)
                 return .integer((op == "==" ? equal : !equal) ? 1 : 0)
+            }
+            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv {
+                let rightInt = Self.integerTextCache(right) ?? 0
+                return .integer((op == "==" ? left == rightInt : left != rightInt) ? 1 : 0)
             }
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
@@ -236,7 +255,7 @@ private struct ExpressionParser {
         else if token.kind == 0 {
             if token.text.first?.isNumber == true || token.text.first == "$" { left = .literal(token.text) }
             else {
-                guard token.text.range(of: #"^#?[\p{L}_][\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
+                guard token.text.range(of: #"^(?:##?[\p{L}\p{N}_]|[\p{L}_])[\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
                 else { throw ResourceError.rejected("object_or_non_scalar_identifier") }
                 left = .name(token.text)
             }

@@ -31,6 +31,17 @@ package enum TwoTexturePixel {
         }
         return result
     }
+
+    /// Direct single-texture mode 9 callback (`0x533341 -> 0x532c74`): scales RGB and alpha by adjusted alpha, then saturates.
+    package static func additiveOntoTarget(source: SIMD4<UInt8>, alpha: Int, target: SIMD4<UInt8>) -> SIMD4<UInt8> {
+        let weight = alpha + (alpha >> 7)
+        let channels = SIMD4(Int(source.x), Int(source.y), Int(source.z), alpha)
+        var result = SIMD4<UInt8>.zero
+        for lane in 0..<4 {
+            result[lane] = UInt8(clamping: Int(target[lane]) + ((channels[lane] * weight) >> 8))
+        }
+        return result
+    }
     /// Parameter conversion at 0x533394, before command 4 selects a scanner.
     package static func command4Weights(_ raw: UInt32) -> UInt32 {
         ((raw << 23) & 0xff000000) | 0x00808080

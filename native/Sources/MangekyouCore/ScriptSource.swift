@@ -63,11 +63,21 @@ public struct ScriptSource: Sendable {
         else if data.starts(with: [0xef,0xbb,0xbf]) { encoding = "utf-8"; bomBytes = 3 }
         else { encoding = "cp932"; bomBytes = 0 }
         encodingStatus = bomBytes == 0 ? .inferred : .verified
+        scalars = try Self.decodeScalars(bytes: bytes, encoding: encoding, bomBytes: bomBytes,
+                                         allowGB18030Fallback: relativePath == "GameData/System/config.txt")
+    }
+
+    private static func decodeScalars(bytes: [UInt8], encoding: String, bomBytes: Int,
+                                      allowGB18030Fallback: Bool) throws -> [ScriptScalar] {
         var output: [ScriptScalar] = [], offset = bomBytes
+        var lineStartIndex = 0, lineStartOffset = bomBytes
         let clock = ContinuousClock(), started = ContinuousClock.now
         let dosJapanese = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
-        let littleEndian = data.starts(with: [0xff,0xfe])
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+        let littleEndian = bytes.starts(with: [0xff, 0xfe])
         var cache: [UInt16: Unicode.Scalar] = [:]
+        var usingGB18030Line = false
         while offset < bytes.count {
             if output.count % 4096 == 0 {
                 guard !Task.isCancelled else { throw ResourceError.rejected("script_decode_cancelled") }
@@ -96,13 +106,44 @@ public struct ScriptSource: Sendable {
                       let string = String(data: Data(bytes[offset..<offset+length]), encoding: .utf8), string.unicodeScalars.count == 1,
                       let converted = string.unicodeScalars.first else { throw ResourceError.rejected("invalid_utf8_sequence") }
                 scalar = converted; offset += length
+            } else if usingGB18030Line {
+                let first = bytes[offset]
+                let length: Int
+                if first < 0x80 { length = 1 }
+                else if offset + 1 < bytes.count, (0x81...0xfe).contains(first),
+                        (0x30...0x39).contains(bytes[offset + 1]), offset + 3 < bytes.count,
+                        (0x81...0xfe).contains(bytes[offset + 2]), (0x30...0x39).contains(bytes[offset + 3]) {
+                    length = 4
+                } else if (0x81...0xfe).contains(first), offset + 1 < bytes.count,
+                          (0x40...0xfe).contains(bytes[offset + 1]), bytes[offset + 1] != 0x7f {
+                    length = 2
+                } else {
+                    throw ResourceError.rejected("invalid_gb18030_config_sequence")
+                }
+                guard let string = String(data: Data(bytes[offset..<offset + length]), encoding: gb18030),
+                      string.unicodeScalars.count == 1, let converted = string.unicodeScalars.first else {
+                    throw ResourceError.rejected("undecodable_gb18030_config_character")
+                }
+                scalar = converted; offset += length
             } else {
                 let first = bytes[offset]
                 let length = (0x81...0x9f).contains(first) || (0xe0...0xfc).contains(first) ? 2 : 1
-                guard length <= bytes.count - offset else { throw ResourceError.rejected("incomplete_cp932_character") }
-                if length == 2 {
+                var cp932Error: String?
+                if length > bytes.count - offset { cp932Error = "incomplete_cp932_character" }
+                else if length == 2 {
                     let last = bytes[offset+1]
-                    guard (0x40...0x7e).contains(last) || (0x80...0xfc).contains(last) else { throw ResourceError.rejected("invalid_cp932_trail_byte") }
+                    if !((0x40...0x7e).contains(last) || (0x80...0xfc).contains(last)) {
+                        cp932Error = "invalid_cp932_trail_byte"
+                    }
+                }
+                if let cp932Error {
+                    if allowGB18030Fallback {
+                        output.removeSubrange(lineStartIndex...)
+                        offset = lineStartOffset
+                        usingGB18030Line = true
+                        continue
+                    }
+                    throw ResourceError.rejected(cp932Error)
                 }
                 let key = length == 1 ? UInt16(first) : UInt16(first) << 8 | UInt16(bytes[offset+1])
                 if let known = cache[key] { scalar = known }
@@ -114,10 +155,17 @@ public struct ScriptSource: Sendable {
                     else if length == 1, first == 0xa0 { value = Unicode.Scalar(0xf8f0)! }
                     else if length == 1, first >= 0xfd { value = Unicode.Scalar(0xf8f1 + UInt32(first - 0xfd))! }
                     else {
-                        guard let string = String(data: Data(bytes[offset..<offset+length]), encoding: dosJapanese),
-                              string.unicodeScalars.count == 1, let converted = string.unicodeScalars.first
-                        else { throw ResourceError.rejected("undecodable_cp932_character") }
-                        value = converted
+                        if let string = String(data: Data(bytes[offset..<offset+length]), encoding: dosJapanese),
+                           string.unicodeScalars.count == 1, let converted = string.unicodeScalars.first {
+                            value = converted
+                        } else if allowGB18030Fallback {
+                            output.removeSubrange(lineStartIndex...)
+                            offset = lineStartOffset
+                            usingGB18030Line = true
+                            continue
+                        } else {
+                            throw ResourceError.rejected("undecodable_cp932_character")
+                        }
                     }
                     cache[key] = value; scalar = value
                 }
@@ -125,9 +173,14 @@ public struct ScriptSource: Sendable {
             }
             guard scalar.value >= 32 || [9,10,13].contains(scalar.value) else { throw ResourceError.rejected("binary_control_in_script") }
             output.append(ScriptScalar(value: scalar, bytes: start..<offset))
+            if scalar == "\n" {
+                lineStartIndex = output.count
+                lineStartOffset = offset
+                usingGB18030Line = false
+            }
             guard output.count <= 4_000_000 else { throw ResourceError.rejected("script_scalar_limit") }
         }
-        scalars = output
+        return output
     }
 
     public func location(_ bytes: Range<Int>, line: Int) -> ScriptLocation {

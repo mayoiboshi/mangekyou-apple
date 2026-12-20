@@ -1318,4 +1318,81 @@ final class ResourceTests: XCTestCase {
             XCTAssertThrowsError(try ResourceImage.decode(data))
         }
     }
+
+    func testMotionLayerFlagsSkipDisabledLayerAndTopLeftWhiteFlashPreview() throws {
+        let flashSHA = "10841de559b1b3288f24798c4743302a898bfc49eb2aa08806e82715416d244a"
+        let recipeJSON = """
+        [{"container_sha256":"\(flashSHA)","offset":0,"length":47710,"sha256":"\(flashSHA)",
+          "motion_layer_flags":{"0":[0,1]},
+          "motion_timelines":{"0":[
+            [{"time":0,"type":4,"offset":129,"blend":0,"sampling":0,"literal_opacity_input":255,"opacity_mode_input":0}],
+            [{"time":0,"type":1,"offset":804,"blend":7,"sampling":0,"type1_color_inputs":[0,16777215],
+              "transform_fields":{"0x84":0,"0x88":0,"0x90":1280,"0x94":720},
+              "anchor_ratio_inputs":[0,0],"literal_opacity_input":255,"opacity_mode_input":4},
+             {"time":1000,"type":0,"offset":966,"blend":0,"sampling":0,"literal_opacity_input":0,"opacity_mode_input":0}]
+          ]}}]
+        """
+        let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: Data(recipeJSON.utf8))
+        let loc = ScriptLocation(sourceFile: "data1.pack/effect/whiteflash.b", sourceSHA256: flashSHA,
+                                 byteOffset: 0, byteLength: 47710, rangeSHA256: flashSHA, lineNumber: 1)
+        for (sampleTime, expectedAlpha): (Int32, UInt8) in [
+            (0, 255), (100, 250), (250, 231), (500, 177), (750, 99), (900, 42),
+        ] {
+            let keys = try XCTUnwrap(recipe.motionKeys(loc, selectedMember: 0, time: sampleTime))
+            XCTAssertEqual(keys.map(\.offset), [804])
+            let flash = try XCTUnwrap(recipe.topLeftWhiteFlashPreview(keys[0], container: loc))
+            XCTAssertEqual(flash.size, SIMD2(1280, 720))
+            XCTAssertEqual(flash.alpha, expectedAlpha)
+            XCTAssertTrue(flash.additive)
+        }
+        XCTAssertTrue(recipe.hasNoActiveDrawKey(loc, selectedMember: 0, time: 1000))
+        XCTAssertNil(recipe.motionKeys(loc, selectedMember: 0, time: 1000)?.first.flatMap {
+            recipe.topLeftWhiteFlashPreview($0, container: loc)
+        })
+    }
+
+    func testClearedTextureSlotSkipsEmbeddedDrawAndSerializesAtSentinel() throws {
+        let embedded = try png([255, 0, 0, 255])
+        let containerSHA = embedded.sha256Hex
+        let recipeJSON = """
+        [{"container_sha256":"\(containerSHA)","offset":0,"length":\(embedded.count),"sha256":"\(containerSHA)",
+          "image_slot":0,"width":1,"height":1,"image_anchor_words":[0,0,0],
+          "motion_timelines":{"0":[
+            [{"time":0,"type":4,"offset":92,"texture_numbers":[0,0],"source_areas":[[0,0,0,0],[0,0,0,0]],
+              "blend":0,"sampling":0,"anchor_ratio_inputs":[0,0],"literal_opacity_input":255,"opacity_mode_input":0}]
+          ]}}]
+        """
+        let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: Data(recipeJSON.utf8))
+        let loc = ScriptLocation(sourceFile: "default.b", sourceSHA256: containerSHA,
+                                 byteOffset: 0, byteLength: embedded.count, rangeSHA256: containerSHA, lineNumber: 1)
+        let keys = try XCTUnwrap(recipe.motionKeys(loc, selectedMember: 0, time: 0))
+        let scoped = try XCTUnwrap(recipe.scopedTextureKeys(keys))
+        var canvas = [[SIMD4<UInt8>(10, 20, 30, 255)]]
+        let skipped = try recipe.drawScopedTexturePreview(scoped, container: embedded, boundTextures: [:],
+            clearedTextureSlots: [0], origin: .zero, hostScale: SIMD2(1, 1), anchorOverride: nil,
+            layerOpacity: 255, canvas: &canvas)
+        XCTAssertFalse(skipped)
+        XCTAssertEqual(canvas, [[SIMD4<UInt8>(10, 20, 30, 255)]])
+
+        var storage = ScriptStorage()
+        try storage.declare("I", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(storage.images.keys.first)
+        storage.savedObjectBaseWords[handle] = 0
+        storage.images[handle]?.resource = loc
+        storage.images[handle]?.resourceName = "default.b"
+        storage.images[handle]?.width = 1
+        storage.images[handle]?.height = 1
+        storage.images[handle]?.memberCount = 1
+        storage.images[handle]?.clearedBoundImages = [0]
+        let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage, repository: nil)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [Data("i".utf8)], objectPayloads: [handle: payload])
+        let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        let decoded = try XCTUnwrap(arrays.summary(in: encoded, at: 0).imagePayloads.first)
+        XCTAssertEqual(decoded.textureSlots.count, 1)
+        let slotZero = try XCTUnwrap(decoded.textureSlots.first(where: { $0.index == 0 }))
+        XCTAssertEqual(try slotZero.name?.utf16Text(in: encoded), "@")
+        XCTAssertEqual(slotZero.embeddedLength, 0)
+    }
 }

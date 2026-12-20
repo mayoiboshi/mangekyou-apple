@@ -107,13 +107,22 @@ package struct SaveSystemData {
                           fileLogEntries: log.values.count, labelLogEntries: labels.values.count)
     }
 
-    package static func headerTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
+    package static func headerTemplate(from directory: SafeDirectory, executable: String,
+                                       allowFifthReadOnly: Bool = false) throws -> Data {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
-        guard binary.sha256Hex == "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5" else {
+        switch binary.sha256Hex {
+        case "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5":
+            return binary.subdata(in: 2_810_220..<(2_810_220 + 40)) +
+                binary.subdata(in: 946_567..<(946_567 + 4))
+        case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10" where allowFifthReadOnly:
+            return binary.subdata(in: 2_969_840..<(2_969_840 + 40)) +
+                binary.subdata(in: 964_227..<(964_227 + 4))
+        case "ebf4d5b0b5d0ec55058007bf865657ded915680a5df39984411253cac7615719":
+            return binary.subdata(in: 0x12ad74..<(0x12ad74 + 32)) + Data(repeating: 0, count: 8) +
+                Data([0x28, 0x04, 0x00, 0x00])
+        default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }
-        return binary.subdata(in: 2_810_220..<(2_810_220 + 40)) +
-            binary.subdata(in: 946_567..<(946_567 + 4))
     }
 
     /// Stage only scalar records atomically. Object records need a separate loader.

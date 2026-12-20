@@ -57,6 +57,28 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try timedLive.encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64)))
     }
 
+    func testV11SavedStopCallbackAcceptsBoundedIndentation() throws {
+        let source = Data("@@Start\n  \\stop,@@Callback\n  \\clk\n@@Callback\n\\ret\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "stop-v11-indent.s"))
+        let anchor = try XCTUnwrap(program.document.records.first { $0.kind == .label }?.location)
+        let stop = try XCTUnwrap(program.document.records.first { $0.command == "stop" })
+        let readerLine = "\\stop,@@Callback"
+        let reader = try SaveReaderCursor.encodeRecord(
+            relativeLine: Int32(stop.location.lineNumber - anchor.lineNumber),
+            utf16Position: Int32(readerLine.utf16.count), replaceEnableByte: 0,
+            opaqueFields: Data(repeating: 0, count: 64), lineBuffer: readerLine,
+            scriptPath: "stop-v11-indent.s", label: "Start", textPrefix: "", emptyLineText: "",
+            replacements: [])
+        let thread = try SaveReaderCursor.encodeThread(routines: [], reader: reader)
+        let cursor = try SaveReaderCursor(threadState: thread)
+        let position = try program.sourcePosition(for: cursor, anchor: anchor, slotHeaderVersion: 11)
+
+        try program.validateSavedStop(position, label: "@@Callback")
+        XCTAssertEqual(position.lineNumber, stop.location.lineNumber)
+        XCTAssertEqual(position.byteLength, 0)
+        XCTAssertEqual(position.byteOffset, stop.location.byteOffset + stop.location.byteLength)
+    }
+
     func testTimedStopSaveFindsCommandAcrossTrailingLayoutSpans() throws {
         let source = Data("@@Start\n\\scp,sys\n\\stop,@@Callback\n\n\n@@Callback\n\\play\n\\ret\n".utf8)
         let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "stop-layout-save.s"))
@@ -246,6 +268,24 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertTrue(restoredText.apEnabled)
         XCTAssertEqual(restoredText.committedOutput, [.text("選ぶ")])
         XCTAssertEqual(restoredText.primaryTextWriteCandidate()?.displayed, "選ぶ")
+    }
+
+    func testV11ButtonTextDuplicateCandidateRequiresExactFullBufferCopy() {
+        let primaryBytes = Data([UInt8(ascii: "A"), 0])
+        let primary = SaveReaderCursor.Reference(decodedOffset: 20, length: primaryBytes.count,
+                                                sha256: primaryBytes.sha256Hex)
+        let duplicate = SaveReaderCursor.Reference(decodedOffset: 24, length: primaryBytes.count,
+                                                   sha256: primaryBytes.sha256Hex)
+        XCTAssertTrue(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                  cursor: 1, slotHeaderVersion: 11))
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                   cursor: 0, slotHeaderVersion: 11))
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                   cursor: 1, slotHeaderVersion: 10))
+        let different = SaveReaderCursor.Reference(decodedOffset: 24, length: primaryBytes.count,
+            sha256: Data([0, 0]).sha256Hex)
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: different,
+                                                                   cursor: 1, slotHeaderVersion: 11))
     }
 
     func testResearchVideoSaveRequiresExactProfileAndCurrentClock() throws {
@@ -3877,6 +3917,127 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertTrue(continuation.steps.contains { $0.action == "local_jump" })
         XCTAssertEqual(continuation.steps.last { $0.command == "cal" }?.action, "calculate")
         XCTAssertEqual(continuation.stopReason, "waiting_for_input_or_timer")
+    }
 
+    func testMessagePendingTextSaveRoundtrip() throws {
+        var storage = ScriptStorage()
+        XCTAssertTrue(try storage.declare("m", category: "gvar", type: "msg", count: 1))
+        guard case .object(let handle) = try storage.read("m") else {
+            return XCTFail("Expected declared message handle")
+        }
+        storage.messages[handle]?.textBounds = [0, 0, 400, 200]
+        storage.messages[handle]?.placement = [10, 20, 30]
+        storage.messages[handle]?.committedRawOutput = ""
+        storage.messages[handle]?.pendingRawOutput = "次の行"
+        storage.messages[handle]?.committedOutput = []
+        storage.messages[handle]?.pendingOutput = try ScriptStorage.MessageObject.parseOutput("次の行")
+        let key = Data("m".utf8)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0]) + Data(repeating: 0, count: 8)
+        let payload = try SaveVisualObjectEncoder.encodeMessageObjectPayload(handle: handle,
+            storage: storage, repository: nil)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: payload])
+        let decoded = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        var restored = ScriptStorage()
+        XCTAssertEqual(try restored.stageSavedGlobalMessageIdentities(decoded, state: encoded, resources: [:]), 1)
+        guard case .object(let restoredHandle) = try restored.read("m"),
+              let restoredMessage = restored.messages[restoredHandle] else {
+            return XCTFail("Expected restored message object")
+        }
+        XCTAssertEqual(restoredMessage.committedRawOutput, "")
+        XCTAssertEqual(restoredMessage.pendingRawOutput, "次の行")
+        XCTAssertTrue(restoredMessage.committedOutput.isEmpty)
+        XCTAssertEqual(restoredMessage.pendingOutput, storage.messages[handle]?.pendingOutput)
+
+        storage.messages[handle]?.committedRawOutput = "前半"
+        storage.messages[handle]?.committedOutput = try ScriptStorage.MessageObject.parseOutput("前半")
+        storage.messages[handle]?.pendingRawOutput = "後半"
+        storage.messages[handle]?.pendingOutput = try ScriptStorage.MessageObject.parseOutput("後半")
+        let splitPayload = try SaveVisualObjectEncoder.encodeMessageObjectPayload(handle: handle,
+            storage: storage, repository: nil)
+        let splitEncoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: splitPayload])
+        let splitDecoded = try SaveVariableArrays.readCalVal(state: splitEncoded, at: 0)
+        var splitRestored = ScriptStorage()
+        XCTAssertEqual(try splitRestored.stageSavedGlobalMessageIdentities(splitDecoded, state: splitEncoded, resources: [:]), 1)
+        guard case .object(let splitHandle) = try splitRestored.read("m"),
+              let splitMessage = splitRestored.messages[splitHandle] else {
+            return XCTFail("Expected split restored message object")
+        }
+        XCTAssertEqual(splitMessage.committedRawOutput, "前半")
+        XCTAssertEqual(splitMessage.pendingRawOutput, "後半")
+    }
+
+    func testTheoraObjectSaveRoundtrip() throws {
+        var storage = ScriptStorage()
+        XCTAssertTrue(try storage.declare("th", category: "gvar", type: "theora", count: 1))
+        guard case .object(let handle) = try storage.read("th") else {
+            return XCTFail("Expected declared theora handle")
+        }
+        let location = ScriptLocation(sourceFile: "mov/ndou15_2_01精液無し早め.ogv",
+            sourceSHA256: String(repeating: "a", count: 64), byteOffset: 0, byteLength: 512,
+            rangeSHA256: String(repeating: "a", count: 64), lineNumber: 1)
+        storage.movies[handle] = .init(initialized: true, durationTicks: 666, remainingTicks: 0,
+            volumeTarget: 2, volume: 192, textureFilter: 1, size: (1280, 720), naturalSize: (1280, 720),
+            resource: location, resourceName: "ndou15_2_01精液無し早め.ogv", placement: [12, 34, 15],
+            enabled: true, currentTimeTicks: 250, playing: true, loop: true, pendingLoop: true,
+            videoOnly: false, field125: true, inputMask: 0xfe, outputMask: 0xfd, blendMode: 0)
+
+        let key = Data("th".utf8)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0]) + Data(repeating: 0, count: 8)
+        let payload = try SaveVisualObjectEncoder.encodeTheoraObjectPayload(handle: handle, storage: storage)
+        XCTAssertEqual(payload.count, 12 + 0x141)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: payload])
+        let decoded = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        let summary = try decoded.summary(in: encoded, at: 0)
+        XCTAssertEqual(summary.theoraPayloads.count, 1)
+        let decodedOffset = try XCTUnwrap(summary.theoraPayloads.first?.decodedOffset)
+        var restored = ScriptStorage()
+        let staged = try restored.stageSavedGlobalTheoraObjects(decoded, state: encoded, resources: [
+            decodedOffset: .init(location: location, resourceName: "ndou15_2_01精液無し早め.ogv",
+                naturalSize: (1280, 720), durationTicks: 666)
+        ])
+        XCTAssertEqual(staged, 1)
+        guard case .object(let restoredHandle) = try restored.read("th"),
+              let restoredMovie = restored.movies[restoredHandle] else {
+            return XCTFail("Expected restored theora object")
+        }
+        XCTAssertEqual(restoredMovie.placement, [12, 34, 15])
+        XCTAssertEqual(restoredMovie.size?.0, 1280)
+        XCTAssertEqual(restoredMovie.size?.1, 720)
+        XCTAssertEqual(restoredMovie.currentTimeTicks, 250)
+        XCTAssertTrue(restoredMovie.playing)
+        XCTAssertTrue(restoredMovie.enabled)
+        XCTAssertTrue(restoredMovie.loop)
+        XCTAssertEqual(restoredMovie.remainingTicks, 0)
+        XCTAssertEqual(restoredMovie.volume, 192)
+        XCTAssertEqual(restoredMovie.volumeTarget, 2)
+        XCTAssertFalse(restoredMovie.videoOnly)
+        XCTAssertTrue(restoredMovie.field125)
+        XCTAssertEqual(restoredMovie.inputMask, 0xfe)
+        XCTAssertEqual(restoredMovie.outputMask, 0xfd)
+        XCTAssertEqual(restoredMovie.textureFilter, 1)
+        XCTAssertEqual(restoredMovie.resourceName, "ndou15_2_01精液無し早め.ogv")
+
+        storage.movies[handle]?.loop = false
+        storage.movies[handle]?.durationTicks = 4000
+        storage.movies[handle]?.remainingTicks = 3750
+        let nonLoopPayload = try SaveVisualObjectEncoder.encodeTheoraObjectPayload(handle: handle, storage: storage)
+        let nonLoopEncoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: nonLoopPayload])
+        let nonLoopDecoded = try SaveVariableArrays.readCalVal(state: nonLoopEncoded, at: 0)
+        let nonLoopOffset = try XCTUnwrap(try nonLoopDecoded.summary(in: nonLoopEncoded, at: 0).theoraPayloads.first?.decodedOffset)
+        var nonLoopRestored = ScriptStorage()
+        _ = try nonLoopRestored.stageSavedGlobalTheoraObjects(nonLoopDecoded, state: nonLoopEncoded, resources: [
+            nonLoopOffset: .init(location: location, resourceName: "ndou15_2_01精液無し早め.ogv",
+                naturalSize: (1280, 720), durationTicks: 4000)
+        ])
+        guard case .object(let nonLoopHandle) = try nonLoopRestored.read("th"),
+              let nonLoopMovie = nonLoopRestored.movies[nonLoopHandle] else {
+            return XCTFail("Expected restored non-looping theora object")
+        }
+        XCTAssertEqual(nonLoopMovie.remainingTicks, 3750)
+        XCTAssertFalse(nonLoopMovie.loop)
     }
 }

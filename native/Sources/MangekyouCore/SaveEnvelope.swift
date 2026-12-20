@@ -29,7 +29,7 @@ public struct SaveEnvelope: Encodable {
         fileprivate init(_ bytes: UnsafeRawBufferPointer) throws {
             headerVerification = Section(offset: 12 + 16, length: 40)
             headerVersion = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: 68, as: Int32.self))
-            guard (0...10).contains(headerVersion) else {
+            guard (0...11).contains(headerVersion) else {
                 throw ResourceError.rejected("unsupported_slot_header_version")
             }
             transformed = bytes[72] != 0
@@ -139,11 +139,13 @@ public struct SaveEnvelope: Encodable {
         let payload = data[start..<(start + slot.state.length)]
         guard slot.transformed else { return Data(payload) }
         guard let seed else { throw ResourceError.rejected("state_seed_required") }
-        return transformState(Data(payload), seed: seed, encoding: false)
+        return transformState(Data(payload), seed: seed, encoding: false, plaintextFeedback: slot.headerVersion == 11)
     }
 
-    private static func transformState(_ input: Data, seed: UInt32, encoding: Bool) -> Data {
+    private static func transformState(_ input: Data, seed: UInt32, encoding: Bool, plaintextFeedback: Bool = false) -> Data {
         var output = input
+        // Earlier formats feed back the ciphertext. Version 11 feeds back the plaintext.
+        let feedbackUsesOutput = encoding != plaintextFeedback
         output.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
             var low: UInt32 = 0xa73c5f9d
             var high = low
@@ -156,8 +158,8 @@ public struct SaveEnvelope: Encodable {
                 let inputHigh = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
                 let first = inputLow ^ low
                 let second = inputHigh ^ high
-                previousLow = encoding ? first : inputLow
-                previousHigh = encoding ? second : inputHigh
+                previousLow = feedbackUsesOutput ? first : inputLow
+                previousHigh = feedbackUsesOutput ? second : inputHigh
                 bytes.storeBytes(of: first.littleEndian, toByteOffset: offset, as: UInt32.self)
                 bytes.storeBytes(of: second.littleEndian, toByteOffset: offset + 4, as: UInt32.self)
             }
@@ -178,7 +180,8 @@ public struct SaveEnvelope: Encodable {
         }
         let start = data.startIndex + slot.headerVerification.offset
         let stored = data[start..<(start + slot.headerVerification.length)]
-        var clear = transformState(Data(stored.prefix(32)), seed: seed, encoding: false)
+        var clear = transformState(Data(stored.prefix(32)), seed: seed, encoding: false,
+                                   plaintextFeedback: slot.headerVersion == 11)
         clear.append(contentsOf: stored.suffix(8))
         guard clear == clearTemplate else {
             throw ResourceError.rejected("save_header_verification_mismatch")
@@ -200,13 +203,20 @@ public struct SaveEnvelope: Encodable {
         return seed
     }
 
-    /// File range mapped from PE VA 0x6908a4 for the pinned fourth-game executable.
+    /// File offsets mapped from PE VAs 0x6908a4 and 0x6b6f50 in the pinned executables.
     package static func slotHeaderTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
-        guard binary.sha256Hex == "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5" else {
+        let offset: Int
+        switch binary.sha256Hex {
+        case "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5":
+            offset = 2_686_116
+        case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
+            offset = 2_843_472
+        case "ebf4d5b0b5d0ec55058007bf865657ded915680a5df39984411253cac7615719":
+            return binary.subdata(in: 0x105d90..<(0x105d90 + 32)) + Data(repeating: 0, count: 8)
+        default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }
-        let offset = 2_686_116
         return binary.subdata(in: offset..<(offset + 40))
     }
 
