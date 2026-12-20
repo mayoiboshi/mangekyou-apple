@@ -36,13 +36,25 @@ package struct SaveTransaction {
     private static let journalLimit = SafeDirectory.maximumAtomicReplacementBytes
     private static let saveLimit = SaveEnvelope.maxFileBytes
     private let directory: SafeDirectory
+    private let legacySlotHeaderTemplate: Data?
+    private let legacySystemHeaderTemplate: Data?
+
+    private init(directory: SafeDirectory, legacySlotHeaderTemplate: Data?, legacySystemHeaderTemplate: Data?) {
+        self.directory = directory
+        self.legacySlotHeaderTemplate = legacySlotHeaderTemplate
+        self.legacySystemHeaderTemplate = legacySystemHeaderTemplate
+    }
 
     /// Keep cooperating readers and writers out while an interrupted pair is
     /// recovered, then keep the directory stable through the caller's reads or write.
     package static func withRecoveredDirectory<T>(_ directory: SafeDirectory, allowRecovery: Bool = true,
+                                                  legacySlotHeaderTemplate: Data? = nil,
+                                                  legacySystemHeaderTemplate: Data? = nil,
                                                   _ body: (SaveTransaction) throws -> T) throws -> T {
         try directory.withExclusiveSaveAccess {
-            let transaction = SaveTransaction(directory: directory)
+            let transaction = SaveTransaction(directory: directory,
+                legacySlotHeaderTemplate: legacySlotHeaderTemplate,
+                legacySystemHeaderTemplate: legacySystemHeaderTemplate)
             if let journal = try directory.readIfPresent(journalName, limit: journalLimit) {
                 guard allowRecovery else {
                     throw ResourceError.rejected("save_transaction_recovery_requires_game_directory")
@@ -65,11 +77,9 @@ package struct SaveTransaction {
         let newSlot = slotData.sha256Hex
         let oldSystem = originalSystem?.sha256Hex
         let newSystem = updatedSystem.sha256Hex
-        guard try SaveEnvelope(updatedSystem).kind == "system",
-              try originalSystem.map({ try SaveEnvelope($0).kind == "system" }) != false else {
-            throw ResourceError.rejected("save_transaction_system_data_invalid")
-        }
-        _ = try SaveEnvelope.decodeSlotState(slotData, seed: slotSeed)
+        try validateSystem(updatedSystem)
+        if let originalSystem { try validateSystem(originalSystem) }
+        try validateSlot(slotData, seed: slotSeed)
         guard try digest(slotName) == oldSlot, try digest(systemName) == oldSystem else {
             throw ResourceError.rejected("save_transaction_destination_changed")
         }
@@ -98,13 +108,19 @@ package struct SaveTransaction {
             publishedSystem = true
             if let error = system.directorySyncError { throw ResourceError.system("sync_save_transaction_system", error) }
             checkpoint?(.systemSynced)
-            publication = try SaveEnvelope.replaceSlotAtomically(slotName, in: directory, with: slotData, seed: slotSeed,
-                expectedDestination: expectedSlot, beforePublish: {
+            let beforePublish = {
                     checkpoint?(.slotStaged)
                     guard try digest(systemName) == newSystem else {
                         throw ResourceError.rejected("save_transaction_system_changed_before_slot_publication")
                     }
-                })
+                }
+            if let template = legacySlotHeaderTemplate, template.count == 32 {
+                publication = try directory.replaceAtomically(slotName, data: slotData, limit: Self.saveLimit,
+                    expectedDestination: expectedSlot, beforePublish: beforePublish)
+            } else {
+                publication = try SaveEnvelope.replaceSlotAtomically(slotName, in: directory, with: slotData, seed: slotSeed,
+                    expectedDestination: expectedSlot, beforePublish: beforePublish)
+            }
         } catch let writeError {
             do {
                 // No throwing hook runs after the slot commit. We know our
@@ -132,6 +148,26 @@ package struct SaveTransaction {
         try directory.readIfPresent(name, limit: Self.saveLimit)?.sha256Hex
     }
 
+    private func validateSystem(_ data: Data) throws {
+        if let template = legacySystemHeaderTemplate, template.count == 32 {
+            _ = try SaveSystemData(data: data, headerTemplate: template)
+        } else if try SaveEnvelope(data).kind != "system" {
+            throw ResourceError.rejected("save_transaction_system_data_invalid")
+        }
+    }
+
+    private func validateSlot(_ data: Data, seed: UInt32) throws {
+        if let template = legacySlotHeaderTemplate, template.count == 32 {
+            let slot = try SaveLegacySlot(data: data, headerTemplate: template)
+            guard slot.summary.version == 5 else {
+                throw ResourceError.rejected("save_transaction_legacy_slot_version")
+            }
+            _ = try slot.decodeState()
+        } else {
+            _ = try SaveEnvelope.decodeSlotState(data, seed: seed)
+        }
+    }
+
     private func recover(_ record: Data) throws {
         guard record.count >= 4 else { throw ResourceError.rejected("save_transaction_journal_bounds") }
         let length = Int(record.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) })
@@ -144,16 +180,14 @@ package struct SaveTransaction {
         try journal.validate()
         guard journal.oldSlot != journal.newSlot else { throw ResourceError.rejected("save_transaction_journal_invalid") }
         let backup = record.count == length + 4 ? nil : Data(record.dropFirst(length + 4))
-        guard backup?.sha256Hex == journal.oldSystem,
-              try backup.map({ try SaveEnvelope($0).kind == "system" }) != false else {
+        guard backup?.sha256Hex == journal.oldSystem else {
             throw ResourceError.rejected("save_transaction_backup_invalid")
         }
+        if let backup { try validateSystem(backup) }
         let slot = try digest(journal.slotName)
         let system = try directory.readIfPresent(journal.systemName, limit: Self.saveLimit)
         let systemHash = system?.sha256Hex
-        guard try system.map({ try SaveEnvelope($0).kind == "system" }) != false else {
-            throw ResourceError.rejected("save_transaction_recovery_conflict")
-        }
+        if let system { try validateSystem(system) }
         if slot == journal.oldSlot {
             if systemHash == journal.newSystem {
                 try restoreSystem(journal, backup: backup)

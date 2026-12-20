@@ -134,6 +134,12 @@ public indirect enum ScriptExpression: Sendable {
                 let equal = asciiLower(left).utf8.elementsEqual(asciiLower(right).utf8)
                 return .integer((op == "==" ? equal : !equal) ? 1 : 0)
             }
+            if op == "==", case .string(let left) = av, case .integer = bv, case .literal(let rightText) = b {
+                // Title 3 compares both descriptor text fields when the left
+                // operand is a string (0x52e8a6). The literal resolver at
+                // 0x52ec3c fills the integer cache and preserves its spelling.
+                return .integer(asciiLower(left).utf8.elementsEqual(asciiLower(rightText).utf8) ? 1 : 0)
+            }
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
             }

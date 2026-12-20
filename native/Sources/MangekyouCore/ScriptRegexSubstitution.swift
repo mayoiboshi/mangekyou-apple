@@ -5,7 +5,18 @@ enum ScriptRegexSubstitution {
         #".*?\[([^\]]*?)\].*$"#,
         #"\[rb,([^,]+),[^,]+\]"#,
         #"\[pc,([^\]]+)\]"#,
-        #"\[([^\]]*).*?\]"#
+        #"\[([^\]]*).*?\]"#,
+        #".*?\[(.*?)\].*"#
+    ]
+    private static let thirdTitleSedExpressions: [String: (pattern: String, replacement: String)] = [
+        #"s/\[rb,([^,]+),[^,]+\]/$1/gk"#:
+            (#"\[rb,([^,]+),[^,]+\]"#, "$1"),
+        #"s/\[pc,([^\]]+)\]/$1/gk"#:
+            (#"\[pc,([^\]]+)\]"#, "$1"),
+        #"s/\[([^\]]*).*?\]//gk"#:
+            (#"\[([^\]]*).*?\]"#, ""),
+        #"s/.*?\[(.*?)\].*/\1/k"#:
+            (#".*?\[(.*?)\].*"#, "$1"),
     ]
 
     /// The save-menu text helper uses these literal replacement expressions.
@@ -31,5 +42,12 @@ enum ScriptRegexSubstitution {
             throw ResourceError.rejected("regex_substitution_output_limit")
         }
         return output
+    }
+
+    static func replaceThirdTitleSed(input: String, expression: String) throws -> String {
+        guard let replacement = thirdTitleSedExpressions[expression] else {
+            throw ResourceError.rejected("third_title_regex_expression_outside_profile")
+        }
+        return try replace(input: input, pattern: replacement.pattern, with: replacement.replacement)
     }
 }

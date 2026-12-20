@@ -6,6 +6,22 @@ private enum LowercaseHex {
     static let digits = Array("0123456789abcdef".utf8)
 }
 
+let scriptCP932Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+
+func encodeScriptCP932(_ text: String) throws -> Data {
+    guard let encoded = text.data(using: scriptCP932Encoding),
+          let decoded = String(data: encoded, encoding: scriptCP932Encoding),
+          decoded.unicodeScalars.elementsEqual(text.unicodeScalars) else {
+        throw ResourceError.rejected("legacy_string_encoding_outside_profile")
+    }
+    return encoded
+}
+
+func legacyJapaneseCharacters(_ text: String) throws -> String.UnicodeScalarView {
+    _ = try encodeScriptCP932(text)
+    return text.unicodeScalars
+}
+
 public extension Data {
     var sha256Hex: String {
         var output = [UInt8]()
@@ -54,6 +70,10 @@ public struct ScriptSource: Sendable {
     public var decodedText: String { String(String.UnicodeScalarView(scalars.map(\.value))) }
 
     public init(data: Data, relativePath: String) throws {
+        try self.init(data: data, relativePath: relativePath, gb18030PairOffsets: [])
+    }
+
+    init(data: Data, relativePath: String, gb18030PairOffsets: Set<Int>) throws {
         _ = try SafeDirectory.components(relativePath)
         guard data.count <= 16 * 1024 * 1024 else { throw ResourceError.rejected("script_source_byte_limit") }
         self.data = data; self.relativePath = relativePath; sha256 = data.sha256Hex
@@ -65,7 +85,8 @@ public struct ScriptSource: Sendable {
         encodingStatus = bomBytes == 0 ? .inferred : .verified
         var output: [ScriptScalar] = [], offset = bomBytes
         let clock = ContinuousClock(), started = ContinuousClock.now
-        let dosJapanese = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+            CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         let littleEndian = data.starts(with: [0xff,0xfe])
         var cache: [UInt16: Unicode.Scalar] = [:]
         while offset < bytes.count {
@@ -96,6 +117,13 @@ public struct ScriptSource: Sendable {
                       let string = String(data: Data(bytes[offset..<offset+length]), encoding: .utf8), string.unicodeScalars.count == 1,
                       let converted = string.unicodeScalars.first else { throw ResourceError.rejected("invalid_utf8_sequence") }
                 scalar = converted; offset += length
+            } else if gb18030PairOffsets.contains(offset) {
+                guard bytes.count - offset >= 2,
+                      let string = String(data: data.subdata(in: offset..<offset+2), encoding: gb18030),
+                      string.unicodeScalars.count == 1, let value = string.unicodeScalars.first else {
+                    throw ResourceError.rejected("invalid_gb18030_configuration_pair")
+                }
+                scalar = value; offset += 2
             } else {
                 let first = bytes[offset]
                 let length = (0x81...0x9f).contains(first) || (0xe0...0xfc).contains(first) ? 2 : 1
@@ -114,7 +142,7 @@ public struct ScriptSource: Sendable {
                     else if length == 1, first == 0xa0 { value = Unicode.Scalar(0xf8f0)! }
                     else if length == 1, first >= 0xfd { value = Unicode.Scalar(0xf8f1 + UInt32(first - 0xfd))! }
                     else {
-                        guard let string = String(data: Data(bytes[offset..<offset+length]), encoding: dosJapanese),
+                        guard let string = String(data: Data(bytes[offset..<offset+length]), encoding: scriptCP932Encoding),
                               string.unicodeScalars.count == 1, let converted = string.unicodeScalars.first
                         else { throw ResourceError.rejected("undecodable_cp932_character") }
                         value = converted

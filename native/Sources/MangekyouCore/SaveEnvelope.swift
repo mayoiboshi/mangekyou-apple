@@ -165,7 +165,7 @@ public struct SaveEnvelope: Encodable {
         return output
     }
 
-    private static func seedFromFirstWord(stored: UInt32, clear: UInt32, length: Int) -> UInt32 {
+    static func seedFromFirstWord(stored: UInt32, clear: UInt32, length: Int) -> UInt32 {
         let initial = stored ^ clear ^ (UInt32(0xa73c5f9d) &+ 0xce24f523) ^ 0xfec9753e
         return initial &- UInt32(length)
     }
@@ -203,6 +203,9 @@ public struct SaveEnvelope: Encodable {
     /// File range mapped from PE VA 0x6908a4 for the pinned fourth-game executable.
     package static func slotHeaderTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
+        if binary.sha256Hex == "b79bc6069d2021c1fcfbcf649bd0b4cc9bbbfafae6ba13af9b7e057f0f6d1f37" {
+            return try SaveLegacySlot.headerTemplate(from: binary)
+        }
         guard binary.sha256Hex == "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5" else {
             throw ResourceError.rejected("save_header_template_exe_identity")
         }
@@ -345,8 +348,8 @@ public struct SaveEnvelope: Encodable {
         return result
     }
 
-    package static func wrapPayload(_ payload: Data) -> Data {
-        let checksum = payload.withUnsafeBytes { payloadChecksum($0) }
+    package static func wrapPayload(_ payload: Data, usesLegacyChecksum: Bool = false) -> Data {
+        let checksum = payload.withUnsafeBytes { usesLegacyChecksum ? legacyChecksum($0) : payloadChecksum($0) }
         var result = Data()
         for field: UInt32 in [0xfd324d4e, checksum, UInt32(payload.count)] {
             withUnsafeBytes(of: field.littleEndian) { result.append(contentsOf: $0) }
@@ -355,32 +358,53 @@ public struct SaveEnvelope: Encodable {
         return result
     }
 
-    public init(_ data: Data) throws {
-        guard (12...Self.maxFileBytes).contains(data.count) else {
-            throw ResourceError.rejected("save_envelope_size")
+    private static func legacyChecksum(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
+        // 0x483d94 sums four UInt16 lanes independently, then xors
+        // the two pairs. The reader and writer use the same block loop.
+        var lanes = [UInt16](repeating: 0, count: 4)
+        var salt: UInt16 = 0
+        for offset in stride(from: 0, to: bytes.count & ~7, by: 8) {
+            salt &+= 0x0307
+            for lane in lanes.indices {
+                let word = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + lane * 2, as: UInt16.self))
+                lanes[lane] &+= word ^ salt
+            }
         }
+        return UInt32(lanes[0] ^ lanes[2]) | (UInt32(lanes[1] ^ lanes[3]) << 16)
+    }
+
+    public init(_ data: Data) throws {
+        try self.init(data, legacySystem: false)
+    }
+
+    init(_ data: Data, legacySystem: Bool) throws {
         (payloadLength, kind, slot) = try data.withUnsafeBytes { bytes in
-            func word(_ offset: Int) -> UInt32 {
-                UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-            }
-            guard word(0) == 0xfd324d4e else {
-                throw ResourceError.rejected("save_envelope_magic")
-            }
-            let length = Int(word(8))
-            guard length == bytes.count - 12 else {
-                throw ResourceError.rejected("save_envelope_length")
-            }
-            let payloadBytes = UnsafeRawBufferPointer(rebasing: bytes[12...])
-            guard Self.payloadChecksum(payloadBytes) == word(4) else {
-                throw ResourceError.rejected("save_envelope_checksum")
-            }
-            let payload = bytes.dropFirst(12)
+            let payload = try Self.validatedPayload(bytes, usesLegacyChecksum: legacySystem)
+            let length = payload.count
             if payload.starts(with: "IMOSYSDATA12".utf8) { return (length, "system", nil) }
+            guard !legacySystem else {
+                throw ResourceError.rejected("legacy_system_envelope_required")
+            }
             if payload.starts(with: "IMOSAVE110\0".utf8) {
                 guard length >= 138 else { return (length, "truncated_slot_header", nil) }
                 return (length, "slot", try SlotSections(bytes))
             }
             return (length, "unknown", nil)
         }
+    }
+
+    static func validatedPayload(_ bytes: UnsafeRawBufferPointer, usesLegacyChecksum: Bool) throws -> UnsafeRawBufferPointer {
+        guard (12...maxFileBytes).contains(bytes.count) else {
+            throw ResourceError.rejected("save_envelope_size")
+        }
+        func word(_ offset: Int) -> UInt32 {
+            UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        }
+        guard word(0) == 0xfd324d4e else { throw ResourceError.rejected("save_envelope_magic") }
+        guard Int(word(8)) == bytes.count - 12 else { throw ResourceError.rejected("save_envelope_length") }
+        let payload = UnsafeRawBufferPointer(rebasing: bytes[12...])
+        let checksum = usesLegacyChecksum ? legacyChecksum(payload) : payloadChecksum(payload)
+        guard checksum == word(4) else { throw ResourceError.rejected("save_envelope_checksum") }
+        return payload
     }
 }

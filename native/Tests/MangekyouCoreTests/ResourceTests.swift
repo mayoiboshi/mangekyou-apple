@@ -222,7 +222,8 @@ final class ResourceTests: XCTestCase {
         XCTAssertTrue(constrained.notes.contains("line_break_candidate:1"))
         layer.lineBreakCandidate = .init(reserve: 1, prohibitedLineStart: "、", prohibitedLineEnd: "")
         let plain = try ResourceImage.textPreview(layer, width: 100, height: 80)
-        XCTAssertTrue(plain.notes.contains("line_break_candidate:0"))
+        XCTAssertTrue(plain.notes.contains("line_break_candidate_no_wrap"))
+        XCTAssertFalse(plain.notes.contains(where: { $0.hasPrefix("line_break_candidate:") }))
         let black = SIMD4<UInt8>(0, 0, 0, 255)
         var constrainedCanvas = Array(repeating: Array(repeating: black, count: 100), count: 80)
         var plainCanvas = constrainedCanvas
@@ -380,6 +381,39 @@ final class ResourceTests: XCTestCase {
         let black = SIMD4<UInt8>(0, 0, 0, 255)
         var canvas = Array(repeating: Array(repeating: black, count: 240), count: 80)
         XCTAssertTrue(try raster.drawRasterPreview(origin: .zero, opacity: 255, canvas: &canvas))
+    }
+
+    func testTitle03KwePreviewUsesNativeDefaultReserve() throws {
+        let text = #"""
+        \gvar,msg,sample
+        \scp,sample
+        \ts,0,0,640,50
+        \p,0,0,1
+        \kwe,0
+        \ns,0,0
+        \e
+        \o,"[s,28,28]Name"
+        \if,1\then
+        \stop,@@!Resume
+        \end
+        @@!Resume
+        \ret
+        """#
+        let bytes = Data([0xff, 0xfe]) + Data(text.utf16.flatMap {
+            [UInt8(truncatingIfNeeded: $0), UInt8($0 >> 8)]
+        })
+        let document = try ScriptDocument(data: bytes, relativePath: "synthetic.s")
+        var machine = try ScriptMachine(program: ScriptProgram(document), allowExperimental: true)
+        machine.nativeCommandProfile = .title03
+        try machine.run(stepQuota: 100)
+        XCTAssertTrue(try machine.commitHeadlessMessageOutput())
+        let layer = try XCTUnwrap(machine.messageTextLayers.first)
+        XCTAssertEqual(layer.unhandledDirectives, ["kwe"])
+        XCTAssertEqual(layer.lineBreakCandidate?.reserve, 2)
+        XCTAssertEqual(layer.lineBreakCandidate?.prohibitedLineEnd, "0")
+        let raster = try ResourceImage.textPreview(layer, width: 640, height: 50)
+        XCTAssertTrue(raster.notes.contains("plain_line_layout_applied"))
+        XCTAssertTrue(raster.notes.contains("text_complete"))
     }
 
     func testTextLayerReportsUnappliedLayoutDirectives() throws {
@@ -912,6 +946,28 @@ final class ResourceTests: XCTestCase {
         XCTAssertEqual(canvas[0][1], background)
     }
 
+    func testScreenTexturePreviewSamplesThirdTitleHalfScaleFullTexture() throws {
+        let payload = try png([255, 0, 0, 255, 0, 255, 0, 255,
+                               0, 0, 255, 255, 255, 255, 0, 255], width: 2, height: 2)
+        let container = Data("abmp12".utf8) + payload, digest = container.sha256Hex
+        let receipt = """
+        [{"container_sha256":"\(digest)","offset":6,"length":\(payload.count),"sha256":"\(payload.sha256Hex)",
+          "format":"PNG","image_slot":0,"image_anchor_words":[0,0,0],"motion_timelines":{"0":[[
+          {"time":0,"type":4,"offset":0,"texture_numbers":[0],"source_areas":[[0,0,0,0]],
+           "source_area_mode_input":0,"source_area_interpolation_flag":true,"blend":2,"sampling":0,
+           "literal_opacity_input":255,"opacity_mode_input":0,"anchor_ratio_inputs":[0,0],
+           "transform_fields":{"0x84":0,"0x88":0,"0x8c":0,"0x90":50,"0x94":50,"0x98":100,
+                               "0x9c":0,"0xa0":0,"0xa4":0,"0xa8":0}}]]}}]
+        """
+        let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: Data(receipt.utf8))
+        let location = ScriptLocation(sourceFile: "fixture.b", sourceSHA256: digest,
+            byteOffset: 0, byteLength: container.count, rangeSHA256: digest, lineNumber: 1)
+        let key = try XCTUnwrap(recipe.motionKeys(location, selectedMember: 0, time: 0)?.first)
+        var canvas = [[SIMD4<UInt8>(0, 0, 0, 0)]]
+        XCTAssertTrue(try recipe.drawFullTexturePreview(key, container: container, origin: .zero, canvas: &canvas))
+        XCTAssertEqual(canvas[0][0], SIMD4<UInt8>(0, 0, 255, 255))
+    }
+
     func testFractionalScanBoundsQuantizeBeforeClipping() throws {
         XCTAssertEqual(SingleTextureScanBounds.quantized(15.5005), 15.5009765625)
         XCTAssertEqual(SingleTextureScanBounds.inclusiveRange(start: 2, end: 17.5005, limit: 128), 2...17)
@@ -1061,6 +1117,19 @@ final class ResourceTests: XCTestCase {
                                                              descriptor: "blur,0,4"))
     }
 
+    func testSavedDPNGImageFilterChainComposesChromaAndColorfill() throws {
+        let data = dpng([(0,0,1,1,try png([60,120,200,255]),0)], width: 1, height: 1)
+        let digest = data.sha256Hex
+        let source = ScriptModuleReference(logicalPath: "filter-fixture.png", sourceFile: "filter-fixture.png",
+            sourceSHA256: digest).wholeFileLocation(byteLength: data.count)
+        let filtered = try ResourceImage.savedImageFilterRaster(data, source: source,
+            descriptor: "chroma,-100\\colorfill,$80402010,2")
+
+        XCTAssertEqual(try rgba(filtered.image), [143,135,131,255])
+        XCTAssertEqual(filtered.format, "DPNGImageFilterChainCandidate")
+        XCTAssertTrue(filtered.notes.contains("filter_and_native_renderer_equivalence_not_tested"))
+    }
+
     func testABMPFullTexturePreviewDrawsPinnedJPEGAtOrigin() throws {
         let source = try ResourceImage.decode(png([255, 0, 0, 255])).image
         let encoded = NSMutableData()
@@ -1164,6 +1233,108 @@ final class ResourceTests: XCTestCase {
             container: container, boundTextures: [0: gray, 1: red], origin: .zero, hostScale: SIMD2(1, 1),
             anchorOverride: nil, layerOpacity: 255, canvas: &boundCanvas))
         XCTAssertEqual(boundCanvas, [[SIMD4(0, 0, 255, 255)]])
+    }
+
+    func testDirectNestedMotionUsesBoundRootTextureAndCanvasAlignment() throws {
+        let container = Data("abmp12".utf8) + Data([0])
+        let raster = try png([
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 0, 255
+        ], width: 2, height: 2)
+        let receipt = """
+        [{
+          "container_sha256":"\(container.sha256Hex)","offset":6,"length":1,"sha256":"\(Data([0]).sha256Hex)",
+          "format":"PNG","image_slot":0,"image_anchor_words":[0,0,0],
+          "motion_canvas_inputs":{"width":2,"height":2},"direct_nested_motion_slots":{},
+          "partial_motion_timelines":{"0":[[{
+            "time":0,"type":4,"offset":0,"texture_numbers":[0,0],"source_areas":[[0,0,0,0]],
+            "blend":0,"sampling":0,"literal_opacity_input":255,"opacity_mode_input":0,
+            "anchor_ratio_inputs":[0,0],"nested_literal_draw_state":true,"time_control_inputs":[0,0,0,0],
+            "transform_fields":{"0x84":0,"0x88":0,"0x8c":0,"0x90":100,"0x94":100,"0x98":100,
+              "0x9c":0,"0xa0":0,"0xa4":0,"0xa8":0}
+          }]]}
+        }]
+        """
+        let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: Data(receipt.utf8))
+        let source = ScriptLocation(sourceFile: "container.b", sourceSHA256: container.sha256Hex,
+            byteOffset: 0, byteLength: container.count, rangeSHA256: container.sha256Hex, lineNumber: 1)
+        let bound = ScriptLocation(sourceFile: "bound.png", sourceSHA256: raster.sha256Hex,
+            byteOffset: 0, byteLength: raster.count, rangeSHA256: raster.sha256Hex, lineNumber: 1)
+        var layer = ScriptMachine.StaticImageLayer(id: 1, resource: source, x: 1, y: 1, priority: 1,
+            selectedMember: 0, motionElapsedTicks: 0, motionIsAdvancing: false, opacity: 255,
+            scaleXPercent: 100, scaleYPercent: 100, hoverResource: nil, boundRasterPreview: bound,
+            hasExplicitAlignment: true, alignmentXPercent: 50, alignmentYPercent: 50,
+            textureFilter: nil, unappliedTransform: false, drawChannel: nil)
+        layer.boundTextureLocations = [0: bound]
+        let black = SIMD4<UInt8>(0, 0, 0, 255)
+        var canvas = Array(repeating: Array(repeating: black, count: 2), count: 2)
+        let preview = try recipe.drawDirectNestedMotionPreview(layer, data: container, particleTable: { nil },
+            boundTextures: [0: raster], canvas: &canvas)
+        XCTAssertTrue(preview.isComplete)
+        XCTAssertTrue(preview.hasCoverage)
+        XCTAssertTrue(canvas.allSatisfy { row in row.allSatisfy { $0 != black } })
+    }
+
+    func testDirectNestedChildInheritsExplicitRootAlignment() throws {
+        let raster = try png([
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 0, 255
+        ], width: 2, height: 2)
+        let child = Data("abmp12".utf8) + raster
+        let childOffset = 32
+        var container = Data(repeating: 0, count: childOffset + child.count)
+        container.replaceSubrange(0..<6, with: Data("abmp12".utf8))
+        container[childOffset - 22] = 6
+        container[childOffset - 9] = 0
+        withUnsafeBytes(of: UInt32(child.count).littleEndian) {
+            container.replaceSubrange((childOffset - 4)..<childOffset, with: $0)
+        }
+        container.replaceSubrange(childOffset..<(childOffset + child.count), with: child)
+        let childDigest = child.sha256Hex
+        let containerDigest = container.sha256Hex
+        let childKey = """
+        {"time":0,"type":4,"offset":0,"texture_numbers":[0,0],"source_areas":[[0,0,0,0]],
+         "blend":0,"sampling":0,"literal_opacity_input":255,"opacity_mode_input":0,
+         "anchor_ratio_inputs":[0,0],"nested_literal_draw_state":true,"time_control_inputs":[0,0,0,0],
+         "transform_fields":{"0x84":0,"0x88":0,"0x8c":0,"0x90":100,"0x94":100,"0x98":100,
+           "0x9c":0,"0xa0":0,"0xa4":0,"0xa8":0}}
+        """
+        let parentKey = """
+        {"time":0,"type":4,"offset":0,"texture_numbers":[1,0],"source_areas":[[0,0,0,0]],
+         "blend":0,"sampling":0,"literal_opacity_input":255,"opacity_mode_input":0,
+         "anchor_ratio_inputs":[0,0],"nested_literal_draw_state":true,
+         "nested_motion_input":{"action":0,"mode":0,"value":0},"time_control_inputs":[0,0,0,0],
+         "transform_fields":{"0x84":0,"0x88":0,"0x8c":0,"0x90":100,"0x94":100,"0x98":100,
+           "0x9c":0,"0xa0":0,"0xa4":0,"0xa8":0}}
+        """
+        let receipt = """
+        [
+          {"container_sha256":"\(containerDigest)","offset":0,"length":\(container.count),"sha256":"\(containerDigest)",
+           "motion_canvas_inputs":{"width":2,"height":2},
+           "partial_motion_timelines":{"0":[[\(parentKey)]]},
+           "direct_nested_motion_slots":{"1":{"container_sha256":"\(containerDigest)",
+             "offset":\(childOffset),"length":\(child.count),"sha256":"\(childDigest)",
+             "duration":1000,"loop_start":0,"timelines":{"0":[[\(childKey)]]},
+             "canvas":{"width":2,"height":2},"image_anchor_words":[0,0,0]}}},
+          {"container_sha256":"\(childDigest)","offset":6,"length":\(raster.count),"sha256":"\(raster.sha256Hex)",
+           "format":"PNG","image_slot":0,"image_anchor_words":[0,0,0]}
+        ]
+        """
+        let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: Data(receipt.utf8))
+        let source = ScriptLocation(sourceFile: "parent.b", sourceSHA256: containerDigest,
+            byteOffset: 0, byteLength: container.count, rangeSHA256: containerDigest, lineNumber: 1)
+        let layer = ScriptMachine.StaticImageLayer(id: 2, resource: source, x: 1, y: 1, priority: 1,
+            selectedMember: 0, motionElapsedTicks: 0, motionIsAdvancing: false, opacity: 255,
+            scaleXPercent: 100, scaleYPercent: 100, hoverResource: nil, boundRasterPreview: nil,
+            hasExplicitAlignment: true, alignmentXPercent: 50, alignmentYPercent: 50,
+            textureFilter: nil, unappliedTransform: false, drawChannel: nil)
+        let black = SIMD4<UInt8>(0, 0, 0, 255)
+        var canvas = Array(repeating: Array(repeating: black, count: 2), count: 2)
+        let preview = try recipe.drawDirectNestedMotionPreview(layer, data: container, particleTable: { nil },
+            canvas: &canvas)
+        XCTAssertTrue(preview.isComplete)
+        XCTAssertTrue(preview.hasCoverage)
+        XCTAssertTrue(canvas.allSatisfy { row in row.allSatisfy { $0 != black } })
     }
 
     func testOpaquePNGCanvasPixelsUseBGRAChannelOrder() throws {
@@ -1316,6 +1487,37 @@ final class ResourceTests: XCTestCase {
     func testMalformedImagesAndUnsupportedFormatsThrow() throws {
         for data in [Data("abmp12".utf8), Data([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]), Data()] {
             XCTAssertThrowsError(try ResourceImage.decode(data))
+        }
+    }
+
+    func testPinnedCatalogEntryUsesMaterializerWhenLocalCopyIsMissing() throws {
+        let logical = "images/pinned.dat"
+        let payload = Data("pinned-resource-fixture".utf8)
+        let reference = ScriptModuleReference(logicalPath: logical,
+            sourceFile: "data3.pack/\(logical)", sourceSHA256: payload.sha256Hex)
+        try temporary { root in
+            let directory = try SafeDirectory(root)
+            let catalog = try ScriptModuleCatalog(
+                entries: [reference], indexedResourceNames: [logical])
+            let destination = root.appendingPathComponent(reference.sourceFile)
+            var repository = try ScriptRepository(
+                directory: directory, catalog: catalog,
+                materializePinnedResource: { pinned in
+                    guard pinned == reference else {
+                        throw ResourceError.rejected("test_pinned_resource_identity")
+                    }
+                    try FileManager.default.createDirectory(
+                        at: destination.deletingLastPathComponent(),
+                        withIntermediateDirectories: true)
+                    try payload.write(to: destination, options: .withoutOverwriting)
+                },
+                supplyResource: { _ in
+                    throw ResourceError.rejected("test_catalog_reference_must_use_materializer")
+                })
+
+            let (resolved, bytes) = try repository.readResource(logical)
+            XCTAssertEqual(resolved, reference)
+            XCTAssertEqual(bytes, payload)
         }
     }
 }

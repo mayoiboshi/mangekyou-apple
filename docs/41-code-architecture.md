@@ -53,14 +53,18 @@ flowchart TB
 | --- | --- |
 | macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/Sources/MangekyouApp/MangekyouApp.swift#L137)、[PlayerSession](../native/Sources/MangekyouApp/PlayerWindow.swift#L457) |
 | iPad 入口、资源导入、运行会话 | [MangekyouPad](../native/iPad/MangekyouPad.swift)、[FourthRuntime](../native/iPad/FourthTitle.swift#L106) |
-| 模块解析与指令执行 | [ScriptRepository](../native/Sources/MangekyouCore/ScriptRepository.swift#L219)、[ScriptProgram](../native/Sources/MangekyouCore/ScriptMachine.swift#L12)、[ScriptMachine](../native/Sources/MangekyouCore/ScriptMachine.swift#L375) |
-| 场景状态、图像和存档事务 | [ScriptStorage](../native/Sources/MangekyouCore/ScriptStorage.swift#L66)、[ScriptImageRecipe](../native/Sources/MangekyouMedia/ScriptImageRecipe.swift#L6)、[SaveTransaction](../native/Sources/MangekyouCore/SaveTransaction.swift#L6) |
+| 解析与单步执行 | [ScriptRepository](../native/Sources/MangekyouCore/ScriptRepository.swift)、[ScriptProgram](../native/Sources/MangekyouCore/ScriptProgram.swift)、[ScriptMachine.step](../native/Sources/MangekyouCore/ScriptMachine.swift) |
+| 指令分派与候选状态 | [分派表](../native/Sources/MangekyouCore/ScriptMachine+Dispatch.swift)、[ScriptStep](../native/Sources/MangekyouCore/ScriptStep.swift)、[跳转与调用](../native/Sources/MangekyouCore/ScriptMachine+FlowInstructions.swift)、[读入对象](../native/Sources/MangekyouCore/ScriptMachine+LoadInstructions.swift) |
+| 操作数与指令实现 | [只读求值](../native/Sources/MangekyouCore/ScriptRecord+Operands.swift)、[绘制](../native/Sources/MangekyouCore/ScriptRecord+Visual.swift)、[消息](../native/Sources/MangekyouCore/ScriptRecord+Message.swift)、[配置](../native/Sources/MangekyouCore/ScriptRecord+Configuration.swift) |
+| 场景、图像与音频 | [状态与存储](../native/Sources/MangekyouCore/ScriptStorage.swift)、[场景投影](../native/Sources/MangekyouCore/ScriptMachine+Presentation.swift)、[图像配方](../native/Sources/MangekyouMedia/ScriptImageRecipe.swift)、[音频快照](../native/Sources/MangekyouCore/ScriptMachine+AudioSnapshot.swift) |
+| 存档与恢复 | [调用帧](../native/Sources/MangekyouCore/ScriptMachine+SavedCalls.swift)、[线程](../native/Sources/MangekyouCore/ScriptMachine+SavedThread.swift)、[状态组装](../native/Sources/MangekyouCore/ScriptMachine+SaveAssembly.swift)、[事务](../native/Sources/MangekyouCore/SaveTransaction.swift) |
+| 从存档继续 | [读槽](../native/Sources/MangekyouCore/ScriptMachine+SlotReader.swift)、[调用帧恢复](../native/Sources/MangekyouCore/ScriptMachine+ResumeExecution.swift)、[回放准入](../native/Sources/MangekyouCore/ScriptMachine+SavedReplayProfile.swift)、[等待及媒体回调](../native/Sources/MangekyouCore/ScriptMachine+SavedReplay.swift) |
+
+查指令时先在分派表里找命令名和作用域。只依赖记录与存储的处理器放在 `ScriptRecord` 扩展，涉及跳转、等待、媒体或读档的处理器放在 `ScriptMachine+…Instructions.swift`。`step()` 按执行、标签进度、待处理存档操作、提交、记录轨迹的顺序处理指令。失败时保留停点和诊断。读档回放另有准入表，需核对恢复的状态能否满足该指令的前提。
 
 ## 本机研究与回放
 
-[tools/](../tools/) 中的 Python 脚本负责本机资源准备、静态研究与验证。工作区还包含 `MangekyouScript` 无界面回放入口和 `MangekyouInspect` 检查入口，当前 Swift Package 清单未注册这两个入口。 [回放入口](../native/Sources/MangekyouScript/main.swift#L701) · [检查入口](../native/Sources/MangekyouInspect/main.swift#L80)
-
-架构关系的证据范围为基准提交 `ba8e3914945cc31873f66582b7193c426260a145` 的静态源码、构建配置与上述本机研究入口。整作兼容性和原版执行等价性在本次架构梳理中为 `not_tested`。
+本机具备研究宿主源码时，用 `MANGEKYOU_LOCAL_CLI=1` 启用 `mangekyou-script`。在 `MangekyouScript/` 下，`ScriptOptions.swift` 读取开关，`ScriptValueOptions.swift` 按用途解析带值参数，`ScriptOptionValidation.swift` 校验组合。`main.swift` 负责批次和报告，`ReplayPreparation.swift`、`ReplayStartup.swift` 准备资源并建立会话。`ReplaySession+Host.swift` 给出宿主推进顺序，`ReplaySession+SystemTasks.swift` 串联系统任务，`ReplaySession+TaskCapture.swift` 处理存档场景捕获。默认产品构建不依赖本机研究目录。
 
 ## 全系列目标架构
 

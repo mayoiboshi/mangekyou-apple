@@ -25,6 +25,7 @@ public struct ScriptTableFailure: Error, CustomStringConvertible, Sendable {
 
 /// Independently implemented from the selected name/value/admission paths; no native object ABI.
 public struct ScriptTable: Sendable {
+    static let thirdTitleConfigurationSHA256 = "aa3afec4bb5c8624065ac597231feeb6d21513de918e3b4d5854d309ccb16c04"
     private var allowWideKeys = false
     private var keySpellings: [Data: String] = [:]
     private var orderedKeys: [Data] = []
@@ -158,7 +159,14 @@ public struct ScriptTable: Sendable {
     init(data: Data, relativePath: String, allowWideKeys: Bool) throws {
         self.allowWideKeys = allowWideKeys
         guard data.count <= 1024*1024 else { throw ResourceError.rejected("table_source_size_limit") }
-        let source = try ScriptSource(data: data,relativePath: relativePath)
+        // This installation's configuration mixes CP932 with seven GB18030 font
+        // values. Slot 6 and all other fields still use CP932.
+        let mixedThirdTitleConfig = relativePath == "GameData/System/config.txt"
+            && data.sha256Hex == Self.thirdTitleConfigurationSHA256
+        let fontPairOffsets: Set<Int> = mixedThirdTitleConfig
+            ? Set([1585, 1663, 1742, 1820, 1898, 1976, 2132].flatMap { [$0, $0 + 2] })
+            : []
+        let source = try ScriptSource(data: data, relativePath: relativePath, gb18030PairOffsets: fontPairOffsets)
         struct Row { let key: String?; let value: String?; let location: ScriptLocation }
         var rows: [Row] = [], start = 0, i = 0, number = 0
         let scalars = source.scalars, clock = ContinuousClock(), started = ContinuousClock.now
@@ -209,9 +217,14 @@ public struct ScriptTable: Sendable {
             store(value, key: id, spelling: key)
             records.append(ScriptTableLine(location: row.location,action: duplicate ? "first_name_value_reused" : value.isEmpty ? "stored_empty" : "stored",keySHA256: keySHA,selectedValueSHA256: valueSHA))
         }
-        let scope = allowWideKeys
-            ? "Candidate wide-key ordinal load with ASCII case folding; Windows NLS not emulated"
-            : "Candidate first ASCII-key value/filter load; Windows NLS and original codepage selection not emulated"
+        let scope: String
+        if mixedThirdTitleConfig {
+            scope = "Candidate ASCII-key load with digest-bound CP932 and GB18030 font values for title 3"
+        } else if allowWideKeys {
+            scope = "Candidate wide-key ordinal load with ASCII case folding; Windows NLS not emulated"
+        } else {
+            scope = "Candidate first ASCII-key value/filter load; Windows NLS and original codepage selection not emulated"
+        }
         summary = ScriptTableSummary(scope: scope,source: source.location(0..<data.count,line: 1),entryCount: values.count,
             emptyValueCount: values.values.filter(\.isEmpty).count,lines: records)
     }

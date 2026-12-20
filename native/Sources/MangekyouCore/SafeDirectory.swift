@@ -59,16 +59,27 @@ public struct SafeDirectory: Sendable {
 
     public let root: URL
     private let directOpenAnchor: URL?
+    private let readOnlyHistoryRoot: URL?
 
     public init(_ root: URL) throws {
-        try self.init(root, directOpenAnchor: nil)
+        try self.init(root, directOpenAnchor: nil, readOnlyHistoryRoot: nil)
     }
 
-    private init(_ root: URL, directOpenAnchor: URL?) throws {
+    package init(_ root: URL, historyAssets: URL) throws {
+        let primary = root.standardizedFileURL.path, history = historyAssets.standardizedFileURL.path
+        guard primary != history, !primary.hasPrefix(history + "/"), !history.hasPrefix(primary + "/") else {
+            throw ResourceError.rejected("history_assets_overlap")
+        }
+        _ = try Self(historyAssets)
+        try self.init(root, directOpenAnchor: nil, readOnlyHistoryRoot: historyAssets)
+    }
+
+    private init(_ root: URL, directOpenAnchor: URL?, readOnlyHistoryRoot: URL? = nil) throws {
         guard root.isFileURL, root.path.hasPrefix("/"),
               !root.pathComponents.contains("..") else { throw ResourceError.rejected("invalid_root") }
         self.root = root
         self.directOpenAnchor = directOpenAnchor
+        self.readOnlyHistoryRoot = readOnlyHistoryRoot
         let fd = try openPath([], directory: true)
         close(fd)
     }
@@ -179,11 +190,33 @@ public struct SafeDirectory: Sendable {
     }
 
     public func withFile<T>(_ relative: String, _ body: (Int32, Int64) throws -> T) throws -> T {
-        let fd = try openPath(Self.components(relative), directory: false)
+        let fd: Int32
+        do { fd = try openPath(Self.components(relative), directory: false) }
+        catch ResourceError.system("open_component", ENOENT) {
+            guard let readOnlyHistoryRoot, asciiLower(relative).hasPrefix("data7.pack/script/log/") else {
+                throw ResourceError.system("open_component", ENOENT)
+            }
+            return try Self(readOnlyHistoryRoot).withFile(relative, body)
+        }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_size >= 0 else { throw ResourceError.system("file_size", errno) }
         return try body(fd, Int64(info.st_size))
+    }
+
+    package func modificationDate(_ relative: String) throws -> Date {
+        try withFile(relative) { fd, _ in
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { throw ResourceError.system("file_modification_date", errno) }
+            #if canImport(Darwin)
+            let seconds = Double(info.st_mtimespec.tv_sec)
+            let nanoseconds = Double(info.st_mtimespec.tv_nsec)
+            #else
+            let seconds = Double(info.st_mtim.tv_sec)
+            let nanoseconds = Double(info.st_mtim.tv_nsec)
+            #endif
+            return Date(timeIntervalSince1970: seconds + nanoseconds / 1_000_000_000)
+        }
     }
 
     public static func movieSHA256(fd: Int32, size: Int64) throws -> String {
@@ -415,7 +448,7 @@ public struct SafeDirectory: Sendable {
     }
 
     /// Roll back a file created by the current operation after verifying it.
-    func removeCreatedFile(_ name: String, sha256: String, limit: Int) throws {
+    package func removeCreatedFile(_ name: String, sha256: String, limit: Int) throws {
         if let error = try removeMatchingFile(name, sha256: sha256, limit: limit) {
             throw ResourceError.system("sync_created_file_removal", error)
         }

@@ -22,15 +22,16 @@ struct Type20Motion {
                          Float(Double(point.x) * s + Double(point.y) * c))
         }
 
-        func project(_ point: SIMD2<Float>, centeredZ: Float) -> SIMD2<Float> {
-            guard let tilt else { return rotate(point) }
+        func rotatedVertex(_ point: SIMD2<Float>, centeredZ: Float) -> SIMD3<Float> {
+            guard let tilt else { return SIMD3(rotate(point), centeredZ) }
             // 0x50b655 selects X, Y, then Z for order zero. The matrix
             // branch of 0x581cdc copies the transformed X/Y to the quad.
             let (cx, sx) = Self.rotationComponents(tilt.x)
             let (cy, sy) = Self.rotationComponents(tilt.y)
             let y = Double(point.y) * cx - Double(centeredZ) * sx
             let z = Double(point.y) * sx + Double(centeredZ) * cx
-            return rotate(SIMD2(Float(Double(point.x) * cy + z * sy), Float(y)))
+            let xy = rotate(SIMD2(Float(Double(point.x) * cy + z * sy), Float(y)))
+            return SIMD3(xy, Float(z * cy - Double(point.x) * sy))
         }
 
         private static func rotationComponents(_ angle: Float) -> (Double, Double) {
@@ -52,23 +53,24 @@ struct Type20Motion {
         let clock_interpolates: Bool
         let clock_range: [Float]
 
-        private var isBounded: Bool {
+        private var hasBoundedFields: Bool {
             first_area.count == 4 && second_area.count == 4 && volume.count == 3 && clock_range.count == 2 &&
                 (0...512).contains(first_area[0]) && (0...100).contains(first_area[1]) &&
                 (0...32).contains(first_area[2]) && first_area[3] == 0 &&
                 second_area.allSatisfy { (-10000...10000).contains($0) } &&
                 second_area[3] > -100 && (0...8192).contains(volume[0]) &&
                 (0...8192).contains(volume[1]) && (-8192...8192).contains(volume[2]) &&
-                clock_range.allSatisfy { (0...16_000_000).contains($0) } &&
-                (1...65535).contains(seed)
+                clock_range.allSatisfy { (0...16_000_000).contains($0) }
         }
 
         func sampled(fraction: Float, next: Self?) -> Self? {
-            guard isBounded, (0...1).contains(fraction) else { return nil }
+            guard hasBoundedFields, (1...65535).contains(seed), (0...1).contains(fraction) else { return nil }
             guard fraction > 0, first_area_interpolates || second_area_interpolates || clock_interpolates else {
                 return self
             }
-            guard let next, next.isBounded else { return nil }
+            // The seed belongs to the current emitter. Only its areas and
+            // clock endpoints take values from the following key.
+            guard let next, next.hasBoundedFields else { return nil }
             func blend(_ first: [Float], _ second: [Float], enabled: Bool) -> [Float] {
                 guard enabled else { return first }
                 return zip(first, second).map { a, b in
@@ -136,6 +138,7 @@ struct Type20Motion {
         let opacity: UInt8
         let blend: Blend
         let multiplierRGB: UInt32
+        var textureCoordinates: [SIMD2<Float>]? = nil
 
         private struct Intersection {
             var x: Float
@@ -156,7 +159,7 @@ struct Type20Motion {
             let top = max(0, Int(minimumY + Float(bitPattern: 0x3f7fff80)))
             let bottom = min(canvas.count - 1, Int(maximumY))
             guard top <= bottom else { return false }
-            let texels: [SIMD2<Float>] = [.zero, SIMD2(Float(sourceWidth), 0),
+            let texels: [SIMD2<Float>] = textureCoordinates ?? [.zero, SIMD2(Float(sourceWidth), 0),
                 SIMD2(Float(sourceWidth), Float(sourceHeight)), SIMD2(0, Float(sourceHeight))]
             var edges = Array(repeating: [Intersection](), count: bottom - top + 1)
             for edge in points.indices {

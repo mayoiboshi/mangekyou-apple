@@ -92,252 +92,6 @@ public struct ResourceImage: Sendable {
         return result
     }
 
-    package static func choiceLabelPreview(_ label: String, style: ScriptMachine.ChoiceTextStyle,
-                                           width: Int, height: Int) throws -> Self {
-        guard (1...4096).contains(width), (1...4096).contains(height),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            throw ResourceError.rejected("unsupported_choice_label_surface")
-        }
-        let font = CTFontCreateWithName((style.fontName ?? "Hiragino Sans") as CFString, CGFloat(style.height), nil)
-        func component(_ shift: Int) -> CGFloat { CGFloat((style.colorARGB >> shift) & 255) / 255 }
-        let color = CGColor(red: component(16), green: component(8), blue: component(0), alpha: component(24))
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: [
-            .init(kCTFontAttributeName as String): font,
-            .init(kCTForegroundColorAttributeName as String): color
-        ]))
-        var ascent: CGFloat = 0
-        var descent: CGFloat = 0
-        let advance = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
-        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        context.textPosition = CGPoint(x: (CGFloat(width) - advance) / 2,
-                                       y: (CGFloat(height) - ascent + descent) / 2)
-        CTLineDraw(line, context)
-        guard let image = context.makeImage() else { throw ResourceError.rejected("choice_label_preview_image") }
-        return Self(image: image, format: "CoreText", notes: ["native_font_metrics"])
-    }
-
-    package static func textPreview(_ layer: ScriptMachine.MessageTextLayer, width: Int, height: Int) throws -> Self {
-        let scaleX = CGFloat(layer.scaleXPercent) / 100
-        let scaleY = CGFloat(layer.scaleYPercent) / 100
-        let scaledWidth = CGFloat(width) * abs(scaleX)
-        let scaledHeight = CGFloat(height) * abs(scaleY)
-        let outputWidth = Int(ceil(scaledWidth))
-        let outputHeight = Int(ceil(scaledHeight))
-        guard (1...4096).contains(width), (1...4096).contains(height),
-              (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
-              let context = CGContext(data: nil, width: outputWidth, height: outputHeight, bitsPerComponent: 8,
-                bytesPerRow: outputWidth * 4, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            throw ResourceError.rejected("unsupported_text_preview_surface")
-        }
-        let text = NSMutableAttributedString()
-        // Core Text metrics, ruby placement and line placement remain
-        // approximations; the caller retains the unresolved-layout issue.
-        let candidate = layer.runs.allSatisfy {
-            Int64($0.width) + Int64($0.estimatedTracking) > 0 &&
-            ($0.horizontalAdvance ?? 0) >= 0 &&
-            ($0.ruby == nil || $0.text.rangeOfCharacter(from: .newlines) == nil)
-        } && layer.runs.reduce(0, { $0 + $1.text.utf16.count }) <= 8192 ? layer.lineBreakCandidate : nil
-        let lineStart = candidate.map { Array($0.prohibitedLineStart.utf16) } ?? []
-        let lineEnd = candidate.map { Array($0.prohibitedLineEnd.utf16) } ?? []
-        let plainSpacing = layer.returnSpacing.flatMap { spacing -> ScriptMachine.MessageTextLayer.ReturnSpacing? in
-            guard let candidate, (0...32).contains(candidate.reserve),
-                  (-1...8192).contains(spacing.matching), (-1...8192).contains(spacing.ordinary),
-                  layer.runs.allSatisfy({ $0.ruby == nil && $0.horizontalAdvance == nil }) else { return nil }
-            return spacing
-        }
-        let returnWords = plainSpacing.map { Array($0.words.utf16) } ?? []
-        var candidatePen = 0.0
-        var candidateBreaks = 0
-        var candidateRubyRuns = 0
-        var candidateIndentRuns = 0
-        var explicitBreaks = 0
-        var isFirstParagraphToken = true
-        var continuationIndent = 0.0
-        func containsToken(_ token: [UInt16], in units: [UInt16]) -> Bool {
-            guard !token.isEmpty, token.count <= units.count else { return false }
-            return (0...(units.count - token.count)).contains { start in
-                units[start..<(start + token.count)].elementsEqual(token)
-            }
-        }
-        func appendAdvance(_ advance: Double) throws {
-            guard advance > 0 else { return }
-            var callbacks = CTRunDelegateCallbacks(version: kCTRunDelegateVersion1,
-                dealloc: { $0.deallocate() }, getAscent: { _ in 0 }, getDescent: { _ in 0 },
-                getWidth: { $0.load(as: CGFloat.self) })
-            let width = UnsafeMutableRawPointer.allocate(byteCount: MemoryLayout<CGFloat>.size,
-                                                         alignment: MemoryLayout<CGFloat>.alignment)
-            width.storeBytes(of: CGFloat(advance), as: CGFloat.self)
-            guard let delegate = CTRunDelegateCreate(&callbacks, width) else {
-                width.deallocate()
-                throw ResourceError.rejected("text_preview_advance")
-            }
-            text.append(NSAttributedString(string: "\u{fffc}", attributes: [
-                .init(kCTRunDelegateAttributeName as String): delegate
-            ]))
-        }
-        for run in layer.runs {
-            if let advance = run.horizontalAdvance {
-                try appendAdvance(Double(advance))
-                if candidate != nil {
-                    candidatePen += Double(advance)
-                    candidateIndentRuns += 1
-                }
-                continue
-            }
-            let size = CGFloat(run.height)
-            let font = messageTextFont(name: run.fontName, width: run.width, height: run.height)
-            func color(_ argb: UInt32) -> CGColor {
-                func component(_ shift: Int) -> CGFloat { CGFloat((argb >> shift) & 255) / 255 }
-                return CGColor(red: component(16), green: component(8), blue: component(0), alpha: component(24))
-            }
-            var attributes: [NSAttributedString.Key: Any] = [
-                .init(kCTFontAttributeName as String): font,
-                .init(kCTForegroundColorAttributeName as String): color(run.colorARGB)
-            ]
-            if run.estimatedTracking != 0 {
-                attributes[.init(kCTKernAttributeName as String)] = CGFloat(run.estimatedTracking)
-            }
-            if let ruby = run.ruby, !ruby.text.isEmpty {
-                let rubySize = ruby.height.map { CGFloat($0) } ?? size / 2
-                let ratio = ruby.width.flatMap { width in ruby.height.map { CGFloat(width) / CGFloat($0) } } ?? 1
-                var rubyMatrix = CGAffineTransform(scaleX: ratio, y: 1)
-                let rubyFont = CTFontCreateWithName(
-                    (ruby.fontName ?? run.fontName ?? "Hiragino Sans") as CFString, rubySize, &rubyMatrix)
-                attributes[.init(kCTRubyAnnotationAttributeName as String)] = CTRubyAnnotationCreateWithAttributes(
-                    .center, .auto, .before, ruby.text as CFString,
-                    [kCTFontAttributeName: rubyFont,
-                     kCTForegroundColorAttributeName: color(ruby.colorARGB ?? run.colorARGB)] as CFDictionary)
-            }
-            if let candidate {
-                if run.ruby != nil {
-                    candidateRubyRuns += 1
-                    // The audited ruby entry passes the force class to the
-                    // native break check. Its width remains a Core Text estimate.
-                    let available = Int64((Double(width) - candidatePen) /
-                        Double(Int64(run.width) + Int64(run.estimatedTracking)))
-                    if available < 1 {
-                        text.append(NSAttributedString(string: "\n", attributes: attributes))
-                        candidatePen = 0
-                        candidateBreaks += 1
-                    }
-                    let token = NSAttributedString(string: run.text, attributes: attributes)
-                    candidatePen += CTLineGetTypographicBounds(CTLineCreateWithAttributedString(token), nil, nil, nil)
-                    text.append(token)
-                    continue
-                }
-                for character in run.text {
-                    let value = String(character)
-                    if character.isNewline {
-                        text.append(NSAttributedString(string: value, attributes: attributes))
-                        candidatePen = 0
-                        explicitBreaks += 1
-                        continuationIndent = 0
-                        isFirstParagraphToken = true
-                        continue
-                    }
-                    let units = Array(value.utf16)
-                    let available = Int64((Double(width) - candidatePen) /
-                        Double(Int64(run.width) + Int64(run.estimatedTracking)))
-                    let atStart = candidate.reserve != 0 && containsToken(units, in: lineStart)
-                    let atEnd = candidate.reserve != 0 && containsToken(units, in: lineEnd)
-                    let remaining = available - Int64(candidate.reserve)
-                    if available < 1 || (!atStart && (atEnd ? remaining < 2 : remaining < 1)) {
-                        text.append(NSAttributedString(string: "\n", attributes: attributes))
-                        candidatePen = continuationIndent
-                        try appendAdvance(continuationIndent)
-                        isFirstParagraphToken = false
-                        candidateBreaks += 1
-                    }
-                    let token = NSAttributedString(string: value, attributes: attributes)
-                    let glyphAdvance = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(token), nil, nil, nil)
-                    if let spacing = plainSpacing, isFirstParagraphToken {
-                        // 0x678455 checks wrapping before 0x67b220 applies line-head spacing.
-                        // A matching opener remembers an indent for subsequent automatic lines.
-                        if containsToken(units, in: returnWords) {
-                            continuationIndent = spacing.matching < 0 ? glyphAdvance : Double(spacing.matching)
-                        } else {
-                            continuationIndent = spacing.ordinary < 0
-                                ? Double(Int64(run.width) + Int64(run.estimatedTracking)) : Double(spacing.ordinary)
-                            try appendAdvance(continuationIndent)
-                            candidatePen += continuationIndent
-                        }
-                        isFirstParagraphToken = false
-                    }
-                    candidatePen += glyphAdvance
-                    text.append(token)
-                }
-            } else {
-                text.append(NSAttributedString(string: run.text, attributes: attributes))
-            }
-        }
-        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil)
-        context.clear(CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight))
-        // Keep ceil padding on the bottom and right in the top-left canvas.
-        context.translateBy(x: scaleX < 0 ? scaledWidth : 0,
-                            y: scaleY < 0 ? CGFloat(outputHeight) : CGFloat(outputHeight) - scaledHeight)
-        context.scaleBy(x: scaleX, y: scaleY)
-        context.textMatrix = .identity
-        let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(text), CFRange(), path, nil)
-        let lines = CTFrameGetLines(frame) as NSArray
-        var missingGlyphCount = 0
-        var textTruncated = false
-        func inspectGlyphs(_ line: CTLine) {
-            let runs = CTLineGetGlyphRuns(line) as NSArray
-            for index in 0..<runs.count {
-                let run = runs[index] as! CTRun
-                let attributes = CTRunGetAttributes(run) as NSDictionary
-                if attributes[kCTRunDelegateAttributeName] != nil { continue }
-                let count = CTRunGetGlyphCount(run)
-                guard count > 0 else { continue }
-                if let font = attributes[kCTFontAttributeName] as! CTFont?,
-                   (CTFontCopyPostScriptName(font) as String).lowercased().contains("lastresort") {
-                    missingGlyphCount += count
-                    continue
-                }
-                var glyphs = [CGGlyph](repeating: 0, count: count)
-                glyphs.withUnsafeMutableBufferPointer { buffer in
-                    CTRunGetGlyphs(run, CFRange(location: 0, length: 0), buffer.baseAddress!)
-                }
-                missingGlyphCount += glyphs.count { $0 == 0 }
-            }
-        }
-        if lines.count == 0, text.length > 0,
-           text.string.rangeOfCharacter(from: .newlines) == nil {
-            // A short surface can fit the glyphs while rejecting the font's
-            // full line metrics. Draw one line within the original clip.
-            let line = CTLineCreateWithAttributedString(text)
-            inspectGlyphs(line)
-            var ascent: CGFloat = 0
-            var descent: CGFloat = 0
-            let advance = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
-            textTruncated = advance > Double(width)
-            context.clip(to: CGRect(x: 0, y: 0, width: width, height: height))
-            context.textPosition = CGPoint(x: 0, y: (CGFloat(height) - ascent + descent) / 2)
-            CTLineDraw(line, context)
-        } else {
-            for index in 0..<lines.count { inspectGlyphs(lines[index] as! CTLine) }
-            let visible = CTFrameGetVisibleStringRange(frame)
-            textTruncated = visible.location < 0 || visible.length < 0 ||
-                visible.location > text.length || visible.length < text.length - visible.location
-            CTFrameDraw(frame, context)
-        }
-        guard let image = context.makeImage() else { throw ResourceError.rejected("text_preview_image") }
-        var notes = ["native_font_metrics", "missing_glyphs:\(missingGlyphCount)",
-                     textTruncated ? "text_truncated" : "text_complete"]
-        if plainSpacing != nil, lines.count <= explicitBreaks + candidateBreaks + 1, !textTruncated {
-            notes.append("plain_line_layout_applied")
-        } else if let candidate,
-           candidate.reserve != 0 || candidateBreaks > 0 || lines.count > 1 || candidateRubyRuns > 0 || candidateIndentRuns > 0 {
-            notes.append("line_break_candidate:\(candidateBreaks)")
-        }
-        if candidateRubyRuns > 0 { notes.append("line_break_candidate_ruby:\(candidateRubyRuns)") }
-        if candidateIndentRuns > 0 { notes.append("line_break_candidate_indent:\(candidateIndentRuns)") }
-        return Self(image: image, format: "CoreText", notes: notes)
-    }
-
     public static func decode(_ data: Data) throws -> Self {
         guard data.count <= 16 * 1024 * 1024 else { throw ResourceError.rejected("image_source_limit") }
         let format = InventoryScanner.signature(data)
@@ -538,55 +292,121 @@ public struct ResourceImage: Sendable {
                                           horizontal: horizontal, vertical: vertical, sourceFormat: "DPNG")
     }
 
-    private static func blurredRasterCandidate(_ bgra: Data, width: Int, height: Int,
-                                               horizontal: Int, vertical: Int, sourceFormat: String) throws -> Self {
-        let pixels = try BlurFilterCandidate.apply(bgra, width: width, height: height,
-                                                   horizontal: horizontal, vertical: vertical)
-        guard let provider = CGDataProvider(data: pixels as CFData),
+    private static func rasterCandidate(_ pixels: Data, width: Int, height: Int,
+                                        sourceFormat: String, candidateFormat: String) throws -> Self {
+        guard width > 0, height > 0, width <= 4096, height <= 4096,
+              width <= 4_194_304 / height, pixels.count == width * height * 4,
+              let provider = CGDataProvider(data: pixels as CFData),
               let result = CGImage(width: width, height: height, bitsPerComponent: 8,
                   bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
                   provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
-            throw ResourceError.rejected("blur_candidate_image_creation")
+            throw ResourceError.rejected("saved_image_filter_candidate_image_creation")
         }
-        return Self(image: result, format: "\(sourceFormat)BlurCandidate",
+        return Self(image: result, format: "\(sourceFormat)\(candidateFormat)",
                     notes: ["filter_and_native_renderer_equivalence_not_tested"])
     }
 
-    package static func savedBlurRaster(_ data: Data, source: ScriptLocation, descriptor: String)
-        throws -> (raster: Self, horizontal: Int, vertical: Int) {
-        guard let blur = BlurFilterCandidate.parameters(descriptor) else {
-            throw ResourceError.rejected("saved_blur_descriptor_outside_profile")
-        }
-        guard data.count <= 16 * 1024 * 1024, source.byteOffset == 0, source.byteLength == data.count,
-              source.rangeSHA256 == source.sourceSHA256, data.sha256Hex == source.sourceSHA256 else {
+    private static func blurredRasterCandidate(_ bgra: Data, width: Int, height: Int,
+                                               horizontal: Int, vertical: Int, sourceFormat: String) throws -> Self {
+        let pixels = try BlurFilterCandidate.apply(bgra, width: width, height: height,
+                                                   horizontal: horizontal, vertical: vertical)
+        return try rasterCandidate(pixels, width: width, height: height,
+                                   sourceFormat: sourceFormat, candidateFormat: "BlurCandidate")
+    }
+
+    package static func savedImageFilterRaster(_ data: Data, source: ScriptLocation,
+                                               descriptor: String) throws -> Self {
+        guard data.count <= 16 * 1024 * 1024, source.byteOffset == 0,
+              source.byteLength == data.count, source.rangeSHA256 == source.sourceSHA256,
+              data.sha256Hex == source.sourceSHA256 else {
             throw ResourceError.rejected("saved_blur_resource_identity")
         }
-        let raster: Self
+        guard !descriptor.isEmpty, descriptor.utf8.count <= 8192,
+              descriptor.unicodeScalars.allSatisfy({ (0x20...0x7e).contains($0.value) }) else {
+            throw ResourceError.rejected("saved_image_filter_descriptor_outside_profile")
+        }
+        let operations = descriptor.split(separator: "\\", omittingEmptySubsequences: false)
+        guard (1...8).contains(operations.count), operations.allSatisfy({ !$0.isEmpty }) else {
+            throw ResourceError.rejected("saved_image_filter_descriptor_outside_profile")
+        }
+
+        let sourceFormat: String
+        let width: Int
+        let height: Int
+        var pixels: Data
         switch InventoryScanner.signature(data) {
         case "DPNG":
-            raster = try blurredStraightDPNGCandidate(data, horizontal: blur.horizontal, vertical: blur.vertical)
+            let decoded = try straightDPNGBytes(data)
+            width = decoded.width
+            height = decoded.height
+            pixels = decoded.bgra
+            sourceFormat = "DPNG"
         case "JPEG":
-            // The audited filter dispatch receives a decoded bitmap. A JPEG
-            // produces opaque BGRA through ImageIO and Core Graphics here.
             let image = try decodeStandard(data, identifier: "public.jpeg",
                                            maximumDimension: 4_096, maximumPixels: 4_194_304)
-            let width = image.width, height = image.height
+            width = image.width
+            height = image.height
             let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
             guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                 bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo),
-                  let bytes = context.data else {
+                let bytes = context.data else {
                 throw ResourceError.rejected("saved_blur_jpeg_bitmap_allocation")
             }
             context.setBlendMode(.copy)
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            raster = try blurredRasterCandidate(Data(bytes: bytes, count: width * height * 4),
-                                                width: width, height: height, horizontal: blur.horizontal,
-                                                vertical: blur.vertical, sourceFormat: "JPEG")
+            pixels = Data(bytes: bytes, count: width * height * 4)
+            sourceFormat = "JPEG"
         default:
             throw ResourceError.rejected("saved_blur_source_format_unsupported")
         }
-        return (raster, blur.horizontal, blur.vertical)
+
+        var containsBlur = false
+        for operation in operations {
+            let fields = operation.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            guard let kind = fields.first else {
+                throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
+            }
+            switch kind {
+            case "blur":
+                guard fields.count == 3,
+                      let horizontal = Int(fields[1]), let vertical = Int(fields[2]),
+                      (0...128).contains(horizontal), (0...128).contains(vertical) else {
+                    throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
+                }
+                pixels = try BlurFilterCandidate.apply(pixels, width: width, height: height,
+                                                       horizontal: horizontal, vertical: vertical)
+                containsBlur = true
+            case "chroma":
+                guard fields.count == 2, fields[1] == "-100" else {
+                    throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
+                }
+                pixels = try ChromaFilterCandidate.desaturate(pixels, width: width, height: height)
+            case "colorfill":
+                guard fields.count == 3, fields[1].hasPrefix("$"), fields[1].count == 9,
+                      let color = UInt32(fields[1].dropFirst(), radix: 16), fields[2] == "2" else {
+                    throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
+                }
+                pixels = try ChromaFilterCandidate.screenFill(pixels, width: width, height: height, color: color)
+            default:
+                throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
+            }
+        }
+        let candidateFormat: String
+        if containsBlur {
+            candidateFormat = operations.count == 1 ? "BlurCandidate" : "BlurFilterChainCandidate"
+        } else {
+            candidateFormat = "ImageFilterChainCandidate"
+        }
+        return try rasterCandidate(pixels, width: width, height: height, sourceFormat: sourceFormat,
+                                   candidateFormat: candidateFormat)
+    }
+
+    package static func savedBlurRaster(_ data: Data, source: ScriptLocation, descriptor: String)
+        throws -> (raster: Self, horizontal: Int, vertical: Int) {
+        let raster = try savedImageFilterRaster(data, source: source, descriptor: descriptor)
+        let blur = BlurFilterCandidate.parameters(descriptor)
+        return (raster, blur?.horizontal ?? 0, blur?.vertical ?? 0)
     }
 
     /// Return an opaque PNG in the scene canvas's top-down BGRA lane order without drawing through a color-managed context.
@@ -637,6 +457,8 @@ public struct ResourceImage: Sendable {
             opacity: opacity, flipX: flipX, flipY: flipY, interpolation: interpolation, canvas: &canvas)
     }
 
+    /// Some compositors only need the canvas mutation, others also inspect coverage.
+    @discardableResult
     package func drawRasterPreview(bounds: CGRect, opacity: UInt8,
                                    flipX: Bool = false, flipY: Bool = false,
                                    interpolation: CGInterpolationQuality = .none, canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {

@@ -528,6 +528,7 @@ private actor PlayerSession {
     private var streamPositionsForSave: [Int32: Int32] = [:]
     private var streamPansForSave: [Int32: ScriptMachine.SavedStreamPanSample] = [:]
     private var streamVolumesForSave: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:]
+    private var streamCurrentVolumesForSave: [Int32: Int32] = [:]
     private var streamRepeatsForSave: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:]
     private let saveDirectory: SafeDirectory?
     private var saveWriteWarning: String?
@@ -988,6 +989,7 @@ private actor PlayerSession {
     func run(input: Input? = nil, streamPositions: [Int32: Int32] = [:],
              streamPans: [Int32: ScriptMachine.SavedStreamPanSample] = [:],
              streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:],
+             streamCurrentVolumes: [Int32: Int32] = [:],
              streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:],
              presentTimedFrame: @MainActor @Sendable (PlayerState) -> Void,
              captureScene: @MainActor @Sendable (PlayerState, Int32) throws -> Data,
@@ -995,6 +997,7 @@ private actor PlayerSession {
         streamPositionsForSave = streamPositions
         streamPansForSave = streamPans
         streamVolumesForSave = streamVolumes
+        streamCurrentVolumesForSave = streamCurrentVolumes
         streamRepeatsForSave = streamRepeats
         machine.beginCallDepthProbe()
         switch input {
@@ -3528,11 +3531,13 @@ private actor PlayerSession {
     func startSystemLoadTask(streamPositions: [Int32: Int32],
                              streamPans: [Int32: ScriptMachine.SavedStreamPanSample],
                              streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample],
+                             streamCurrentVolumes: [Int32: Int32],
                              streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]) throws -> SystemLoadStatus {
         guard systemLoadTask == nil else { throw ResourceError.rejected("system_load_task_already_started") }
         streamPositionsForSave = streamPositions
         streamPansForSave = streamPans
         streamVolumesForSave = streamVolumes
+        streamCurrentVolumesForSave = streamCurrentVolumes
         streamRepeatsForSave = streamRepeats
         systemCaptures.removeAll()
         systemCaptureThumbnail = nil
@@ -3581,6 +3586,7 @@ private actor PlayerSession {
             try machine.runSystemLoadTask(&task, streamPositions: streamPositionsForSave,
                                           streamPans: streamPansForSave,
                                           streamVolumes: streamVolumesForSave,
+                                          streamCurrentVolumes: streamCurrentVolumesForSave,
                                           streamRepeats: streamRepeatsForSave,
                                           thumbnail: systemCaptureThumbnail)
         } catch {
@@ -3791,6 +3797,7 @@ private actor PlayerSession {
         let streamPositions: [Int32: Int32]
         let streamPans: [Int32: ScriptMachine.SavedStreamPanSample]
         let streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample]
+        let streamCurrentVolumes: [Int32: Int32]
         let streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]
     }
 
@@ -3819,7 +3826,9 @@ private actor PlayerSession {
                 sample = try capture.get()
             }
             try machine.publishPrimarySave(streamPositions: sample.streamPositions, streamPans: sample.streamPans,
-                                           streamVolumes: sample.streamVolumes, streamRepeats: sample.streamRepeats,
+                                           streamVolumes: sample.streamVolumes,
+                                           streamCurrentVolumes: sample.streamCurrentVolumes,
+                                           streamRepeats: sample.streamRepeats,
                                            thumbnail: sample.thumbnail)
         } catch {
             try machine.failPrimarySave(error)
@@ -6156,7 +6165,8 @@ struct PlayerWindow: View {
     private func sampledLiveStreamCheckpoint(in session: PlayerSession, identity: UUID,
                                              includingDirect: Bool = false, captureRepeats: Bool = true,
                                              retryBudget: Duration = .milliseconds(50)) async throws
-        -> (positions: [Int32: Int32], repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]) {
+        -> (positions: [Int32: Int32], currentVolumes: [Int32: Int32],
+            repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]) {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: retryBudget)
         var attempts = 0
@@ -6167,12 +6177,18 @@ struct PlayerWindow: View {
                     throw ResourceError.rejected("player_stream_sample_identity_mismatch")
                 }
                 var positions: [Int32: Int32] = [:]
+                var currentVolumes: [Int32: Int32] = [:]
                 var repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:]
                 for (handle, playback) in streams {
                     guard let index = ScriptMachine.streamSaveChannelIndex(handle) else { continue }
                     guard let player = audio[handle] else {
                         throw ResourceError.rejected("player_stream_sample_channel_unavailable")
                     }
+                    let normalizedVolume = Double(player.volume)
+                    guard normalizedVolume.isFinite, (0...1).contains(normalizedVolume) else {
+                        throw ResourceError.rejected("player_stream_sample_outside_profile")
+                    }
+                    currentVolumes[index] = Int32((normalizedVolume * 256).rounded(.toNearestOrEven))
                     if captureRepeats, let counter = audioCompletions[handle]?.repeats, counter.configuredRepeats > 0 {
                         guard let step = playback.step, let checkpoint = counter.checkpoint(player),
                               let sample = ScriptMachine.SavedFiniteRepeatSample(playbackStep: step,
@@ -6189,7 +6205,7 @@ struct PlayerWindow: View {
                 if attempts > 0, launch != nil {
                     FileHandle.standardError.write(Data("player_save_stream_samples_retried=\(attempts) live=\(positions.count)\n".utf8))
                 }
-                return (positions, repeats)
+                return (positions, currentVolumes, repeats)
             } catch ResourceError.rejected(let reason) where ["player_stream_sample_identity_mismatch",
                 "player_stream_sample_channel_unavailable", "player_stream_sample_outside_profile"].contains(reason) {
                 guard clock.now < deadline else { throw ResourceError.rejected(reason) }
@@ -6222,6 +6238,18 @@ struct PlayerWindow: View {
             samples[index] = .init(playbackStep: step, controlToken: fade.change.token,
                 normalizedPan: player.pan, delay: fade.change.delay,
                 elapsedMilliseconds: fade.issuedAt.duration(to: now) / .milliseconds(1), started: fade.delayedControlStarted)
+        }
+        return samples
+    }
+
+    private func sampledCurrentStreamVolumesForSave() -> [Int32: Int32] {
+        var samples: [Int32: Int32] = [:]
+        for (channel, player) in audio {
+            guard let index = ScriptMachine.streamSaveChannelIndex(channel), player.isPlaying,
+                  audioSources[channel] != nil, audioPlaybackSteps[channel] != nil else { continue }
+            let normalizedVolume = Double(player.volume)
+            guard normalizedVolume.isFinite, (0...1).contains(normalizedVolume) else { continue }
+            samples[index] = Int32((normalizedVolume * 256).rounded(.toNearestOrEven))
         }
         return samples
     }
@@ -6321,12 +6349,15 @@ struct PlayerWindow: View {
         func run(input: PlayerSession.Input? = nil, streamPositions: [Int32: Int32] = [:],
                  streamPans: [Int32: ScriptMachine.SavedStreamPanSample] = [:],
                  streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:],
+                 streamCurrentVolumes: [Int32: Int32]? = nil,
                  streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:]) async throws -> PlayerState {
             defer {
                 if self.session === session { acceptsTimedWindowControl = false }
             }
             return try await session.run(input: input, streamPositions: streamPositions, streamPans: streamPans,
-                streamVolumes: streamVolumes, streamRepeats: streamRepeats,
+                streamVolumes: streamVolumes,
+                streamCurrentVolumes: streamCurrentVolumes ?? sampledCurrentStreamVolumesForSave(),
+                streamRepeats: streamRepeats,
                 presentTimedFrame: presentTimedFrame, captureScene: captureCheckpointScene, exchangeStreams: exchangeStreams)
         }
         while true {
@@ -6541,6 +6572,7 @@ struct PlayerWindow: View {
                 await session.recordMacExceptionBackupSample(identity: next.playbackIdentity, steps: next.status.steps,
                     sample: .init(thumbnail: Data(), streamPositions: streams.positions,
                                   streamPans: sampledStreamPansForSave(), streamVolumes: sampledStreamVolumesForSave(),
+                                  streamCurrentVolumes: streams.currentVolumes,
                                   streamRepeats: streams.repeats))
             }
             if launch?.checkMacExceptionBackup == true, !macExceptionBackupProbeTriggered,
@@ -6641,6 +6673,7 @@ struct PlayerWindow: View {
                     }
                     capture = .success(.init(thumbnail: thumbnail, streamPositions: streams.positions,
                                              streamPans: sampledStreamPansForSave(), streamVolumes: sampledStreamVolumesForSave(),
+                                             streamCurrentVolumes: streams.currentVolumes,
                                              streamRepeats: streams.repeats))
                 } catch is CancellationError {
                     throw CancellationError()
@@ -6718,13 +6751,18 @@ struct PlayerWindow: View {
                 }
                 do {
                     let saveTask = ["@@!save", "@@!quicksave"].contains(task.entryLabel.lowercased())
+                    let liveCheckpoint = saveTask
+                        ? try? await sampledLiveStreamCheckpoint(in: session, identity: next.playbackIdentity)
+                        : nil
                     let positions = saveTask
-                        ? ((try? await sampledLiveStreamPositions(in: session, identity: next.playbackIdentity)) ?? [:])
+                        ? (liveCheckpoint?.positions ?? [:])
                         : ((try? sampledStreamPositions(for: Set(audio.keys))) ?? [:])
+                    let currentVolumes = liveCheckpoint?.currentVolumes ?? sampledCurrentStreamVolumesForSave()
                     try Task.checkCancellation()
                     var status = try await session.startSystemLoadTask(
                         streamPositions: positions,
                         streamPans: sampledStreamPansForSave(), streamVolumes: sampledStreamVolumesForSave(),
+                        streamCurrentVolumes: currentVolumes,
                         streamRepeats: sampledStreamRepeatsForSave())
                     if let priority = status.capturePriority {
                         let capturedState = try await saveCaptureScene(next, through: priority, holdCutin: true)

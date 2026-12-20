@@ -30,8 +30,9 @@ public enum ScriptMovieHeader {
         return (numerator, denominator)
     }
 
-    /// A bounded loop period for complete, single-stream Theora 3.2.1.
-    /// Count frame packets and cross-check their page granules (Theora I, A.2).
+    /// A bounded loop period for a complete Theora 3.2.1 stream, optionally
+    /// multiplexed with one Vorbis stream. Count video packets and cross-check
+    /// their page granules (Theora I, A.2); reject other Ogg layouts.
     public static func standaloneTheoraDuration(_ data: Data) throws -> Int32 {
         let failure = ResourceError.rejected("standalone_theora_timing_outside_profile")
         guard data.count <= 16 * 1024 * 1024 else { throw failure }
@@ -48,50 +49,76 @@ public enum ScriptMovieHeader {
         let shift = Int(data[identification + 40] & 3) * 8 + Int(data[identification + 41] >> 5)
         let mask = (UInt64(1) << shift) - 1
         return try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            let serial = bytes.loadUnaligned(fromByteOffset: 14, as: UInt32.self)
+            let videoSerial = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 14, as: UInt32.self))
             var offset = 0
-            var sequence: UInt32 = 0
-            var packets = 0
-            var continued = false
-            var ended = false
+            var pageCount = 0
+            var nextSequence: [UInt32: UInt32] = [:]
+            var continuedBySerial: [UInt32: Bool] = [:]
+            var endedSerials: Set<UInt32> = []
+            var vorbisSerial: UInt32?
+            var videoPackets = 0
             while offset < bytes.count {
-                guard bytes.count - offset >= 27, sequence < 4096,
-                      bytes[offset..<offset+4].elementsEqual([79, 103, 103, 83]), bytes[offset+4] == 0,
-                      bytes.loadUnaligned(fromByteOffset: offset+14, as: UInt32.self) == serial,
-                      UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+18, as: UInt32.self)) == sequence else {
+                guard pageCount < 8_192, bytes.count - offset >= 27,
+                      bytes[offset..<offset+4].elementsEqual([79, 103, 103, 83]), bytes[offset+4] == 0 else {
                     throw failure
                 }
                 let flags = bytes[offset+5]
                 let count = Int(bytes[offset+26])
+                let serial = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+14, as: UInt32.self))
+                let sequence = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+18, as: UInt32.self))
+                let expectedSequence = nextSequence[serial, default: 0]
                 let table = offset + 27
-                guard !ended, flags & ~7 == 0, (flags & 1 != 0) == continued,
-                      (flags & 2 != 0) == (sequence == 0), count > 0, count <= bytes.count - table else {
+                guard sequence < 4096, sequence == expectedSequence, !endedSerials.contains(serial),
+                      flags & ~7 == 0, (flags & 2 != 0) == (sequence == 0),
+                      (flags & 1 != 0) == continuedBySerial[serial, default: false],
+                      count > 0, count <= bytes.count - table else {
                     throw failure
                 }
                 let sizes = bytes[table..<table+count]
                 let bodyLength = sizes.reduce(0) { $0 + Int($1) }
                 let body = table + count
-                guard bodyLength <= bytes.count - body,
-                      sequence != 0 || (count == 1 && bodyLength == 42) else { throw failure }
-                let completed = sizes.reduce(0) { $0 + ($1 < 255 ? 1 : 0) }
-                packets += completed
-                continued = bytes[body - 1] == 255
-                let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+6, as: UInt64.self))
-                guard packets <= 303 else { throw failure }
-                if completed == 0 {
-                    guard granule == UInt64.max else { throw failure }
-                } else if packets <= 3 {
-                    guard granule == 0 else { throw failure }
+                guard bodyLength <= bytes.count - body else { throw failure }
+                if serial == videoSerial {
+                    guard sequence != 0 || (count == 1 && bodyLength == 42) else { throw failure }
+                    let completed = sizes.reduce(0) { $0 + ($1 < 255 ? 1 : 0) }
+                    videoPackets += completed
+                    guard videoPackets <= 303 else { throw failure }
+                    let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+6, as: UInt64.self))
+                    if completed == 0 {
+                        guard granule == UInt64.max else { throw failure }
+                    } else if videoPackets <= 3 {
+                        guard granule == 0 else { throw failure }
+                    } else {
+                        guard granule != UInt64.max, granule >> shift > 0,
+                              (granule >> shift) + (granule & mask) == UInt64(videoPackets - 3) else { throw failure }
+                    }
                 } else {
-                    guard granule != UInt64.max, granule >> shift > 0,
-                          (granule >> shift) + (granule & mask) == UInt64(packets - 3) else { throw failure }
+                    guard vorbisSerial == nil || vorbisSerial == serial else { throw failure }
+                    if vorbisSerial == nil {
+                        let vorbisID = [UInt8(0x01)] + Array("vorbis".utf8)
+                        guard sequence == 0, flags & 2 != 0,
+                              let firstPacketLength = sizes.first, firstPacketLength >= 30,
+                              bodyLength >= 30, bytes[body..<body+vorbisID.count].elementsEqual(vorbisID) else {
+                            throw failure
+                        }
+                        vorbisSerial = serial
+                    }
                 }
-                ended = flags & 4 != 0
+                let continued = sizes.last == 255
+                if flags & 4 != 0 {
+                    guard !continued else { throw failure }
+                    endedSerials.insert(serial)
+                }
+                continuedBySerial[serial] = continued
+                nextSequence[serial] = sequence + 1
                 offset = body + bodyLength
-                sequence += 1
+                pageCount += 1
             }
-            let frames = packets - 3
-            guard ended, !continued, (30...300).contains(frames), frames % 3 == 0 else { throw failure }
+            let streamsEnded = endedSerials.contains(videoSerial) && continuedBySerial[videoSerial] != true &&
+                (vorbisSerial.map { endedSerials.contains($0) && continuedBySerial[$0] != true } ?? true)
+            guard streamsEnded, nextSequence.count == (vorbisSerial == nil ? 1 : 2) else { throw failure }
+            let frames = videoPackets - 3
+            guard (30...300).contains(frames), frames % 3 == 0 else { throw failure }
             return Int32(frames * 1000 / 30)
         }
     }
