@@ -34,13 +34,13 @@ struct ScriptForPlan: Sendable {
     private func evaluate(_ expression: ScriptExpression, storage: inout ScriptStorage) throws -> ScriptValue {
         var working = storage
         let value = try expression.evaluate(read: { try working.read($0) },write: { try working.write($0,$1) },
-            readIndexed: { try working.readIndexed($0,$1) },writeIndexed: { try working.writeIndexed($0,$1,$2) })
+            readArray: { try working.readIndexed($0,$1) },writeArray: { try working.writeIndexed($0,$1,$2) })
         storage = working; return value
     }
     private func test(_ storage: ScriptStorage) throws -> Bool {
         let value = try condition.evaluate(read: { try storage.read($0) },write: { _,_ in
             throw ResourceError.rejected("mutating_for_condition_outside_profile")
-        },readIndexed: { try storage.readIndexed($0,$1) })
+        },readArray: { try storage.readIndexed($0,$1) })
         guard let integer = value.integer else { throw ResourceError.rejected("for_condition_requires_integer") }
         return integer == 1
     }

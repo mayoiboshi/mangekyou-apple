@@ -517,7 +517,7 @@ public struct ScriptRepository: Sendable {
         return ResourceError.rejected("\(operation):bad_file_descriptor")
     }
 
-    public mutating func readResource(_ logical: String, byteLimit: Int = 64 * 1024 * 1024) throws -> (ScriptModuleReference, Data) {
+    public mutating func readResource(_ logical: String, byteLimit: Int = SafeDirectory.maximumMovieResourceBytes) throws -> (ScriptModuleReference, Data) {
         let entry: ScriptModuleReference
         do {
             entry = try resolveResource(logical)
@@ -535,8 +535,7 @@ public struct ScriptRepository: Sendable {
         if foldedPath.hasSuffix(".b") {
             resourceLimit = 32 * 1024 * 1024
         } else if foldedPath.hasSuffix(".ogv") {
-            // The fifth title's bounded movie path permits one OGV up to 128 MiB.
-            resourceLimit = 64 * 1024 * 1024
+            resourceLimit = SafeDirectory.maximumMovieResourceBytes
         } else {
             resourceLimit = 16 * 1024 * 1024
         }
@@ -548,7 +547,11 @@ public struct ScriptRepository: Sendable {
         let data: Data
         do {
             data = try localResource(entry) {
-                try directory.read(entry.sourceFile, limit: min(byteLimit, resourceLimit))
+                let limit = min(byteLimit, resourceLimit)
+                if foldedPath.hasSuffix(".ogv") {
+                    return try directory.readMovie(entry.sourceFile, limit: limit)
+                }
+                return try directory.read(entry.sourceFile, limit: limit)
             }
         } catch ResourceError.missingLocalResource(_, _) {
             guard let loadPinnedResourceData,

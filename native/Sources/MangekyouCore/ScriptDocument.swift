@@ -103,7 +103,13 @@ public struct ScriptDocument: Sendable {
                 var command: String?, identifier: String?, fields: [ScriptField] = []
                 if kind == .command || kind == .lineTag {
                     let pieces = try Self.split(source, a+1..<b, grouping: kind == .command, line: line)
-                    command = pieces.first?.value; fields = Array(pieces.dropFirst())
+                    command = pieces.first?.value
+                    if kind == .lineTag {
+                        // Snow's AVG headers pad caret directives with tabs. The
+                        // registered replacement key is the unpadded directive name.
+                        command = command?.trimmingCharacters(in: .whitespaces)
+                    }
+                    fields = Array(pieces.dropFirst())
                 } else if kind == .include || kind == .label || kind == .sound {
                     let identifierStart = a + (kind == .include ? 3 : kind == .label ? 2 : 1)
                     var identifierEnd = b

@@ -54,6 +54,21 @@ struct ScriptStringList: Sendable {
         generatedBytes += max(0, text.utf8.count - rawLines[position].utf8.count)
         rawLines[position] = text
         lineLocations[position] = location
+        rebuildEntries()
+    }
+
+    mutating func swapLines(_ first: Int32, _ second: Int32) throws {
+        let a = Int(first), b = Int(second)
+        guard rawLines.indices.contains(a), rawLines.indices.contains(b) else {
+            throw ResourceError.rejected("list_line_index_out_of_range")
+        }
+        guard a != b else { return }
+        rawLines.swapAt(a, b)
+        lineLocations.swapAt(a, b)
+        rebuildEntries()
+    }
+
+    private mutating func rebuildEntries() {
         entries = zip(rawLines, lineLocations).compactMap { line, source in
             guard let equal = line.firstIndex(of: "=") else { return nil }
             return (String(line[..<equal]), String(line[line.index(after: equal)...]), source)

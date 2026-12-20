@@ -25,6 +25,22 @@ final class ResourceTests: XCTestCase {
         XCTAssertNil(BlurFilterCandidate.parameters("blur,-1,10"))
         XCTAssertNil(BlurFilterCandidate.parameters("blur,129,10"))
         XCTAssertNil(BlurFilterCandidate.parameters("other,10,10"))
+        XCTAssertNil(BlurFilterCandidate.parameters("blur,10,10\\"))
+        let snowChain = BlurFilterCandidate.parsedParameters("blur,10,10\\",
+            allowSingleTerminalChainSeparator: true)
+        XCTAssertEqual(snowChain?.horizontal, 10)
+        XCTAssertEqual(snowChain?.vertical, 10)
+        XCTAssertEqual(snowChain?.terminalChainSeparatorRemoved, true)
+        XCTAssertEqual(BlurFilterCandidate.parsedParameters("blur,10,10",
+            allowSingleTerminalChainSeparator: true)?.terminalChainSeparatorRemoved, false)
+        XCTAssertNil(BlurFilterCandidate.parsedParameters("blur,10,10\\blur,10,10\\",
+            allowSingleTerminalChainSeparator: true))
+        XCTAssertNil(BlurFilterCandidate.parsedParameters("blur,10,10\\\\",
+            allowSingleTerminalChainSeparator: true))
+        XCTAssertNil(BlurFilterCandidate.parsedParameters("other,10,10\\",
+            allowSingleTerminalChainSeparator: true))
+        XCTAssertNil(BlurFilterCandidate.parsedParameters("blur,129,10\\",
+            allowSingleTerminalChainSeparator: true))
         let input = Data([UInt8(0), 90, 180, 255].flatMap { [$0, $0, $0, 255] })
         let output = try BlurFilterCandidate.apply(input, width: 2, height: 2, horizontal: 2, vertical: 2)
         XCTAssertEqual(Array(output), [116,116,116,255, 125,125,125,255,
@@ -68,6 +84,69 @@ final class ResourceTests: XCTestCase {
         XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: held.times[0])), 17.5)
         XCTAssertNil(recipe.advanceSavedLayerClockCandidate(location,
             selectedMember: 1, layerTimes: times, auxiliary: auxiliary, delta: 10))
+    }
+
+    func testSnowWindowLiveLayerClockCandidateRequiresMatchingLiteralClockAndDrawTracks() throws {
+        let digest = "19eacc32755b0f71334e17fac78e5bcf261e022e6f6031a4042c85618686d463"
+        func key(_ time: Int, _ type: Int, _ offset: Int, _ texture: Int? = nil) -> [String: Any] {
+            var value: [String: Any] = ["time": time, "type": type, "offset": offset]
+            if let texture { value["texture_numbers"] = [texture] }
+            if type == 4 {
+                value["source_areas"] = [[0, 0, 0, 0]]
+                value["blend"] = 0; value["sampling"] = 0
+                value["literal_opacity_input"] = 255
+            }
+            return value
+        }
+        let draw = [
+            [key(0,0,386), key(250,0,846), key(1500,0,1306), key(2500,0,1766)],
+            [key(0,4,2264,0), key(1500,0,2724), key(2500,0,3184), key(3500,0,3644)],
+            [key(0,4,4146,1), key(1500,0,4606), key(2500,0,5066), key(3500,0,5526)],
+        ]
+        let clockTracks = [
+            [["time":0,"time_control_inputs":[0,0,0,0]], ["time":250,"time_control_inputs":[0,0,0,0]],
+             ["time":1500,"time_control_inputs":[1,1,0,0]], ["time":2500,"time_control_inputs":[0,0,0,0]]],
+            [["time":0,"time_control_inputs":[0,0,0,0]], ["time":1500,"time_control_inputs":[1,0,0,0]],
+             ["time":2500,"time_control_inputs":[0,0,0,0]], ["time":3500,"time_control_inputs":[0,0,0,0]]],
+            [["time":0,"time_control_inputs":[0,0,0,0]], ["time":1500,"time_control_inputs":[1,0,0,0]],
+             ["time":2500,"time_control_inputs":[0,0,0,0]], ["time":3500,"time_control_inputs":[0,0,0,0]]],
+        ]
+        func recipe(_ alterControl: Bool = false) throws -> ScriptImageRecipe {
+            var clocks = clockTracks
+            if alterControl { clocks[1][1] = ["time":1500,"time_control_inputs":[8,1,255,0]] }
+            let rows: [[String: Any]] = [
+                ["container_sha256":digest,"offset":0,"length":84344,"sha256":digest,
+                 "motion_timelines":["0":draw],"motion_clock_timelines":["0":clocks],
+                 "motion_layer_flags":["0":[1,1,1]]],
+                ["container_sha256":digest,"offset":1185,"length":82499,
+                 "sha256":"dae159d3d9a5d814a7c1d11b7b217f5c53243fc56ac27d54a78a595a308a8834",
+                 "name":"*MesAlpha.png","format":"PNG","width":1920,"height":199,
+                 "image_slot":0,"image_anchor_words":[0,0,0],"message_alpha_slots":[0]],
+                ["container_sha256":digest,"offset":83828,"length":470,
+                 "sha256":"3c57ab5bb02f68205352b69510a9706e218a430a40fffc4204aa1a2fca52bb0f",
+                 "name":"*MesSurface.png","format":"PNG","width":300,"height":50,
+                 "image_slot":1,"image_anchor_words":[0,0,0]],
+            ]
+            return try JSONDecoder().decode(ScriptImageRecipe.self,
+                from: JSONSerialization.data(withJSONObject: rows))
+        }
+        let imageRecipe = try recipe()
+        XCTAssertTrue(imageRecipe.hasSnowWindowCameraFilterProfile)
+        let location = ScriptModuleReference(logicalPath: "windowframe_window.b",
+            sourceFile: "data8.pack/avg/window/windowframe_window.b", sourceSHA256: digest)
+            .wholeFileLocation(byteLength: 84_344)
+        var times = [Int32](repeating: 0, count: 256)
+        var auxiliary = [Int32](repeating: 0, count: 256)
+        for _ in 0..<30 {
+            let next = try XCTUnwrap(imageRecipe.advanceSavedLayerClockCandidate(
+                location, selectedMember: 0, layerTimes: times, auxiliary: auxiliary, delta: 250))
+            times = next.times; auxiliary = next.auxiliary
+        }
+        let keys = try XCTUnwrap(imageRecipe.snowWindowFrameLiveLayerClockKeysCandidate(
+            location, selectedMember: 0, layerTimes: times, auxiliary: auxiliary))
+        XCTAssertEqual(keys.filter { $0.type == 4 }.map(\.offset), [2264, 4146])
+        XCTAssertNil(try recipe(true).snowWindowFrameLiveLayerClockKeysCandidate(
+            location, selectedMember: 0, layerTimes: times, auxiliary: auxiliary))
     }
 
     func testPitchShiftCandidateKeepsSpectralStateAcrossBlocks() throws {
@@ -1065,9 +1144,17 @@ final class ResourceTests: XCTestCase {
         let location = source(sha256: jpeg.sha256Hex)
         let original = try rgba(ResourceImage.decode(jpeg).image)
         let unchanged = try ResourceImage.savedBlurRaster(jpeg, source: location, descriptor: "blur,0,0").raster
-        let filtered = try ResourceImage.savedBlurRaster(jpeg, source: location, descriptor: "blur,0,4").raster
+        let filteredResult = try ResourceImage.savedBlurRaster(jpeg, source: location, descriptor: "blur,0,4")
+        let filtered = filteredResult.raster
+        XCTAssertThrowsError(try ResourceImage.savedBlurRaster(jpeg, source: location, descriptor: "blur,0,4\\"))
+        let researchTerminated = try ResourceImage.savedBlurRaster(jpeg, source: location,
+            descriptor: "blur,0,4\\", allowSingleTerminalChainSeparatorCandidate: true)
         let result = try rgba(filtered.image)
         XCTAssertEqual(filtered.format, "JPEGBlurCandidate")
+        XCTAssertTrue(researchTerminated.terminalChainSeparatorRemoved)
+        XCTAssertEqual(researchTerminated.horizontal, filteredResult.horizontal)
+        XCTAssertEqual(researchTerminated.vertical, filteredResult.vertical)
+        XCTAssertEqual(try rgba(researchTerminated.raster.image), result)
         XCTAssertEqual(try rgba(unchanged.image), original)
         XCTAssertNotEqual(result, original)
         XCTAssertTrue(stride(from: 3, to: result.count, by: 4).allSatisfy { result[$0] == 255 })
@@ -1126,6 +1213,25 @@ final class ResourceTests: XCTestCase {
             boundTextures: [0: asymmetric], origin: .zero, canvas: &samplingCanvas))
         XCTAssertTrue(try sampling2Recipe.drawFullTexturePreview(sampling2Key, container: container,
             boundTextures: [0: asymmetric], origin: .zero, sampling2CandidateSlot: 0, canvas: &samplingCanvas))
+
+        var boundPoint = Array(repeating: Array(repeating: black, count: 5), count: 4)
+        var boundLinear = boundPoint
+        XCTAssertTrue(try recipe.drawFullTexturePreview(key, container: container,
+            boundTextures: [0: asymmetric], origin: .zero, hostScale: SIMD2(1.5, 1.5), canvas: &boundPoint))
+        XCTAssertTrue(try recipe.drawFullTexturePreview(key, container: container,
+            boundTextures: [0: asymmetric], origin: .zero, hostScale: SIMD2(1.5, 1.5),
+            projectionSampling: 2, canvas: &boundLinear))
+        XCTAssertNotEqual(boundPoint, boundLinear)
+
+        var oneToOnePoint = Array(repeating: Array(repeating: black, count: 3), count: 2)
+        var oneToOneLinear = oneToOnePoint
+        XCTAssertTrue(try recipe.drawFullTexturePreview(key, container: container,
+            boundTextures: [0: asymmetric], origin: .zero, canvas: &oneToOnePoint))
+        XCTAssertTrue(try recipe.drawFullTexturePreview(key, container: container,
+            boundTextures: [0: asymmetric], origin: .zero, projectionSampling: 2,
+            canvas: &oneToOneLinear))
+        XCTAssertEqual(oneToOnePoint, oneToOneLinear)
+
         var upright = Array(repeating: Array(repeating: black, count: 3), count: 2)
         try recipe.drawFullTexturePreview(key, container: container, boundTextures: [0: asymmetric],
                                           origin: .zero, canvas: &upright)

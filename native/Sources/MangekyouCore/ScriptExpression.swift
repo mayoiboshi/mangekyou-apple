@@ -13,12 +13,20 @@ enum ScriptTextLimits {
     static let maximumValueBytes = 32 * 1024
 }
 
+enum ScriptArrayIndex {
+    static let maximumRank = 4
+
+    case single(Int32)
+    case coordinates([Int32])
+}
+
 /// Experimental expression model with explicit indexed storage. No host eval, object coercions or update operators.
 public indirect enum ScriptExpression: Sendable {
     case literal(String)
     case string(String)
     case name(String)
     case indexed(String, ScriptExpression)
+    case rankedIndex(String, [ScriptExpression])
     case unary(String, ScriptExpression)
     case binary(String, ScriptExpression, ScriptExpression)
 
@@ -79,11 +87,13 @@ public indirect enum ScriptExpression: Sendable {
             guard root else { throw ResourceError.rejected("nested_assignment_or_non_scalar_target") }
             switch target {
             case .name: break
-            case .indexed(_, let index): try index.validate(root: false, depth: depth+1)
+            case .indexed, .rankedIndex: try target.validate(root: false, depth: depth)
             default: throw ResourceError.rejected("nested_assignment_or_non_scalar_target")
             }
             try value.validate(root: false, depth: depth+1)
         case .indexed(_, let index): try index.validate(root: false, depth: depth+1)
+        case .rankedIndex(_, let coordinates):
+            for coordinate in coordinates { try coordinate.validate(root: false, depth: depth+1) }
         case .binary(_, let a, let b): try a.validate(root: false, depth: depth+1); try b.validate(root: false, depth: depth+1)
         case .unary(_, let a): try a.validate(root: false, depth: depth+1)
         default: break
@@ -93,26 +103,54 @@ public indirect enum ScriptExpression: Sendable {
     public func evaluate(read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
                          readIndexed: ((String, Int32) throws -> ScriptValue)? = nil,
                          writeIndexed: ((String, Int32, ScriptValue) throws -> Void)? = nil) throws -> ScriptValue {
+        try evaluate(read: read, write: write, readArray: readIndexed.map { handler in
+            { name, index in
+                guard case .single(let scalar) = index else { throw ResourceError.rejected("ranked_indexed_storage_required") }
+                return try handler(name, scalar)
+            }
+        }, writeArray: writeIndexed.map { handler in
+            { name, index, value in
+                guard case .single(let scalar) = index else { throw ResourceError.rejected("ranked_indexed_storage_required") }
+                try handler(name, scalar, value)
+            }
+        })
+    }
+
+    static func indexInteger(_ value: ScriptValue) throws -> Int32 {
+        switch value {
+        case .integer(let index): return index
+        case .string(let text):
+            if let index = integerTextCache(text) { return index }
+        case .object: break
+        }
+        throw ResourceError.rejected("index_requires_integer")
+    }
+
+    static func evaluateCoordinates(_ coordinates: [ScriptExpression],
+                                    evaluate: (ScriptExpression) throws -> Int32) rethrows -> [Int32] {
+        // The guest evaluates comma-separated indices from right to left.
+        Array(try coordinates.reversed().map(evaluate).reversed())
+    }
+
+    func evaluate(read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
+                  readArray: ((String, ScriptArrayIndex) throws -> ScriptValue)?,
+                  writeArray: ((String, ScriptArrayIndex, ScriptValue) throws -> Void)? = nil) throws -> ScriptValue {
         func evaluateChild(_ expression: ScriptExpression) throws -> ScriptValue {
-            try expression.evaluate(read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
+            try expression.evaluate(read: read, write: write, readArray: readArray, writeArray: writeArray)
         }
         func indexValue(_ expression: ScriptExpression) throws -> Int32 {
-            let value = try evaluateChild(expression)
-            switch value {
-            case .integer(let index): return index
-            case .string(let text):
-                if let index = Self.integerTextCache(text) { return index }
-            case .object: break
-            }
-            throw ResourceError.rejected("index_requires_integer")
+            try Self.indexInteger(evaluateChild(expression))
         }
         switch self {
         case .literal(let raw): return .integer(try Self.integerLiteral(raw))
         case .string(let value): return .string(value)
         case .name(let name): return try read(name)
         case .indexed(let name, let index):
-            guard let readIndexed else { throw ResourceError.rejected("indexed_storage_required") }
-            return try readIndexed(name,indexValue(index))
+            guard let readArray else { throw ResourceError.rejected("indexed_storage_required") }
+            return try readArray(name, .single(indexValue(index)))
+        case .rankedIndex(let name, let coordinates):
+            guard let readArray else { throw ResourceError.rejected("ranked_indexed_storage_required") }
+            return try readArray(name, .coordinates(Self.evaluateCoordinates(coordinates, evaluate: indexValue)))
         case .unary(let op, let child):
             // The helper accepts the signed decimal boundary; parsing the positive child alone would reject it.
             if op == "-", case .literal(let raw) = child, raw == "2147483648" { return .integer(.min) }
@@ -125,8 +163,11 @@ public indirect enum ScriptExpression: Sendable {
             switch left {
             case .name(let target): try write(target, value)
             case .indexed(let target, let index):
-                guard let writeIndexed else { throw ResourceError.rejected("indexed_storage_required") }
-                try writeIndexed(target,indexValue(index),value)
+                guard let writeArray else { throw ResourceError.rejected("indexed_storage_required") }
+                try writeArray(target, .single(indexValue(index)), value)
+            case .rankedIndex(let target, let coordinates):
+                guard let writeArray else { throw ResourceError.rejected("ranked_indexed_storage_required") }
+                try writeArray(target, .coordinates(Self.evaluateCoordinates(coordinates, evaluate: indexValue)), value)
             default: throw ResourceError.rejected("non_scalar_assignment")
             }
             return .integer(1) // Inferred conversion behavior; native execution equivalence is unverified.
@@ -226,7 +267,7 @@ private struct ExpressionParser {
                 while offset < chars.count && chars[offset] != "\"" { offset += 1 }
                 guard offset < chars.count else { throw ResourceError.rejected("expression_unclosed_string") }
                 offset += 1; tokens.append(ExpressionToken(text: string(start+1,offset-1),kind: 1))
-            } else if ["(",")","[","]"].contains(String(chars[offset])) {
+            } else if ["(",")","[","]",","].contains(String(chars[offset])) {
                 offset += 1; tokens.append(ExpressionToken(text: string(start,offset),kind: 3))
             } else if let op = Self.operators.first(where: { candidate in
                 let values = Array(candidate.unicodeScalars)
@@ -266,10 +307,24 @@ private struct ExpressionParser {
             guard case .name(let name) = left else { throw ResourceError.rejected("index_base_requires_variable") }
             index += 1
             let coordinate = try expression(0,depth: depth+1)
-            guard index < tokens.count, tokens[index].text == "]" else { throw ResourceError.rejected("index_missing_close_or_multiple_coordinates") }
+            if index < tokens.count, tokens[index].kind == 3, tokens[index].text == "," {
+                var coordinates = [coordinate]
+                while index < tokens.count, tokens[index].kind == 3, tokens[index].text == "," {
+                    guard coordinates.count < ScriptArrayIndex.maximumRank else {
+                        throw ResourceError.rejected("array_dimension_count_limit")
+                    }
+                    index += 1
+                    coordinates.append(try expression(0, depth: depth+1))
+                }
+                left = .rankedIndex(name, coordinates)
+            } else {
+                left = .indexed(name, coordinate)
+            }
+            guard index < tokens.count, tokens[index].kind == 3, tokens[index].text == "]" else {
+                throw ResourceError.rejected("index_missing_close_bracket")
+            }
             index += 1; nodes += 1
             guard nodes <= 2048 else { throw ResourceError.rejected("expression_node_limit") }
-            left = .indexed(name,coordinate)
             guard index == tokens.count || tokens[index].text != "[" else { throw ResourceError.rejected("nested_index_dimensions_unverified") }
         }
         while index < tokens.count, let binding = Self.binding[tokens[index].text], binding >= minimum {

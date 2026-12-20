@@ -4,13 +4,41 @@ import MangekyouCore
 /// Bounded, straight-channel candidate for the two native blur passes.
 /// Source pixel representation and native rendering equivalence remain unverified.
 package enum BlurFilterCandidate {
+    package struct ParsedParameters: Sendable, Equatable {
+        package let horizontal: Int
+        package let vertical: Int
+        package let terminalChainSeparatorRemoved: Bool
+    }
+
     package static func parameters(_ descriptor: String) -> (horizontal: Int, vertical: Int)? {
-        let parts = descriptor.split(separator: ",", omittingEmptySubsequences: false)
+        guard let parsed = parsedParameters(descriptor) else { return nil }
+        return (parsed.horizontal, parsed.vertical)
+    }
+
+    /// Snow's explicit image-file-log research path receives one terminal
+    /// backslash from the source filter list. The native filter dispatcher
+    /// splits chain entries on that delimiter before parsing comma fields.
+    /// This candidate accepts only one terminal separator and rejects chains.
+    package static func parsedParameters(_ descriptor: String,
+                                         allowSingleTerminalChainSeparator: Bool = false) -> ParsedParameters? {
+        guard descriptor.utf8.count <= 8_192 else { return nil }
+        var candidate = descriptor
+        var removedTerminalSeparator = false
+        if candidate.hasSuffix("\\") {
+            guard allowSingleTerminalChainSeparator else { return nil }
+            candidate.removeLast()
+            guard !candidate.contains("\\") else { return nil }
+            removedTerminalSeparator = true
+        } else if candidate.contains("\\") {
+            return nil
+        }
+        let parts = candidate.split(separator: ",", omittingEmptySubsequences: false)
         guard parts.count == 3, parts[0] == "blur",
               parts[1...2].allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }),
               let horizontal = Int(parts[1]), let vertical = Int(parts[2]),
               (0...128).contains(horizontal), (0...128).contains(vertical) else { return nil }
-        return (horizontal, vertical)
+        return .init(horizontal: horizontal, vertical: vertical,
+                     terminalChainSeparatorRemoved: removedTerminalSeparator)
     }
 
     package static func apply(_ data: Data, width: Int, height: Int,

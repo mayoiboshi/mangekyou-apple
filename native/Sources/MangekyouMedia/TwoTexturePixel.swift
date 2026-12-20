@@ -31,6 +31,20 @@ package enum TwoTexturePixel {
         }
         return result
     }
+    /// Snow 0x59db17 -> 0x55edad -> 0x538204. With opaque source
+    /// alpha the centered input has unit gain. The screen product is
+    /// truncated before doubling, and the split is strictly above 128.
+    package static func opaqueOverlay(source: SIMD4<UInt8>, target: SIMD4<UInt8>) -> SIMD4<UInt8> {
+        var result = SIMD4<UInt8>.zero
+        for channel in 0..<4 {
+            let s = Int(source[channel]), d = Int(target[channel])
+            let product = s * d
+            let value = d > 128 ? 2 * (s + d - (product >> 8)) - 255 : product >> 7
+            result[channel] = UInt8(clamping: value)
+        }
+        return result
+    }
+
     /// Parameter conversion at 0x533394, before command 4 selects a scanner.
     package static func command4Weights(_ raw: UInt32) -> UInt32 {
         ((raw << 23) & 0xff000000) | 0x00808080

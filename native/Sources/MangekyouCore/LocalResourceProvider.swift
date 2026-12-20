@@ -110,7 +110,7 @@ package struct LocalResourceProvider: Sendable {
 
     private static func maximumPayloadBytes(for sourceFile: String) -> Int {
         switch (sourceFile as NSString).pathExtension.lowercased() {
-        case "ogv": return 64 * 1024 * 1024
+        case "ogv": return SafeDirectory.maximumMovieResourceBytes
         case "b": return 32 * 1024 * 1024
         default: return 16 * 1024 * 1024
         }

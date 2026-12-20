@@ -208,7 +208,7 @@ public struct SaveEnvelope: Encodable {
         package let version: Int32
     }
 
-    /// File offsets mapped from PE VAs 0x6908a4 and 0x6b6f50 in the pinned executables.
+    /// File offsets pinned to the executable identity.
     package static func slotHeaderProfile(from directory: SafeDirectory, executable: String) throws -> SlotHeaderProfile {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
         let offset: Int
@@ -219,6 +219,10 @@ public struct SaveEnvelope: Encodable {
             version = 10
         case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
             offset = 2_843_472
+            version = 11
+        case "0432ef79f6538ec87bcb124a04f0dbf3b250b446e3fd49caf54eaa465a92a23a":
+            // The first of two byte-identical V11 verification templates in the file overlay.
+            offset = 3_345_828
             version = 11
         default:
             throw ResourceError.rejected("save_header_template_exe_identity")

@@ -1,0 +1,266 @@
+import Foundation
+import CoreGraphics
+import CoreText
+import ImageIO
+import zlib
+import MangekyouCore
+
+extension ResourceImage {
+    package static func choiceLabelPreview(_ label: String, style: ScriptMachine.ChoiceTextStyle,
+                                           width: Int, height: Int) throws -> Self {
+        guard (1...4096).contains(width), (1...4096).contains(height),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw ResourceError.rejected("unsupported_choice_label_surface")
+        }
+        let font = CTFontCreateWithName((style.fontName ?? "Hiragino Sans") as CFString, CGFloat(style.height), nil)
+        func component(_ shift: Int) -> CGFloat { CGFloat((style.colorARGB >> shift) & 255) / 255 }
+        let color = CGColor(red: component(16), green: component(8), blue: component(0), alpha: component(24))
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: label, attributes: [
+            .init(kCTFontAttributeName as String): font,
+            .init(kCTForegroundColorAttributeName as String): color
+        ]))
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        let advance = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+        context.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        context.textPosition = CGPoint(x: (CGFloat(width) - advance) / 2,
+                                       y: (CGFloat(height) - ascent + descent) / 2)
+        CTLineDraw(line, context)
+        guard let image = context.makeImage() else { throw ResourceError.rejected("choice_label_preview_image") }
+        return Self(image: image, format: "CoreText", notes: ["native_font_metrics"])
+    }
+
+    package static func textPreview(_ layer: ScriptMachine.MessageTextLayer, width: Int, height: Int) throws -> Self {
+        let scaleX = CGFloat(layer.scaleXPercent) / 100
+        let scaleY = CGFloat(layer.scaleYPercent) / 100
+        let scaledWidth = CGFloat(width) * abs(scaleX)
+        let scaledHeight = CGFloat(height) * abs(scaleY)
+        let outputWidth = Int(ceil(scaledWidth))
+        let outputHeight = Int(ceil(scaledHeight))
+        guard (1...4096).contains(width), (1...4096).contains(height),
+              (1...4096).contains(outputWidth), (1...4096).contains(outputHeight),
+              let context = CGContext(data: nil, width: outputWidth, height: outputHeight, bitsPerComponent: 8,
+                bytesPerRow: outputWidth * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw ResourceError.rejected("unsupported_text_preview_surface")
+        }
+        let text = NSMutableAttributedString()
+        // Core Text metrics, ruby placement and line placement remain
+        // approximations; the caller retains the unresolved-layout issue.
+        let candidate = layer.runs.allSatisfy {
+            Int64($0.width) + Int64($0.estimatedTracking) > 0 &&
+            ($0.horizontalAdvance ?? 0) >= 0 &&
+            ($0.ruby == nil || $0.text.rangeOfCharacter(from: .newlines) == nil)
+        } && layer.runs.reduce(0, { $0 + $1.text.utf16.count }) <= 8192 ? layer.lineBreakCandidate : nil
+        let lineStart = candidate.map { Array($0.prohibitedLineStart.utf16) } ?? []
+        let lineEnd = candidate.map { Array($0.prohibitedLineEnd.utf16) } ?? []
+        let plainSpacing = layer.returnSpacing.flatMap { spacing -> ScriptMachine.MessageTextLayer.ReturnSpacing? in
+            guard let candidate, (0...32).contains(candidate.reserve),
+                  (-1...8192).contains(spacing.matching), (-1...8192).contains(spacing.ordinary),
+                  layer.runs.allSatisfy({ $0.ruby == nil && $0.horizontalAdvance == nil }) else { return nil }
+            return spacing
+        }
+        let returnWords = plainSpacing.map { Array($0.words.utf16) } ?? []
+        var candidatePen = 0.0
+        var candidateBreaks = 0
+        var candidateRubyRuns = 0
+        var candidateIndentRuns = 0
+        var explicitBreaks = 0
+        var isFirstParagraphToken = true
+        var continuationIndent = 0.0
+        func containsToken(_ token: [UInt16], in units: [UInt16]) -> Bool {
+            guard !token.isEmpty, token.count <= units.count else { return false }
+            return (0...(units.count - token.count)).contains { start in
+                units[start..<(start + token.count)].elementsEqual(token)
+            }
+        }
+        func appendAdvance(_ advance: Double) throws {
+            guard advance > 0 else { return }
+            var callbacks = CTRunDelegateCallbacks(version: kCTRunDelegateVersion1,
+                dealloc: { $0.deallocate() }, getAscent: { _ in 0 }, getDescent: { _ in 0 },
+                getWidth: { $0.load(as: CGFloat.self) })
+            let width = UnsafeMutableRawPointer.allocate(byteCount: MemoryLayout<CGFloat>.size,
+                                                         alignment: MemoryLayout<CGFloat>.alignment)
+            width.storeBytes(of: CGFloat(advance), as: CGFloat.self)
+            guard let delegate = CTRunDelegateCreate(&callbacks, width) else {
+                width.deallocate()
+                throw ResourceError.rejected("text_preview_advance")
+            }
+            text.append(NSAttributedString(string: "\u{fffc}", attributes: [
+                .init(kCTRunDelegateAttributeName as String): delegate
+            ]))
+        }
+        for run in layer.runs {
+            if let advance = run.horizontalAdvance {
+                try appendAdvance(Double(advance))
+                if candidate != nil {
+                    candidatePen += Double(advance)
+                    candidateIndentRuns += 1
+                }
+                continue
+            }
+            let size = CGFloat(run.height)
+            let font = messageTextFont(name: run.fontName, width: run.width, height: run.height)
+            func color(_ argb: UInt32) -> CGColor {
+                func component(_ shift: Int) -> CGFloat { CGFloat((argb >> shift) & 255) / 255 }
+                return CGColor(red: component(16), green: component(8), blue: component(0), alpha: component(24))
+            }
+            var attributes: [NSAttributedString.Key: Any] = [
+                .init(kCTFontAttributeName as String): font,
+                .init(kCTForegroundColorAttributeName as String): color(run.colorARGB)
+            ]
+            if run.estimatedTracking != 0 {
+                attributes[.init(kCTKernAttributeName as String)] = CGFloat(run.estimatedTracking)
+            }
+            if let ruby = run.ruby, !ruby.text.isEmpty {
+                let rubySize = ruby.height.map { CGFloat($0) } ?? size / 2
+                let ratio = ruby.width.flatMap { width in ruby.height.map { CGFloat(width) / CGFloat($0) } } ?? 1
+                var rubyMatrix = CGAffineTransform(scaleX: ratio, y: 1)
+                let rubyFont = CTFontCreateWithName(
+                    (ruby.fontName ?? run.fontName ?? "Hiragino Sans") as CFString, rubySize, &rubyMatrix)
+                attributes[.init(kCTRubyAnnotationAttributeName as String)] = CTRubyAnnotationCreateWithAttributes(
+                    .center, .auto, .before, ruby.text as CFString,
+                    [kCTFontAttributeName: rubyFont,
+                     kCTForegroundColorAttributeName: color(ruby.colorARGB ?? run.colorARGB)] as CFDictionary)
+            }
+            if let candidate {
+                if run.ruby != nil {
+                    candidateRubyRuns += 1
+                    // The audited ruby entry passes the force class to the
+                    // native break check. Its width remains a Core Text estimate.
+                    let available = Int64((Double(width) - candidatePen) /
+                        Double(Int64(run.width) + Int64(run.estimatedTracking)))
+                    if available < 1 {
+                        text.append(NSAttributedString(string: "\n", attributes: attributes))
+                        candidatePen = 0
+                        candidateBreaks += 1
+                    }
+                    let token = NSAttributedString(string: run.text, attributes: attributes)
+                    candidatePen += CTLineGetTypographicBounds(CTLineCreateWithAttributedString(token), nil, nil, nil)
+                    text.append(token)
+                    continue
+                }
+                for character in run.text {
+                    let value = String(character)
+                    if character.isNewline {
+                        text.append(NSAttributedString(string: value, attributes: attributes))
+                        candidatePen = 0
+                        explicitBreaks += 1
+                        continuationIndent = 0
+                        isFirstParagraphToken = true
+                        continue
+                    }
+                    let units = Array(value.utf16)
+                    let available = Int64((Double(width) - candidatePen) /
+                        Double(Int64(run.width) + Int64(run.estimatedTracking)))
+                    let atStart = candidate.reserve != 0 && containsToken(units, in: lineStart)
+                    let atEnd = candidate.reserve != 0 && containsToken(units, in: lineEnd)
+                    let remaining = available - Int64(candidate.reserve)
+                    if available < 1 || (!atStart && (atEnd ? remaining < 2 : remaining < 1)) {
+                        text.append(NSAttributedString(string: "\n", attributes: attributes))
+                        candidatePen = continuationIndent
+                        try appendAdvance(continuationIndent)
+                        isFirstParagraphToken = false
+                        candidateBreaks += 1
+                    }
+                    let token = NSAttributedString(string: value, attributes: attributes)
+                    let glyphAdvance = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(token), nil, nil, nil)
+                    if let spacing = plainSpacing, isFirstParagraphToken {
+                        // 0x678455 checks wrapping before 0x67b220 applies line-head spacing.
+                        // A matching opener remembers an indent for subsequent automatic lines.
+                        if containsToken(units, in: returnWords) {
+                            continuationIndent = spacing.matching < 0 ? glyphAdvance : Double(spacing.matching)
+                        } else {
+                            continuationIndent = spacing.ordinary < 0
+                                ? Double(Int64(run.width) + Int64(run.estimatedTracking)) : Double(spacing.ordinary)
+                            try appendAdvance(continuationIndent)
+                            candidatePen += continuationIndent
+                        }
+                        isFirstParagraphToken = false
+                    }
+                    candidatePen += glyphAdvance
+                    text.append(token)
+                }
+            } else {
+                text.append(NSAttributedString(string: run.text, attributes: attributes))
+            }
+        }
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil)
+        context.clear(CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight))
+        // Keep ceil padding on the bottom and right in the top-left canvas.
+        context.translateBy(x: scaleX < 0 ? scaledWidth : 0,
+                            y: scaleY < 0 ? CGFloat(outputHeight) : CGFloat(outputHeight) - scaledHeight)
+        context.scaleBy(x: scaleX, y: scaleY)
+        context.textMatrix = .identity
+        let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(text), CFRange(), path, nil)
+        let lines = CTFrameGetLines(frame) as NSArray
+        var missingGlyphCount = 0
+        var textTruncated = false
+        func inspectGlyphs(_ line: CTLine) {
+            let runs = CTLineGetGlyphRuns(line) as NSArray
+            for index in 0..<runs.count {
+                let run = runs[index] as! CTRun
+                let attributes = CTRunGetAttributes(run) as NSDictionary
+                if attributes[kCTRunDelegateAttributeName] != nil { continue }
+                let count = CTRunGetGlyphCount(run)
+                guard count > 0 else { continue }
+                if let font = attributes[kCTFontAttributeName] as! CTFont?,
+                   (CTFontCopyPostScriptName(font) as String).lowercased().contains("lastresort") {
+                    missingGlyphCount += count
+                    continue
+                }
+                var glyphs = [CGGlyph](repeating: 0, count: count)
+                glyphs.withUnsafeMutableBufferPointer { buffer in
+                    CTRunGetGlyphs(run, CFRange(location: 0, length: 0), buffer.baseAddress!)
+                }
+                missingGlyphCount += glyphs.count { $0 == 0 }
+            }
+        }
+        if lines.count == 0, text.length > 0,
+           text.string.rangeOfCharacter(from: .newlines) == nil {
+            // A short surface can fit the glyphs while rejecting the font's
+            // full line metrics. Draw one line within the original clip.
+            let line = CTLineCreateWithAttributedString(text)
+            inspectGlyphs(line)
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            let advance = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+            textTruncated = advance > Double(width)
+            context.clip(to: CGRect(x: 0, y: 0, width: width, height: height))
+            context.textPosition = CGPoint(x: 0, y: (CGFloat(height) - ascent + descent) / 2)
+            CTLineDraw(line, context)
+        } else {
+            for index in 0..<lines.count { inspectGlyphs(lines[index] as! CTLine) }
+            let visible = CTFrameGetVisibleStringRange(frame)
+            textTruncated = visible.location < 0 || visible.length < 0 ||
+                visible.location > text.length || visible.length < text.length - visible.location
+            CTFrameDraw(frame, context)
+        }
+        guard let image = context.makeImage() else { throw ResourceError.rejected("text_preview_image") }
+        var notes = ["native_font_metrics", "missing_glyphs:\(missingGlyphCount)",
+                     textTruncated ? "text_truncated" : "text_complete"]
+        let fitsOnOneLine: Bool
+        if let candidate, (0...32).contains(candidate.reserve), lines.count == 1,
+           explicitBreaks == 0, candidateBreaks == 0, candidateRubyRuns == 0, candidateIndentRuns == 0,
+           layer.returnSpacing == nil,
+           Set(layer.unhandledDirectives).isSubset(of: ["kwb", "kwe", "kwl"]) {
+            // Keep enough room for the native reserve and the stricter
+            // line-end class before accepting a capture without a wrap.
+            let declaredAdvance = layer.runs.map { Int64($0.width) + Int64($0.estimatedTracking) }.max() ?? 0
+            fitsOnOneLine = candidatePen + Double(declaredAdvance * Int64(candidate.reserve + 2)) <= Double(width)
+        } else {
+            fitsOnOneLine = false
+        }
+        if !textTruncated && (fitsOnOneLine || (plainSpacing != nil && lines.count <= explicitBreaks + candidateBreaks + 1)) {
+            notes.append("plain_line_layout_applied")
+        } else if let candidate,
+           candidate.reserve != 0 || candidateBreaks > 0 || lines.count > 1 || candidateRubyRuns > 0 || candidateIndentRuns > 0 {
+            notes.append("line_break_candidate:\(candidateBreaks)")
+        }
+        if candidateRubyRuns > 0 { notes.append("line_break_candidate_ruby:\(candidateRubyRuns)") }
+        if candidateIndentRuns > 0 { notes.append("line_break_candidate_indent:\(candidateIndentRuns)") }
+        return Self(image: image, format: "CoreText", notes: notes)
+    }
+}

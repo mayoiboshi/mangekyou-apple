@@ -43,6 +43,8 @@ public struct DirectoryEntry: Sendable {
 
 /// Each traversal opens components with O_NOFOLLOW. No write descriptor is exposed.
 public struct SafeDirectory: Sendable {
+    public static let maximumMovieResourceBytes = 192 * 1024 * 1024
+
     package struct AtomicReplacementReceipt: Sendable {
         package let directorySyncError: Int32?
         package let cleanupIssue: String?
@@ -187,7 +189,7 @@ public struct SafeDirectory: Sendable {
     }
 
     public static func movieSHA256(fd: Int32, size: Int64) throws -> String {
-        guard size > 0, size <= 192*1024*1024 else { throw ResourceError.rejected("movie_size_limit") }
+        guard size > 0, size <= Int64(maximumMovieResourceBytes) else { throw ResourceError.rejected("movie_size_limit") }
         var digest = SHA256()
         var offset: Int64 = 0
         while offset < size {
@@ -220,6 +222,24 @@ public struct SafeDirectory: Sendable {
         return try withFile(relative) { fd, size in
             guard size <= Int64(limit) else { throw ResourceError.rejected("file_size_limit") }
             return try Self.read(fd: fd, offset: 0, count: Int(size))
+        }
+    }
+
+    public func readMovie(_ relative: String, limit: Int = SafeDirectory.maximumMovieResourceBytes) throws -> Data {
+        guard limit >= 0, limit <= Self.maximumMovieResourceBytes else {
+            throw ResourceError.rejected("movie_file_limit")
+        }
+        return try withFile(relative) { fd, size in
+            guard size <= Int64(limit) else { throw ResourceError.rejected("file_size_limit") }
+            var data = Data()
+            data.reserveCapacity(Int(size))
+            var offset: Int64 = 0
+            while offset < size {
+                let count = Int(min(Int64(64 * 1024 * 1024), size - offset))
+                data.append(try Self.read(fd: fd, offset: offset, count: count))
+                offset += Int64(count)
+            }
+            return data
         }
     }
 

@@ -459,6 +459,14 @@ final class SaveEnvelopeTests: XCTestCase {
                        [0xc0f45dbe, 0x405bbe9a, 0x3fd01174])
     }
 
+    func testV11CameraTextureFilterKeepsSnowRawEnumByteAtOffset52() throws {
+        for filter in UInt8(0)...UInt8(4) {
+            let bytes = try V11CameraSaveState().encoded(at: 0, priorities: nil, movement: nil,
+                                                         textureFilter: filter, blend: nil)
+            XCTAssertEqual(bytes[52], filter)
+        }
+    }
+
     func testStandaloneVideoPauseAndResumeKeepActionAndLayerClocksTogether() throws {
         var storage = ScriptStorage()
         try storage.declare("Clip", category: "gvar", type: "img")
@@ -686,6 +694,8 @@ final class SaveEnvelopeTests: XCTestCase {
             }
             XCTAssertEqual(current, Int32(expected))
         }
+        let midpoint = ScriptStorage.PlacementTransition(destination: [100, 0, 0], duration: 200, elapsed: 100)
+        XCTAssertEqual(midpoint.sampleSavedAxis(from: 0, to: 100, mode: 15), 119)
         var easedRestored = ScriptStorage()
         XCTAssertEqual(try easedRestored.stageSavedGlobalImageIdentities(easedArrays, savedState: easedBytes), 1)
         let easedHandle = try XCTUnwrap(easedRestored.images.keys.first)
@@ -1167,6 +1177,33 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(try directory.read("SystemData.dat"), bytes)
         try directory.removeCreatedFile("SystemData.dat", sha256: bytes.sha256Hex, limit: SaveEnvelope.maxFileBytes)
         XCTAssertTrue(try directory.entries().isEmpty)
+    }
+
+    func testSystemDataFileLogDiffSeparatesAddsRemovalsAndValueChanges() throws {
+        let header = Data((0..<44).map(UInt8.init))
+        var baselineStorage = ScriptStorage()
+        baselineStorage.fileLogValues[Data("removed.png".utf8)] = 1
+        baselineStorage.fileLogValues[Data("changed.png".utf8)] = 2
+        baselineStorage.fileLogValues[Data("stable.png".utf8)] = 4
+        var candidateStorage = ScriptStorage()
+        candidateStorage.fileLogValues[Data("added.png".utf8)] = 3
+        candidateStorage.fileLogValues[Data("changed.png".utf8)] = 5
+        candidateStorage.fileLogValues[Data("stable.png".utf8)] = 4
+
+        let baselineBytes = try SaveSystemData.encodeNew(from: baselineStorage, headerTemplate: header, seed: 41)
+        let candidateBytes = try SaveSystemData.encodeNew(from: candidateStorage, headerTemplate: header, seed: 41)
+        let baseline = try SaveSystemData(data: baselineBytes, headerTemplate: header)
+        let candidate = try SaveSystemData(data: candidateBytes, headerTemplate: header)
+        let diff = try baseline.fileLogDiff(to: candidate)
+
+        XCTAssertEqual(diff.baselineEntries, 3)
+        XCTAssertEqual(diff.candidateEntries, 3)
+        XCTAssertEqual(diff.added, 1)
+        XCTAssertEqual(diff.removed, 1)
+        XCTAssertEqual(diff.valueChanged, 1)
+        XCTAssertEqual(Set(diff.changes.map(\.kind)), Set(["added", "removed", "value_changed"]))
+        XCTAssertEqual(diff.changes.first(where: { $0.path == "changed.png" })?.before, 2)
+        XCTAssertEqual(diff.changes.first(where: { $0.path == "changed.png" })?.after, 5)
     }
 
     func testLiveSavePairAbortPreservesExternalFilesAndAllowsNextSave() throws {

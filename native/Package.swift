@@ -11,11 +11,7 @@ let package = Package(
         .executable(name: "Mangekyou", targets: ["MangekyouApp"]),
     ],
     targets: [
-        // The interpreter's dispatch frame exceeds the Swift worker-thread stack
-        // under -Onone. Keep debug symbols and optimize the core; the app stays unoptimized.
-        .target(name: "MangekyouCore", swiftSettings: [
-            .unsafeFlags(["-O"], .when(configuration: .debug))
-        ]),
+        .target(name: "MangekyouCore"),
         .target(name: "MangekyouMedia", dependencies: ["MangekyouCore"]),
         .executableTarget(name: "MangekyouApp", dependencies: ["MangekyouCore", "MangekyouMedia"]),
         .testTarget(name: "MangekyouCoreTests", dependencies: ["MangekyouCore", "MangekyouMedia"])

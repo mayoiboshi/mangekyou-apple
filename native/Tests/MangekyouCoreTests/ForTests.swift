@@ -56,10 +56,10 @@ final class ForTests: XCTestCase {
         XCTAssertEqual(unknown.stopReason,"unsupported_command"); XCTAssertEqual(try unknown.value(named: "i"),.integer(0))
     }
     func testFormatPairsAreTypedBoundedAndPreserveIntegerResult() throws {
-        let m = try run("\\gvar,int,ResultInt\n\\cal,ResultInt=7\n\\fmt,\"owned%d\",-2,\"%%/%s\",\"字😀\"")
-        XCTAssertEqual(m.phase,.finished); XCTAssertEqual(try m.value(named: "ResultStr"),.string("owned-2%/字😀"))
+        let m = try run("\\gvar,int,ResultInt\n\\cal,ResultInt=7\n\\fmt,\"owned%d\",-2,\"%%/%s\",\"字😀\",\"/%2d\",1,\"/%02d\",1")
+        XCTAssertEqual(m.phase,.finished); XCTAssertEqual(try m.value(named: "ResultStr"),.string("owned-2%/字😀/ 1/ 1"))
         XCTAssertEqual(try m.value(named: "ResultInt"),.integer(7))
-        for text in ["\\fmt,\"%02d\",1","\\fmt,\"%d%d\",1","\\fmt,\"%d\",\"1\"","\\fmt,\"%\",1","\\fmt,\"%d\""] {
+        for text in ["\\fmt,\"%8193d\",1","\\fmt,\"%d%d\",1","\\fmt,\"%d\",\"1\"","\\fmt,\"%\",1","\\fmt,\"%d\""] {
             XCTAssertEqual(try run(text).phase,.stopped)
         }
     }

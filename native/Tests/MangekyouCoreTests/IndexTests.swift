@@ -48,11 +48,11 @@ final class IndexTests: XCTestCase {
         XCTAssertEqual(table.lastResult, try table.value(named: "t"))
         XCTAssertEqual(try run("\\var,table,t\n\\cal,t[0]=1").stopReason,"scalar_assignment_type_outside_profile")
     }
-    func testIndexSyntaxCannotIntroduceDimensionsCallsOrMutatingCoordinates() throws {
-        for expression in ["a[]","a[0,0]","a[0][0]","a[0","a[(i=0)]","a[(b[0]=0)]","a[0]++","\"a\"[0]","(a+1)[0]"] {
+    func testIndexSyntaxRejectsExcessDimensionsCallsAndMutatingCoordinates() throws {
+        for expression in ["a[]","a[0,]","a[0,0,0,0,0]","a[0][0]","a[0","a[(i=0)]","a[0,(b[0]=0)]","a[0]++","\"a\"[0]","(a+1)[0]"] {
             XCTAssertThrowsError(try ScriptExpression.parse(expression),expression)
         }
-        XCTAssertEqual(try run("\\var,int,a[2,2]").phase,.stopped)
+        XCTAssertEqual(try run("\\var,int,a[257,256]").stopReason,"array_element_count_limit")
     }
     func testIndexCoordinatesPreserveVisibleBindingsAndGlobalResults() throws {
         let m = try run("\\gvar,int,a\n\\cal,a=9\n\\sub,@@Work\n\\cal,a[0]\n\\jmp,@@Done\n@@Work\n\\var,int,a\n\\cal,a[0]=2\n\\ret\n@@Done")

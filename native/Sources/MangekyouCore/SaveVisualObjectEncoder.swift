@@ -211,7 +211,8 @@ package enum SaveVisualObjectEncoder {
     static func encodeImageObjectPayload(handle: UInt64, storage: ScriptStorage,
                                          repository: ScriptRepository?,
                                          jpegEncoder: (@Sendable (Data) throws -> Data)? = nil,
-                                         researchVideoProfiles: [String: ResearchVideoSaveProfile] = [:]) throws -> Data {
+                                         researchVideoProfiles: [String: ResearchVideoSaveProfile] = [:],
+                                         slotHeaderVersion: Int32 = 10) throws -> Data {
         guard let image = storage.images[handle], let baseWord = storage.savedObjectBaseWords[handle] else {
             throw ResourceError.rejected("save_image_object_identity_unavailable")
         }
@@ -232,8 +233,17 @@ package enum SaveVisualObjectEncoder {
         let researchVideo = image.researchVideoProfile(in: researchVideoProfiles)
         let nativeVideo = image.canUseStandaloneVideoClock && researchVideo == nil
         if nativeVideo {
-            guard image.standaloneVideoLayerTick(at: storage.visualTicks) != nil else {
-                throw ResourceError.rejected("save_standalone_video_clock_unverified")
+            guard let verifiedTick = image.standaloneVideoLayerTick(at: storage.visualTicks) else {
+                let snapshot = image.savedLayerTimeSnapshot
+                let position = snapshot?.times.first.map { Float(bitPattern: UInt32(bitPattern: $0)) }
+                let elapsed = image.motionElapsedHundredths(at: storage.visualTicks)
+                throw ResourceError.rejected(
+                    "save_standalone_video_clock_unverified:source=\(image.resource?.sourceFile ?? "none"):duration=\(image.standaloneVideoDuration ?? -1):selected=\(image.selectedMember ?? -1):enabled=\(image.enabled):animation_speed=\(image.animationSpeed ?? 100):playback_speed=\(image.playbackSpeed ?? 100):stored_tick=\(snapshot?.visualTick ?? -1):stored_position=\(position ?? .nan):visual_tick=\(storage.visualTicks):elapsed_hundredths=\(elapsed ?? -1):clock_remainder=\(image.layerClockRemainder):restored_threshold=\(image.restoredMotionThreshold ?? -1):restored_remainder=\(image.restoredMotionRemainder)")
+            }
+            if image.standaloneVideoDuration == nil,
+               ProcessInfo.processInfo.environment["MANGEKYOU_RESEARCH_P4_TIMING_TRACE"] == "1" {
+                let receipt = "snow_first_pass ticks=\(verifiedTick) enabled=\(image.enabled) draw=\(image.isDrawable) speed=\(image.animationSpeed ?? 100)\n"
+                FileHandle.standardError.write(Data(receipt.utf8))
             }
         } else if image.isTheoraResource {
             let snapshotLag = image.savedLayerTimeSnapshot.map {
@@ -312,8 +322,36 @@ package enum SaveVisualObjectEncoder {
         }
         let placement = image.placement ?? [0, 0, 0]
         let transform = image.transform ?? .init(depth: 0, scale: [100, 100, 100], rotation: [0, 0, 0], loop: 0)
+        let transition = storage.placementTransitions[handle]
+        let spin = slotHeaderVersion == 11 &&
+            image.resource?.sourceSHA256 == "bcac4d54a7a932e13c802c1294601497c5fb59ae06399798cb6fa793f011b17c" &&
+            transition?.duration == 100_000 && transition?.destinationTransform?.loop == -1 &&
+            transition?.destinationTransform?.rotation == [0, 0, -360]
+        let fixedRotation: SnowFixedRotation? = {
+            guard slotHeaderVersion == 11, transition == nil, transform.loop == 0,
+                  transform.depth == 0, image.boundImages.isEmpty else { return nil }
+            let rotation: SnowFixedRotation
+            switch transform.rotation {
+            case [0, 0, -360]: rotation = .zTurn
+            case [0, 180, 0]: rotation = .yHalfTurn
+            default: return nil
+            }
+            return rotation.matches(image.resource, scale: transform.scale,
+                                    enabled: image.enabled, drawable: image.isDrawable) ? rotation : nil
+        }()
+        if spin || transform.rotation != [0, 0, 0] || transform.loop != 0,
+           ProcessInfo.processInfo.environment["MANGEKYOU_RESEARCH_P4_TIMING_TRACE"] == "1" {
+            let values = storage.global[Data("imo_image".utf8)]?.elements ?? []
+            let index = values.firstIndex(of: .object(handle)) ?? -1
+            let info = "snow_transform index=\(index) handle=\(handle) resource=\(image.resource?.sourceSHA256 ?? "-") " +
+                "rotation=\(transform.rotation) loop=\(transform.loop) depth=\(transform.depth) " +
+                "target=\(transition?.destinationTransform?.rotation ?? []) elapsed=\(transition?.elapsed ?? -1) " +
+                "enabled=\(image.enabled) drawable=\(image.isDrawable) scale=\(transform.scale) " +
+                "position=\(placement) alpha=\(image.presentedOpacity) bindings=\(image.boundImages.count)\n"
+            FileHandle.standardError.write(Data(info.utf8))
+        }
         guard placement.count == 3, transform.scale.count == 3, transform.rotation.count == 3,
-              transform.depth == 0, transform.rotation == [0, 0, 0], transform.loop == 0,
+              transform.depth == 0, transform.rotation == [0, 0, 0] || fixedRotation != nil, transform.loop == 0,
               (0..<3).allSatisfy({ (-16_777_216...16_777_216).contains(placement[$0]) &&
                   (-16_777_216...16_777_216).contains(transform.scale[$0]) }) else {
             throw ResourceError.rejected("save_image_transform_outside_profile")
@@ -332,18 +370,30 @@ package enum SaveVisualObjectEncoder {
         store(placement[0], at: [0x8fd, 0x909, 0x915])
         store(placement[1], at: [0x901, 0x90d, 0x919])
         store(placement[2], at: [0x905, 0x911, 0x91d])
+        // 0x5d0900..09ee copies the immediate target to current and origin.
+        if let fixedRotation {
+            // Object base +330: Y c69/c6d/c71, Z c75/c79/c7d.
+            store(fixedRotation.angles[1], at: [0x939, 0x93d, 0x941])
+            store(fixedRotation.angles[2], at: [0x945, 0x949, 0x94d])
+        }
         store(transform.scale[0], at: [0x951, 0x955, 0x959])
         store(transform.scale[1], at: [0x95d, 0x961, 0x965])
         store(transform.scale[2], at: [0x969, 0x96d, 0x971])
         let motionMode = image.motion?.mode ?? image.savedPlacementMode ?? 1
         let motionStrength = image.motion?.strength ?? image.savedPlacementStrength ?? 100
         if let transition = storage.placementTransitions[handle] {
+            let hiddenTurn = spin && transition.elapsed == 1_000 && transition.destination.count == 3 && image.boundImages.isEmpty &&
+                image.resource?.byteOffset == 0 && image.resource?.rangeSHA256 == image.resource?.sourceSHA256 &&
+                SnowHiddenTurn.matches(origin: SIMD3(placement), destination: SIMD3(transition.destination),
+                    scale: SIMD3(transform.scale), remaining: transition.duration - transition.elapsed,
+                    disabled: !image.enabled && !image.isDrawable)
             guard ScriptStorage.PlacementTransition.canSample(mode: motionMode, strength: motionStrength),
                   transition.savedMode == nil || transition.savedMode == motionMode,
                   transition.duration > 0, transition.duration <= Int32.max / 1024,
                   transition.elapsed >= 0, transition.elapsed < transition.duration,
                   transition.destination.count == 3, let target = transition.destinationTransform,
-                  target.depth == 0, target.rotation == [0, 0, 0], target.loop == 0,
+                  target.depth == 0, (target.rotation == [0, 0, 0] && target.loop == 0) ||
+                    (spin && motionMode == 3 && (transition.destination == placement || hiddenTurn) && target.scale == transform.scale),
                   target.scale.count == 3, transform.scale[2] == 100, target.scale[2] == 100,
                   (0..<3).allSatisfy({ (-16_777_216...16_777_216).contains(transition.destination[$0]) &&
                       (-16_777_216...16_777_216).contains(target.scale[$0]) }) else {
@@ -351,8 +401,10 @@ package enum SaveVisualObjectEncoder {
                 throw ResourceError.rejected("save_image_active_placement_unmapped:mode=\(motionMode):saved_mode=\(transition.savedMode.map(String.init) ?? "none"):duration=\(transition.duration):elapsed=\(transition.elapsed):target_depth=\(target?.depth ?? -1):target_loop=\(target?.loop ?? -1):target_scale=\(target?.scale.map(String.init).joined(separator: ",") ?? "none"):target_rotation=\(target?.rotation.map(String.init).joined(separator: ",") ?? "none")")
             }
             let current = (0..<3).map {
+                // Snow 0x5cf309..383 and 0x5cf57f..5df use the same
+                // Single progress and nearest rounding for XY as for Z.
                 transition.sampleSavedAxis(from: placement[$0], to: transition.destination[$0],
-                                           mode: motionMode, strength: motionStrength)
+                                           mode: motionMode, strength: motionStrength, fifthTitle: hiddenTurn)
             }
             let currentScale = (0..<3).map {
                 transition.sampleSavedAxis(from: transform.scale[$0], to: target.scale[$0],
@@ -367,6 +419,15 @@ package enum SaveVisualObjectEncoder {
                 store(currentScale[axis], at: [offsets[0]])
                 store(transform.scale[axis], at: [offsets[1]])
                 store(target.scale[axis], at: [offsets[2]])
+            }
+            if spin {
+                // Snow 0x5cf501..53c interpolates angle Z from +949/+94d.
+                // 0x5cf717..744 rounds it to the nearest integer, ties away.
+                let angle = transition.sampleSavedAxis(from: 0, to: -360, mode: motionMode,
+                    strength: motionStrength, fifthTitle: true)
+                store(angle, at: [0x945])
+                store(-360, at: [0x94d])
+                store(-1, at: [0xa3e])
             }
             store(transition.duration - transition.elapsed, at: [0x9e9])
             store(transition.duration, at: [0x9ed])
@@ -472,12 +533,39 @@ package enum SaveVisualObjectEncoder {
             throw ResourceError.rejected("save_image_texture_name_mapping_incomplete")
         }
         let slots = try (0..<33).map { index -> TextureSlot in
+            if index == 0, image.snowBasicSetReleased {
+                // 0x5d0067..009a writes the slot name followed by zero
+                // embedded bytes when the cached bitmap was released.
+                guard slotHeaderVersion == 11, image.resource?.sourceSHA256 == ScriptMachine.snowBasicSetDigest,
+                      imageNames[0] == nil, image.boundImages[0] == nil else {
+                    throw ResourceError.rejected("save_released_texture_identity")
+                }
+                return .init(name: "@", jpeg: nil)
+            }
             guard let name = imageNames[Int32(index)] else { return .init(name: "", jpeg: nil) }
             guard let location = image.boundImages[Int32(index)] else {
                 throw ResourceError.rejected("save_image_texture_payload_unavailable")
             }
             let source = try Self.readTexture(location, storage: storage, repository: repository)
-            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder))
+            if slotHeaderVersion == 11, name.lowercased().hasSuffix(".ogv"),
+               location.sourceFile.lowercased().hasSuffix(".ogv"), location.byteOffset == 0,
+               location.sourceSHA256 == location.rangeSHA256 {
+                let (width, height) = try ScriptMovieHeader.theoraDimensions(source)
+                guard (1...8192).contains(width), (1...8192).contains(height) else {
+                    throw ResourceError.rejected("save_image_texture_video_dimensions")
+                }
+                // Snow's native V11 slot retains a file reference and no JPEG for this video texture.
+                let reference = try Self.serializedResourceName(name, location: location, repository: repository)
+                return .init(name: reference.replacingOccurrences(of: "/", with: "\\"), jpeg: nil)
+            }
+            let jpeg: Data
+            do {
+                jpeg = try Self.jpegRepresentation(source, fallback: jpegEncoder)
+            } catch {
+                throw ResourceError.rejected(
+                    "save_image_texture_encode_failed:slot=\(index):source=\(location.sourceFile):source_sha256=\(location.sourceSHA256):offset=\(location.byteOffset):length=\(location.byteLength):format=\(InventoryScanner.signature(source)):reason=\(error)")
+            }
+            return .init(name: Self.nativeJPEGName(name), jpeg: jpeg)
         }
         let integerWords = (0..<8).map { userIntegers[$0] ?? 0 }
         let stringWords = (0..<8).map { userStrings[$0] ?? "" }
@@ -506,388 +594,6 @@ package enum SaveVisualObjectEncoder {
             generatorGroupRecords: groupRecords,
             userIntegers: integerWords, userStrings: stringWords, finalString: storage.visualAnchorNames[handle] ?? "")
         return try encodeImageObjectPayload(baseRecordWord: baseWord, imageLibrary: library)
-    }
-
-    private static func defaultButtonClassRecord() -> Data {
-        var data = Data(repeating: 0, count: 189)
-        append(Int32(11), at: 0, to: &data)
-        // Constructor fields established by 0x67bd2c. These are the class
-        // record words; per-object rectangle and text values are overlaid later.
-        let words: [(Int, Int32)] = [
-            (0x04, 0), (0x08, 0), (0x1c, 0), (0x20, 0), (0x24, 0), (0x28, 0),
-            (0x34, 0x20), (0x38, 0x20), (0x3c, 0x20), (0x40, 0x20),
-            (0x44, 0), (0x48, -1), (0x4c, -1), (0x50, 12), (0x54, 12),
-            (0x58, -1), (0x5c, -1), (0x60, 7), (0x64, 0), (0x68, 0), (0x6c, 0),
-            (0x70, -8), (0x74, 0), (0x78, 0), (0x84, 0), (0x88, -1),
-            (0x8c, 1), (0x90, 0), (0x94, 0), (0x9d, 0)
-        ]
-        for (offset, value) in words { append(value, at: offset, to: &data) }
-        return data
-    }
-
-    static func encodeButtonObjectPayload(handle: UInt64, storage: ScriptStorage,
-                                          repository: ScriptRepository?,
-                                          jpegEncoder: (@Sendable (Data) throws -> Data)? = nil) throws -> Data {
-        guard storage.buttons.contains(handle),
-              let baseWord = storage.savedObjectBaseWords[handle] else {
-            throw ResourceError.rejected("save_button_object_identity_unavailable")
-        }
-        guard !storage.unknownSavedButtonLocks.contains(handle),
-              !storage.unknownSavedButtonChecks.contains(handle),
-              !storage.buttonMI.contains(handle),
-              !storage.buttonActionSelectionUnknown.contains(handle) else {
-            throw ResourceError.rejected("save_button_class_state_unmapped")
-        }
-        guard (storage.buttonSelectedMembers[handle] == nil) == (storage.buttonMotionStartTicks[handle] == nil) else {
-            throw ResourceError.rejected("save_button_action_identity_unavailable")
-        }
-        let resource = storage.buttonResources[handle]
-        let resourceName = storage.buttonResourceNames[handle]
-        let serializedName = try serializedResourceName(resourceName,
-            location: resource, repository: repository)
-        guard (resource == nil) == (resourceName == nil) else {
-            throw ResourceError.rejected("save_button_resource_identity_unavailable")
-        }
-        if let resource {
-            guard let repository else { throw ResourceError.rejected("save_button_resource_repository_unavailable") }
-            let bytes = try repository.directory.read(resource.sourceFile, limit: 32 * 1024 * 1024)
-            guard bytes.sha256Hex == resource.sourceSHA256,
-                  resource.byteOffset >= 0, resource.byteOffset <= bytes.count,
-                  resource.byteLength <= bytes.count - resource.byteOffset else {
-                throw ResourceError.rejected("save_button_resource_identity_mismatch")
-            }
-            let start = bytes.startIndex + resource.byteOffset
-            let content = Data(bytes[start..<(start + resource.byteLength)])
-            guard content.sha256Hex == resource.rangeSHA256 else {
-                throw ResourceError.rejected("save_button_resource_range_mismatch")
-            }
-            let extended = content.starts(with: Data("abmp12".utf8))
-            guard extended == storage.buttonHasExtendedContainerMetadata.contains(handle) else {
-                throw ResourceError.rejected("save_button_extended_resource_identity_unmapped")
-            }
-            if storage.enabledButtons.contains(handle) &&
-                (extended || storage.buttonResourceMemberCounts[handle, default: 0] > 1) {
-                guard storage.buttonSelectedMembers[handle] != nil,
-                      storage.buttonSavedLayerTimeSnapshots[handle]?.visualTick == storage.visualTicks,
-                      storage.buttonLayerAuxiliaryFlags[handle]?.count == 256 else {
-                    let source = resource.sourceSHA256.prefix(12)
-                    let member = storage.buttonSelectedMembers[handle].map(String.init) ?? "none"
-                    let snapshot = storage.buttonSavedLayerTimeSnapshots[handle]
-                    throw ResourceError.rejected(
-                        "save_button_active_background_clock_unmapped:source=\(source):member=\(member):extended=\(extended ? 1 : 0):flags=\(storage.buttonLayerAuxiliaryFlags[handle]?.count ?? 0):start=\(storage.buttonMotionStartTicks[handle] ?? -1):snapshot=\(snapshot.map { String($0.visualTick) } ?? "none"):visual=\(storage.visualTicks)")
-                }
-            }
-        }
-
-        let imageNames = storage.buttonImageNames[handle] ?? [:]
-        let imageLocations = storage.buttonImages[handle] ?? [:]
-        guard Set(imageNames.keys) == Set(imageLocations.keys),
-              imageNames.keys.allSatisfy({ (0..<33).contains($0) }) else {
-            throw ResourceError.rejected("save_button_texture_name_mapping_incomplete")
-        }
-        let textureSlots = try (0..<33).map { index -> TextureSlot in
-            guard let name = imageNames[Int32(index)] else { return .init(name: "", jpeg: nil) }
-            guard let location = imageLocations[Int32(index)] else {
-                throw ResourceError.rejected("save_button_texture_payload_unavailable")
-            }
-            let source = try Self.readTexture(location, storage: storage, repository: repository)
-            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder))
-        }
-        let buttonSounds = storage.buttonSounds[handle] ?? [:]
-        let buttonSoundNames = storage.buttonSoundNames[handle] ?? [:]
-        guard Set(buttonSounds.keys) == Set(buttonSoundNames.keys),
-              buttonSoundNames.keys.allSatisfy({ (0..<32).contains($0) }) else {
-            throw ResourceError.rejected("save_button_sound_name_mapping_incomplete")
-        }
-        let soundSlots = try (0..<32).map { index -> String in
-            let slot = Int32(index)
-            guard let name = buttonSoundNames[slot] else { return "" }
-            guard let location = buttonSounds[slot] else {
-                throw ResourceError.rejected("save_button_sound_resource_unavailable")
-            }
-            return try serializedResourceName(name, location: location, repository: repository)
-        }
-
-        let integers = storage.buttonUserIntegers[handle] ?? [:]
-        let userStrings = storage.buttonUserStrings[handle] ?? [:]
-        guard integers.keys.allSatisfy({ (0..<8).contains($0) }),
-              userStrings.keys.allSatisfy({ (0..<8).contains($0) }) else {
-            throw ResourceError.rejected("save_button_user_field_index_outside_profile")
-        }
-
-        var imageFixed = defaultImageFixedRecord()
-        func storeImage(_ value: Int32, at offsets: [Int]) {
-            for offset in offsets { Self.append(value, at: offset, to: &imageFixed) }
-        }
-        let placement = storage.buttonPlacement[handle] ?? [0, 0, 0]
-        guard placement.count == 3 else { throw ResourceError.rejected("save_button_placement_shape") }
-        storeImage(placement[0], at: [0x8fd, 0x909, 0x915])
-        storeImage(placement[1], at: [0x901, 0x90d, 0x919])
-        storeImage(placement[2], at: [0x905, 0x911, 0x91d])
-        if let sp = storage.buttonSP[handle] {
-            guard sp.count == 2 else { throw ResourceError.rejected("save_button_sp_shape") }
-            storeImage(sp[0], at: [0x8c5])
-            storeImage(sp[1], at: [0x8c9])
-        }
-        let scale: [Int32]
-        if let savedScale = storage.savedButtonPlacementScale[handle] {
-            scale = [savedScale.x, savedScale.y]
-        } else {
-            scale = [100, 100]
-        }
-        guard scale.count == 2 else { throw ResourceError.rejected("save_button_scale_shape") }
-        storeImage(scale[0], at: [0x951, 0x955, 0x959])
-        storeImage(scale[1], at: [0x95d, 0x961, 0x965])
-        storeImage(storage.buttonVolumeType[handle] ?? 2, at: [0x8b0])
-        storeImage(storage.buttonTabOrder[handle] ?? 0, at: [0x8cd])
-        storeImage(storage.buttonInputMasks[handle] ?? 0xff, at: [0x8bd])
-        storeImage(storage.buttonOutputMasks[handle] ?? 0xff, at: [0x8c1])
-        if let motion = storage.buttonMotion[handle] {
-            imageFixed[0x9fd] = motion.mode
-            storeImage(motion.strength, at: [0x9f1])
-        }
-        storeImage(storage.buttonSelectedMembers[handle] ?? 0, at: [0x80c])
-        storeImage(0, at: [0x814])
-        storeImage(100, at: [0x8ac])
-        if let startTick = storage.buttonMotionStartTicks[handle] {
-            let elapsed = max(0, storage.visualTicks - startTick)
-            guard let elapsedTicks = Int32(exactly: elapsed) else {
-                throw ResourceError.rejected("save_button_action_elapsed_unavailable")
-            }
-            storeImage(elapsedTicks, at: [0x894])
-            storeImage(0, at: [0x810])
-        }
-        if let snapshot = storage.buttonSavedLayerTimeSnapshots[handle] {
-            guard snapshot.visualTick == storage.visualTicks,
-                  snapshot.times.count == 256, snapshot.auxiliary.count == 256 else {
-                throw ResourceError.rejected("save_button_layer_clock_snapshot_mismatch")
-            }
-            for (index, word) in try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: snapshot.times).enumerated() {
-                Self.append(word, at: 4 + index * 4, to: &imageFixed)
-            }
-            for (index, word) in try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: snapshot.auxiliary).enumerated() {
-                Self.append(word, at: 0x404 + index * 4, to: &imageFixed)
-            }
-        }
-        imageFixed[0x9f9] = (resource != nil || !imageLocations.isEmpty) ? 1 : 0
-        imageFixed[0x9fa] = storage.enabledButtons.contains(handle) ? 1 : 0
-
-        let retainedOpaqueText = storage.savedButtonTextOpaque[handle]
-        let opaqueText = retainedOpaqueText != nil && !storage.dirtySavedButtonText.contains(handle)
-            ? retainedOpaqueText : nil
-        if storage.unknownSavedButtonText.contains(handle) {
-            guard !storage.enabledButtons.contains(handle),
-                  let opaqueText, opaqueText.fixedRecord.count == 189, opaqueText.strings.count == 5 else {
-                throw ResourceError.rejected("saved_button_text_unverified")
-            }
-        }
-        var buttonRecord = opaqueText?.fixedRecord ?? defaultButtonClassRecord()
-        let rectangle = storage.buttonTextBounds[handle] ?? storage.drawableRectangles[handle] ?? [0, 0, 0, 0]
-        guard rectangle.count == 4, rectangle[2] >= rectangle[0], rectangle[3] >= rectangle[1] else {
-            throw ResourceError.rejected("save_button_rectangle_outside_profile")
-        }
-        if opaqueText == nil {
-            for (index, value) in rectangle.enumerated() { Self.append(value, at: 12 + index * 4, to: &buttonRecord) }
-        }
-
-        var strings = opaqueText?.strings ?? Array(repeating: "", count: 5)
-        if opaqueText == nil, let text = storage.buttonText[handle] {
-            guard let candidate = text.primaryTextWriteCandidate() else {
-                throw ResourceError.rejected("save_button_text_state_unmapped")
-            }
-            guard !storage.enabledButtons.contains(handle) || candidate.pending.isEmpty else {
-                throw ResourceError.rejected("save_enabled_button_pending_text_unmapped")
-            }
-            strings = [candidate.displayed, candidate.pending, text.prohibitedLineStart,
-                       text.prohibitedLineEnd, text.ignoredReturnWords]
-            guard let cursor = Int32(exactly: candidate.displayed.utf16.count) else {
-                throw ResourceError.rejected("save_button_text_cursor_outside_profile")
-            }
-            Self.append(cursor, at: 0x44, to: &buttonRecord)
-            let margins = text.textMargins ?? [0, 0]
-            guard margins.count == 2 else { throw ResourceError.rejected("save_button_text_margins_shape") }
-            Self.append(margins[0], at: 0x90, to: &buttonRecord)
-            Self.append(margins[1], at: 0x94, to: &buttonRecord)
-            Self.append(text.kinsokuWordLength ?? 1, at: 0x8c, to: &buttonRecord)
-            if let spacing = text.returnSpacing {
-                Self.append(spacing.0, at: 0x84, to: &buttonRecord)
-                Self.append(spacing.1, at: 0x9d, to: &buttonRecord)
-            }
-            buttonRecord[0x9a] = text.asEnabled ? 1 : 0
-            buttonRecord[0x9b] = text.apEnabled ? 1 : 0
-        }
-        var tail = Data(repeating: 0, count: 42)
-        Self.append(Int32(10), at: 0, to: &tail)
-        tail[8] = storage.buttonCheckVisual[handle, default: 0]
-        tail[9] = storage.buttonLocks[handle, default: 0]
-        let library = try encodeImageLibrary(fixedRecord: imageFixed, sourceName: serializedName,
-            textureSlots: textureSlots, soundNames: soundSlots,
-            auxiliaryNames: Array(repeating: "", count: 32),
-            auxiliaryBytes: Data(storage.buttonLayerAuxiliaryFlags[handle] ?? Array(repeating: 1, count: 256)),
-            generatorRecords: Array(repeating: defaultGeneratorRecord(), count: 4), generatorGroup: "",
-            userIntegers: (0..<8).map { integers[$0] ?? 0 },
-            userStrings: (0..<8).map { userStrings[$0] ?? "" }, finalString: storage.visualAnchorNames[handle] ?? "")
-        return try encodeButtonObjectPayload(baseRecordWord: baseWord, imageLibrary: library,
-            fixedRecord: buttonRecord, strings: strings, buttonTail: tail, v12TextTail: opaqueText?.v12Tail)
-    }
-
-    static func encodeMessageObjectPayload(handle: UInt64, storage: ScriptStorage,
-                                           repository: ScriptRepository?,
-                                           jpegEncoder: (@Sendable (Data) throws -> Data)? = nil) throws -> Data {
-        guard let message = storage.messages[handle],
-              let baseWord = storage.savedObjectBaseWords[handle] else {
-            throw ResourceError.rejected("save_message_object_identity_unavailable")
-        }
-        guard message.generatorFilterRequests.allSatisfy(\.isEmpty),
-              storage.buttonUserIntegers[handle]?.isEmpty != false,
-              storage.buttonSoundNames[handle]?.isEmpty != false,
-              storage.buttonSounds[handle]?.isEmpty != false else {
-            throw ResourceError.rejected("save_message_shared_library_state_unmapped")
-        }
-        guard (message.background == nil) == (message.backgroundName == nil) else {
-            throw ResourceError.rejected("save_message_background_identity_unavailable")
-        }
-        if (message.backgroundSelectedMember == nil) != (message.backgroundMotionStartTick == nil) {
-            throw ResourceError.rejected("save_message_background_motion_identity_unavailable")
-        }
-        if let snapshot = message.backgroundSavedLayerTimeSnapshot {
-            guard snapshot.visualTick == storage.visualTicks,
-                  snapshot.times.count == 256, snapshot.auxiliary.count == 256 else {
-                let source = message.background?.sourceSHA256.prefix(12) ?? "unbound"
-                let member = message.backgroundSelectedMember.map(String.init) ?? "none"
-                throw ResourceError.rejected(
-                    "save_message_background_clock_snapshot_mismatch:source=\(source):member=\(member):extended=\(message.backgroundHasExtendedContainerMetadata ? 1 : 0):flags=\(message.backgroundLayerAuxiliaryFlags?.count ?? 0):animation_speed=\(message.backgroundAnimationSpeed):playback_speed=\(message.backgroundPlaybackSpeed):start=\(message.backgroundMotionStartTick ?? -1):snapshot=\(snapshot.visualTick):visual=\(storage.visualTicks):times=\(snapshot.times.count):aux=\(snapshot.auxiliary.count)")
-            }
-        }
-        guard !message.backgroundHasExtendedContainerMetadata ||
-                message.backgroundLayerAuxiliaryFlags?.count == 256 else {
-            let source = message.background?.sourceSHA256.prefix(12) ?? "unbound"
-            let offset = message.background?.byteOffset ?? -1
-            let member = message.backgroundSelectedMember.map(String.init) ?? "none"
-            throw ResourceError.rejected(
-                "save_message_extended_background_flags_unmapped:source=\(source):offset=\(offset):members=\(message.backgroundMemberCount):member=\(member):flags=\(message.backgroundLayerAuxiliaryFlags?.count ?? 0)")
-        }
-        if message.enabled, message.backgroundSelectedMember != nil {
-            guard message.backgroundSavedLayerTimeSnapshot?.visualTick == storage.visualTicks else {
-                let source = message.background?.sourceSHA256.prefix(12) ?? "unbound"
-                let member = message.backgroundSelectedMember.map(String.init) ?? "none"
-                let snapshot = message.backgroundSavedLayerTimeSnapshot
-                throw ResourceError.rejected(
-                    "save_message_active_background_clock_unmapped:source=\(source):members=\(message.backgroundMemberCount):extended=\(message.backgroundHasExtendedContainerMetadata ? 1 : 0):enabled=\(message.enabled ? 1 : 0):member=\(member):snapshot=\(snapshot.map { String($0.visualTick) } ?? "none"):times=\(snapshot?.times.count ?? 0):aux=\(snapshot?.auxiliary.count ?? 0):visual=\(storage.visualTicks)")
-            }
-        }
-
-        let placement = message.placement ?? [0, 0, 0]
-        let transform = message.transform ?? .init(depth: 0, scale: [100, 100, 100], rotation: [0, 0, 0], loop: 0)
-        guard placement.count == 3, transform.scale.count == 3, transform.rotation.count == 3,
-              transform.depth == 0, transform.rotation == [0, 0, 0], transform.loop == 0,
-              (0..<3).allSatisfy({ (-16_777_216...16_777_216).contains(placement[$0]) &&
-                  (-16_777_216...16_777_216).contains(transform.scale[$0]) }) else {
-            throw ResourceError.rejected("save_message_transform_outside_profile")
-        }
-        guard let text = message.primaryTextWriteCandidate(),
-              let rectangle = message.textBounds, rectangle.count == 4,
-              rectangle[2] >= rectangle[0], rectangle[3] >= rectangle[1],
-              let cursor = Int32(exactly: text.displayed.utf16.count) else {
-            throw ResourceError.rejected("save_message_text_state_unmapped")
-        }
-        let margins = message.textMargins ?? [0, 0]
-        guard margins.count == 2 else { throw ResourceError.rejected("save_message_text_margins_shape") }
-        let kinsoku = message.effectiveKinsokuWordLength ?? 0
-
-        var imageFixed = defaultImageFixedRecord()
-        func storeImage(_ value: Int32, at offsets: [Int]) {
-            for offset in offsets { Self.append(value, at: offset, to: &imageFixed) }
-        }
-        storeImage(placement[0], at: [0x8fd, 0x909, 0x915])
-        storeImage(placement[1], at: [0x901, 0x90d, 0x919])
-        storeImage(placement[2], at: [0x905, 0x911, 0x91d])
-        storeImage(transform.scale[0], at: [0x951, 0x955, 0x959])
-        storeImage(transform.scale[1], at: [0x95d, 0x961, 0x965])
-        storeImage(transform.scale[2], at: [0x969, 0x96d, 0x971])
-        storeImage(message.volumeType ?? 2, at: [0x8b0])
-        storeImage(message.inputMask ?? 0xff, at: [0x8bd])
-        storeImage(message.outputMask ?? 0xff, at: [0x8c1])
-        storeImage(message.drawChannel ?? 0, at: [0x8a0])
-        guard message.backgroundPlaybackSpeed == 100 else {
-            throw ResourceError.rejected("save_message_playback_speed_outside_profile")
-        }
-        storeImage(message.backgroundAnimationSpeed, at: [0x814])
-        storeImage(message.backgroundPlaybackSpeed, at: [0x8ac])
-        storeImage(message.alignment?.0 ?? 0, at: [0x8f1])
-        storeImage(message.alignment?.1 ?? 0, at: [0x8f5])
-        imageFixed[0x9f9] = (message.backgroundDrawGate ?? message.enabled) ? 1 : 0
-        imageFixed[0x9fa] = message.enabled ? 1 : 0
-        if let member = message.backgroundSelectedMember {
-            guard let elapsed = message.backgroundMotionElapsed(at: storage.visualTicks), elapsed >= 0,
-                  let elapsedTicks = Int32(exactly: elapsed / 100) else {
-                throw ResourceError.rejected("save_message_background_elapsed_unavailable")
-            }
-            guard message.backgroundAnimationSpeed == 0, message.backgroundRestoredMotionRemainder == 0 else {
-                throw ResourceError.rejected("save_message_background_clock_outside_profile")
-            }
-            // The host advances supported message backgrounds at normal speed.
-            // 0x5ac11f and 0x5ac1a9 write the action and elapsed time relative to +0x338.
-            storeImage(member, at: [0x808])
-            storeImage(elapsedTicks, at: [0x898])
-        }
-        if let snapshot = message.backgroundSavedLayerTimeSnapshot {
-            for (index, word) in try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: snapshot.times).enumerated() {
-                Self.append(word, at: 4 + index * 4, to: &imageFixed)
-            }
-            for (index, word) in try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: snapshot.auxiliary).enumerated() {
-                Self.append(word, at: 0x404 + index * 4, to: &imageFixed)
-            }
-        }
-
-        let imageNames = message.backgroundBoundImageNames
-        let imageLocations = message.backgroundBoundImages
-        guard Set(imageNames.keys) == Set(imageLocations.keys),
-              imageNames.keys.allSatisfy({ (0..<33).contains($0) }) else {
-            throw ResourceError.rejected("save_message_texture_name_mapping_incomplete")
-        }
-        let textureSlots = try (0..<33).map { index -> TextureSlot in
-            guard let name = imageNames[Int32(index)] else { return .init(name: "", jpeg: nil) }
-            guard let location = imageLocations[Int32(index)] else {
-                throw ResourceError.rejected("save_message_texture_payload_unavailable")
-            }
-            let source = try Self.readTexture(location, storage: storage, repository: repository)
-            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder))
-        }
-        let userStrings = storage.buttonUserStrings[handle] ?? [:]
-        guard userStrings.keys.allSatisfy({ (0..<8).contains($0) }) else {
-            throw ResourceError.rejected("save_message_user_string_index_outside_profile")
-        }
-        let soundNames = Array(repeating: "", count: 32)
-        let library = try encodeImageLibrary(fixedRecord: imageFixed,
-            sourceName: try serializedResourceName(message.backgroundName, location: message.background,
-                repository: repository), textureSlots: textureSlots,
-            soundNames: soundNames, auxiliaryNames: Array(repeating: "", count: 32),
-            auxiliaryBytes: Data(message.backgroundLayerAuxiliaryFlags ?? Array(repeating: 1, count: 256)),
-            generatorRecords: Array(repeating: defaultGeneratorRecord(), count: 4), generatorGroup: "",
-            userIntegers: Array(repeating: 0, count: 8),
-            userStrings: (0..<8).map { userStrings[$0] ?? "" }, finalString: storage.visualAnchorNames[handle] ?? "")
-
-        var messageRecord = Data(repeating: 0, count: 189)
-        Self.append(Int32(11), at: 0, to: &messageRecord)
-        for (index, value) in rectangle.enumerated() { Self.append(value, at: 12 + index * 4, to: &messageRecord) }
-        Self.append(cursor, at: 0x44, to: &messageRecord)
-        Self.append(margins[0], at: 0x90, to: &messageRecord)
-        Self.append(margins[1], at: 0x94, to: &messageRecord)
-        Self.append(kinsoku, at: 0x8c, to: &messageRecord)
-        // With the fixed record at EBP-0xc5, the reader at 0x678ead and
-        // 0x678eb6 restores these two words into object +0xe90 and +0xea9.
-        if let spacing = message.returnSpacing {
-            Self.append(spacing.0, at: 0x84, to: &messageRecord)
-            Self.append(spacing.1, at: 0x9d, to: &messageRecord)
-        }
-        messageRecord[0x9a] = message.asEnabled ? 1 : 0
-        messageRecord[0x9b] = message.apEnabled ? 1 : 0
-        // The UTF-16 cursor separates drawn and queued text in the primary buffer.
-        let strings = [text.displayed + text.pending, "", message.prohibitedLineStart,
-                       message.prohibitedLineEnd, message.ignoredReturnWords]
-        return try encodeMessageObjectPayload(baseRecordWord: baseWord, imageLibrary: library,
-            fixedRecord: messageRecord, strings: strings)
     }
 
     package static func encodeMessageObjectPayload(baseRecordWord: Int32, imageLibrary: Data,
@@ -949,14 +655,14 @@ package enum SaveVisualObjectEncoder {
         return output
     }
 
-    private static func append(_ value: Int32, at offset: Int, to data: inout Data) {
+    static func append(_ value: Int32, at offset: Int, to data: inout Data) {
         var littleEndian = value.littleEndian
         withUnsafeBytes(of: &littleEndian) {
             data.replaceSubrange(offset..<(offset + 4), with: $0)
         }
     }
 
-    private static func serializedResourceName(_ fallback: String?, location: ScriptLocation?,
+    static func serializedResourceName(_ fallback: String?, location: ScriptLocation?,
                                                repository: ScriptRepository?) throws -> String {
         guard let location else { return fallback ?? "" }
         guard let repository else {
@@ -997,11 +703,11 @@ package enum SaveVisualObjectEncoder {
 
     /// 0x4162e8 replaces the saved texture suffix with `.jpg` after the
     /// native writer has encoded its cached bitmap as JPEG.
-    private static func nativeJPEGName(_ name: String) -> String {
+    static func nativeJPEGName(_ name: String) -> String {
         (name as NSString).deletingPathExtension + ".jpg"
     }
 
-    private static func readTexture(_ location: ScriptLocation, storage: ScriptStorage,
+    static func readTexture(_ location: ScriptLocation, storage: ScriptStorage,
                                     repository: ScriptRepository?) throws -> Data {
         if let embedded = storage.savedTextureData[location] { return embedded }
         guard let repository, location.byteLength > 0, location.byteLength <= 16 * 1024 * 1024 else {
@@ -1057,7 +763,7 @@ package enum SaveVisualObjectEncoder {
         return jpeg
     }
 
-    private static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+    static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var littleEndian = value.littleEndian
         withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
     }

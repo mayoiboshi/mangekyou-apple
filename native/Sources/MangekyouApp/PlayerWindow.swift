@@ -1049,8 +1049,7 @@ private actor PlayerSession {
             if machine.moviePlaybackRequest?.resource.sourceSHA256 == Self.makerLogoMovieDigest {
                 completedMakerLogoDuration = duration
             }
-            try machine.acknowledgeMoviePlayback(durationTicks: duration)
-            try machine.advancePlacementClock(ticks: duration)
+            try machine.completeMoviePlayback(durationTicks: duration)
         case .start:
             prepareTitleExit()
             try machine.dispatchStopCallback(pointer: (1100, 360), buttonIndex: 0)

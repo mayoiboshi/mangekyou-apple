@@ -1,5 +1,24 @@
 import Foundation
 
+package struct SaveSystemDataFileLogChange: Encodable, Sendable {
+    package let kind: String
+    package let path: String
+    package let before: Int32?
+    package let after: Int32?
+}
+
+package struct SaveSystemDataFileLogDiff: Encodable, Sendable {
+    package let status: EvidenceStatus
+    package let baselineSHA256: String
+    package let candidateSHA256: String
+    package let baselineEntries: Int
+    package let candidateEntries: Int
+    package let added: Int
+    package let removed: Int
+    package let valueChanged: Int
+    package let changes: [SaveSystemDataFileLogChange]
+}
+
 /// Bounded research decoder for the system-variable section of version-12 data.
 /// Automatic read-history tracking and original runtime restoration are not implemented.
 package struct SaveSystemData {
@@ -116,6 +135,10 @@ package struct SaveSystemData {
         case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
             return binary.subdata(in: 2_969_840..<(2_969_840 + 40)) +
                 binary.subdata(in: 964_227..<(964_227 + 4))
+        case "0432ef79f6538ec87bcb124a04f0dbf3b250b446e3fd49caf54eaa465a92a23a":
+            // The overlay copy directly following the version-12 system-data tag.
+            return binary.subdata(in: 3_472_244..<(3_472_244 + 40)) +
+                binary.subdata(in: 1_463_963..<(1_463_963 + 4))
         default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }
@@ -135,6 +158,47 @@ package struct SaveSystemData {
 
     package func validateScalarBindings() throws -> Int {
         try scalarBindings().count
+    }
+
+    package func fileLogDiff(to candidate: Self) throws -> SaveSystemDataFileLogDiff {
+        var changes: [SaveSystemDataFileLogChange] = []
+        changes.reserveCapacity(min(fileLog.values.count + candidate.fileLog.values.count, 20_000))
+        var added = 0, removed = 0, valueChanged = 0
+        var changePathBytes = 0
+        let keys = Set(fileLog.values.keys).union(candidate.fileLog.values.keys).sorted {
+            $0.lexicographicallyPrecedes($1)
+        }
+        for key in keys {
+            guard let path = String(data: key, encoding: .utf8) else {
+                throw ResourceError.rejected("system_hash_key_unsupported")
+            }
+            let before = fileLog.values[key], after = candidate.fileLog.values[key]
+            guard before != after else { continue }
+            let kind: String
+            switch (before, after) {
+            case (nil, .some):
+                kind = "added"
+                added += 1
+            case (.some, nil):
+                kind = "removed"
+                removed += 1
+            case (.some, .some):
+                kind = "value_changed"
+                valueChanged += 1
+            case (nil, nil):
+                continue
+            }
+            changePathBytes += key.count
+            guard changes.count < 20_000, changePathBytes <= 512 * 1024 else {
+                throw ResourceError.rejected("system_hash_diff_output_limit")
+            }
+            changes.append(.init(kind: kind, path: path, before: before, after: after))
+        }
+        return SaveSystemDataFileLogDiff(
+            status: .verified,
+            baselineSHA256: source.sha256Hex, candidateSHA256: candidate.source.sha256Hex,
+            baselineEntries: fileLog.values.count, candidateEntries: candidate.fileLog.values.count,
+            added: added, removed: removed, valueChanged: valueChanged, changes: changes)
     }
 
     static func encodeNew(from storage: ScriptStorage, headerTemplate: Data, seed: UInt32) throws -> Data {

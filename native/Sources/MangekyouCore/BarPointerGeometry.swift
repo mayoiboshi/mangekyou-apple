@@ -39,7 +39,7 @@ public struct BarPointerGeometry: Sendable {
     }
 }
 
-/// Bounded music-page pointer mapping for the two fixed horizontal bar resources.
+/// Bounded music-page pointer mapping for verified horizontal bar resources.
 /// This models a candidate rectangle and nearest-even conversion; original matrix
 /// transforms and the native hit polygon remain unverified.
 public enum SoundmodeBarPointerCandidate {
@@ -47,8 +47,10 @@ public enum SoundmodeBarPointerCandidate {
                                 trackSize: SIMD2<Int32>) -> Bool {
         let name = asciiLower(callback)
         return name == "@@!seek" &&
-            trackSHA256 == "dfa258edcb8c202d7f14a42cc68063a8e48e91d23a9acf831b9f65c59ee97103" &&
-            trackSize == SIMD2(400, 32) ||
+            ((trackSHA256 == "dfa258edcb8c202d7f14a42cc68063a8e48e91d23a9acf831b9f65c59ee97103" &&
+                trackSize == SIMD2(400, 32)) ||
+             (trackSHA256 == "511be463b891a4d7dc18fb59f55b74ed948828f9734bf2b4aaa88d68d6cd7afa" &&
+                trackSize == SIMD2(292, 17))) ||
             name == "@@!volume" &&
             trackSHA256 == "2a49af71474099d1ee9174d4f8f93f49d438f44f102b2f5c88ecc39675012357" &&
             trackSize == SIMD2(208, 32)

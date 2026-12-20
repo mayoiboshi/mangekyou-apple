@@ -37,14 +37,17 @@ package enum StandaloneVideoClockCandidate {
     }
 
     package static func advance(times: [Int32], auxiliary: [Int32], delta: Int32,
-                                duration: Int32) -> (times: [Int32], auxiliary: [Int32])? {
+                                duration: Int32, loops: Bool = true) -> (times: [Int32], auxiliary: [Int32])? {
         guard times.count == 256, auxiliary.count == 256, duration >= 51,
               (0...50).contains(delta), auxiliary[0] == 0 else { return nil }
         let current = Float(bitPattern: UInt32(bitPattern: times[0]))
         guard current.isFinite, current >= 0, current < Float(duration) else { return nil }
         var next = current + Float(delta)
         guard next.isFinite else { return nil }
-        if next >= Float(duration) { next -= Float(duration) }
+        if next >= Float(duration) {
+            guard loops else { return nil }
+            next -= Float(duration)
+        }
         var updated = times
         updated[0] = Int32(bitPattern: next.bitPattern)
         return (updated, auxiliary)

@@ -21,6 +21,13 @@ final class ScriptTests: XCTestCase {
         let overshoot = try XCTUnwrap(StandaloneVideoClockCandidate.advance(times: times, auxiliary: auxiliary,
                                                                             delta: 25, duration: 3600))
         XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: overshoot.times[0])), 15)
+        // A 202-frame initial pass at 30 Hz has no integral loop period.
+        times[0] = Int32(bitPattern: Float(6732).bitPattern)
+        let last = try XCTUnwrap(StandaloneVideoClockCandidate.advance(
+            times: times, auxiliary: auxiliary, delta: 1, duration: 6734, loops: false))
+        XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: last.times[0])), 6733)
+        XCTAssertNil(StandaloneVideoClockCandidate.advance(
+            times: last.times, auxiliary: auxiliary, delta: 1, duration: 6734, loops: false))
         var delayed = auxiliary
         delayed[0] = 1
         XCTAssertNil(StandaloneVideoClockCandidate.advance(times: times, auxiliary: delayed, delta: 1, duration: 3600))
@@ -62,6 +69,22 @@ final class ScriptTests: XCTestCase {
         let generatorMachine = try run("\\scp,camex\n\\g,0,0,0,100,100,100,0,0,0,0\n\\wait,1")
         XCTAssertEqual(generatorMachine.phase, .waiting)
         XCTAssertNil(generatorMachine.stopReason)
+    }
+
+    func testSnowCameraTfUsesNativeOrdinalRangeAndPreservesOutOfRangeValue() throws {
+        let filter3 = try run("\\scp,camex\n\\tf,3\n\\wait,1", snowCameraTextureFilterProfile: true)
+        XCTAssertEqual(filter3.storage.cameraTextureFilter, 3)
+        XCTAssertTrue(filter3.traces.contains { $0.action == "camera_texture_filter_snow_tabmp10_candidate" })
+
+        let filter4ThenInvalid = try run("\\scp,camex\n\\tf,4\n\\tf,5\n\\wait,1",
+                                         snowCameraTextureFilterProfile: true)
+        XCTAssertEqual(filter4ThenInvalid.storage.cameraTextureFilter, 4)
+        XCTAssertTrue(filter4ThenInvalid.traces.contains {
+            $0.action == "camera_texture_filter_snow_out_of_range_no_change"
+        })
+
+        let legacy = try run("\\scp,camex\n\\tf,3\n\\wait,1")
+        XCTAssertEqual(legacy.storage.cameraTextureFilter, 0)
     }
 
     func testSaveMenuRegexSubstitutionsHandleSpeakerRubyAndTags() throws {
@@ -609,7 +632,7 @@ final class ScriptTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let byteCount = 32 * 1024 * 1024 + 1
+        let byteCount = 64 * 1024 * 1024 + 1
         var payload = Data("OggS".utf8)
         payload.append(Data(repeating: 0, count: byteCount - payload.count))
         let moviePath = "data3.pack/movie.ogv"
@@ -918,6 +941,32 @@ final class ScriptTests: XCTestCase {
         }
     }
 
+    func testP4PreservesObservedNegativeLoopAsInferredPlacementCandidate() throws {
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/owned-image-placement-tests/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let image = Data([1, 2, 3])
+        try image.write(to: directory.appendingPathComponent("image.png"))
+        let script = #"""
+        \gvar,img,sample
+        \scp,sample
+        \l,"image.png"
+        \p2,0,0,1,100,100,0
+        \p4,20,30,1,110,90,100,0,0,0,1,100,-1
+        \wait,100
+        """#
+        let bytes = Data([0xef, 0xbb, 0xbf]) + Data(script.utf8)
+        let root = ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: bytes.sha256Hex)
+        let resource = ScriptModuleReference(logicalPath: "image.png", sourceFile: "image.png", sourceSHA256: image.sha256Hex)
+        let repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: ScriptModuleCatalog(entries: [root, resource]))
+        var machine = try ScriptMachine(program: ScriptProgram(ScriptDocument(data: bytes, relativePath: "root.s")),
+                                        allowExperimental: true, repository: repository, imageLoader: { _ in (10, 10, 1) })
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertNil(machine.stopReason)
+    }
+
     func testSHA256HexUsesCanonicalLowercaseEncoding() {
         XCTAssertEqual(Data().sha256Hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         XCTAssertEqual(Data("abc".utf8).sha256Hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
@@ -952,10 +1001,20 @@ final class ScriptTests: XCTestCase {
     func document(_ text: String) throws -> ScriptDocument {
         try ScriptDocument(data: Data([0xef,0xbb,0xbf]) + Data(text.utf8),relativePath: "owned/scene.s")
     }
-    func run(_ text: String, maximumSteps: Int = 1000, maximumFrames: Int = 64) throws -> ScriptMachine {
+    func run(_ text: String, maximumSteps: Int = 1000, maximumFrames: Int = 64,
+             snowCameraTextureFilterProfile: Bool = false) throws -> ScriptMachine {
         var machine = try ScriptMachine(program: ScriptProgram(document(text)),allowExperimental: true,
             maximumSteps: maximumSteps,maximumFrames: maximumFrames)
+        machine.configureSnowCameraTextureFilterProfile(snowCameraTextureFilterProfile)
         try machine.run(); return machine
+    }
+
+    func testScriptOwnedSkipTimeDoesNotRequireResearchFastForwardMode() throws {
+        let machine = try run("\\skip,250")
+        XCTAssertEqual(machine.phase, .finished)
+        XCTAssertFalse(machine.allowResearchSkipTimeCandidate)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+        XCTAssertEqual(machine.traces.last?.action, "script_skip_time_accumulation_inferred")
     }
 
     func testMovieLineTagEvaluatesIndexedStringParameterInResourcePath() throws {
@@ -1217,6 +1276,253 @@ final class ScriptTests: XCTestCase {
         try zero.advanceClickWait(ticks: zeroElapsed)
         XCTAssertEqual(zero.clickWaitRemaining, 1)
     }
+
+    func testScriptSkipTimeUsesDefaultHostWaitAndZeroClock() throws {
+        var wait = try run(#"""
+        \skip,250
+        \wait,500
+        \wait,1
+        """#)
+        XCTAssertFalse(wait.allowResearchSkipTimeCandidate)
+        XCTAssertEqual(wait.pendingResearchSkipTime, 250)
+        let elapsed = try wait.advanceScriptSkipTimeClockFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 500)
+        try wait.run()
+        XCTAssertEqual(wait.phase, .waiting)
+        XCTAssertEqual(wait.clickWaitRemaining, 1)
+        XCTAssertEqual(wait.pendingResearchSkipTime, 0)
+        XCTAssertEqual(wait.researchSkipTimeConsumed, 250)
+
+        var zero = try run("\\zero\n\\skip,250\n\\wait,251")
+        XCTAssertFalse(zero.allowResearchSkipTimeCandidate)
+        XCTAssertTrue(zero.researchZeroWaitClockPending)
+        XCTAssertEqual(try zero.advanceScriptSkipTimeClockFrame(hostTicks: 1), 250)
+        XCTAssertEqual(zero.pendingResearchSkipTime, 0)
+        XCTAssertEqual(zero.researchSkipTimeConsumed, 250)
+        XCTAssertEqual(zero.clickWaitRemaining, 1)
+    }
+
+    func testScriptZeroClockFrameCompletesShorterWaitOnlyOnce() throws {
+        var machine = try run("\\zero\n\\skip,2600\n\\wait,1000\n\\wait,50")
+        let before = machine.researchVisualTicks
+        XCTAssertEqual(try machine.advanceScriptSkipTimeClockFrame(hostTicks: 100), 2600)
+        XCTAssertEqual(machine.researchVisualTicks - before, 2600)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 2600)
+        try machine.run()
+        XCTAssertEqual(machine.clickWaitRemaining, 50)
+    }
+
+    func testResearchFiniteWaitSkipFrameAddsBaseHostTicksWithoutZeroClock() throws {
+        let source = #"""
+        \skip,250
+        \wait,500
+        \wait,1
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(machine.clickWaitRemaining, 500)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+        XCTAssertFalse(machine.researchZeroWaitClockPending)
+
+        let elapsed = try machine.advanceResearchFiniteWaitSkipFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 500)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        XCTAssertNil(machine.clickWaitRemaining)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(machine.clickWaitRemaining, 1)
+    }
+    func testResearchFiniteWaitZeroSkipTimeAdvancesSingleTimerAndKeepsRemainder() throws {
+        let source = #"""
+        \gvar,int,TimerCalls
+        \gvar,timer,Tick
+        \scp,Tick
+        \t,100
+        \l,@@Tick
+        \e
+        \zero
+        \skip,250
+        \wait,500
+        \ret
+        @@Tick
+        \cal,TimerCalls=TimerCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(machine.clickWaitRemaining, 500)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+        XCTAssertEqual(machine.ticksUntilTimer, 100)
+
+        let elapsed = try machine.advanceResearchFiniteWaitSkipFrame(hostTicks: 100)
+        XCTAssertEqual(elapsed, 250)
+        XCTAssertEqual(machine.phase, .ready)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        XCTAssertEqual(machine.researchWaitZeroClockFrames, 1)
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "TimerCalls"), .integer(1))
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(machine.clickWaitRemaining, 250)
+        XCTAssertEqual(machine.ticksUntilTimer, 50)
+    }
+    func testResearchTimedStopZeroSkipTimeAdvancesSingleTimerAndKeepsRemainder() throws {
+        let source = #"""
+        \gvar,int,TimerCalls
+        \gvar,int,StopCalls
+        \gvar,timer,Tick
+        \scp,Tick
+        \t,100
+        \l,@@Tick
+        \e
+        \zero
+        \skip,250
+        \stop,@@Stop,1000,1000
+        \ret
+        @@Stop
+        \cal,StopCalls=StopCalls+1
+        \ret
+        @@Tick
+        \cal,TimerCalls=TimerCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 1000)
+        XCTAssertEqual(machine.timedStopRequest?.alternateDuration, 1000)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+        XCTAssertEqual(machine.ticksUntilTimer, 100)
+
+        let elapsed = try machine.advanceResearchTimedStopSkipFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 250)
+        XCTAssertEqual(machine.phase, .ready)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 750)
+        XCTAssertEqual(machine.timedStopRequest?.alternateDuration, 750)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        XCTAssertEqual(machine.researchWaitZeroClockFrames, 1)
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "TimerCalls"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "StopCalls"), .integer(0))
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 750)
+        XCTAssertEqual(machine.ticksUntilTimer, 50)
+    }
+    func testResearchTimedStopZeroSkipTimeResumesAtExactExpiry() throws {
+        let source = #"""
+        \gvar,int,TimerCalls,StopCalls,AfterStop
+        \gvar,timer,Tick
+        \scp,Tick
+        \t,100
+        \l,@@Tick
+        \e
+        \zero
+        \skip,250
+        \stop,@@Stop,250,250
+        \cal,AfterStop=1
+        \wait,1
+        @@Stop
+        \cal,StopCalls=1
+        \ret
+        @@Tick
+        \cal,TimerCalls=TimerCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 250)
+
+        let elapsed = try machine.advanceResearchTimedStopSkipFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 250)
+        XCTAssertNil(machine.timedStopRequest)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "TimerCalls"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "StopCalls"), .integer(0))
+        XCTAssertEqual(try machine.value(named: "AfterStop"), .integer(1))
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(machine.clickWaitRemaining, 1)
+        XCTAssertEqual(machine.ticksUntilTimer, 50)
+    }
+    func testResearchTimedStopSkipTimeAddsBaseFrameWithoutZeroClock() throws {
+        let source = #"""
+        \gvar,int,TimerCalls,StopCalls
+        \gvar,timer,Tick
+        \scp,Tick
+        \t,100
+        \l,@@Tick
+        \e
+        \skip,250
+        \stop,@@Stop,1000,1000
+        \ret
+        @@Stop
+        \cal,StopCalls=StopCalls+1
+        \ret
+        @@Tick
+        \cal,TimerCalls=TimerCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertFalse(machine.researchZeroWaitClockPending)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 1000)
+
+        let elapsed = try machine.advanceResearchTimedStopSkipFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 500)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 500)
+        XCTAssertEqual(machine.timedStopRequest?.alternateDuration, 500)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "TimerCalls"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "StopCalls"), .integer(0))
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 500)
+        XCTAssertEqual(machine.ticksUntilTimer, 100)
+    }
+    func testResearchTimedStopSkipFrameWithoutActiveTimer() throws {
+        let source = #"""
+        \gvar,int,StopCalls,AfterStop
+        \skip,250
+        \stop,@@Stop,1000,1000
+        \cal,AfterStop=1
+        \wait,1
+        @@Stop
+        \cal,StopCalls=StopCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 1000)
+
+        let elapsed = try machine.advanceResearchTimedStopSkipFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 500)
+        XCTAssertEqual(machine.timedStopRequest?.duration, 500)
+        XCTAssertEqual(machine.timedStopRequest?.alternateDuration, 500)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        XCTAssertNil(machine.ticksUntilTimer)
+    }
     func testResearchStopCallbackLocationDistinguishesSameFileCallbacks() throws {
         let source = #"""
         \stop,@@!First
@@ -1324,6 +1630,96 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(guarded.phase, .waitingForFrame)
         try guarded.advanceResearchDrawFrame(ticks: 1)
         XCTAssertEqual(guarded.phase, .ready)
+    }
+    func testResearchDrawSkipFrameAdvancesOneTimerAndKeepsRemainder() throws {
+        let source = #"""
+        \gvar,int,TimerCalls,After
+        \gvar,timer,Tick
+        \scp,Tick
+        \t,100
+        \l,@@Tick
+        \e
+        \skip,250
+        \draw,1
+        \cal,After=1
+        \wait,1
+        @@Tick
+        \cal,TimerCalls=TimerCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForFrame)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+        XCTAssertEqual(machine.ticksUntilTimer, 100)
+
+        XCTAssertThrowsError(try machine.advanceResearchDrawFrame(ticks: 100, consumePendingSkipTime: true)) { error in
+            XCTAssertEqual(String(describing: error), "draw_frame_active_timer_unsupported")
+        }
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+
+        try machine.advanceResearchDrawFrame(ticks: 100, consumePendingSkipTime: true,
+            allowSingleCallbackTimer: true)
+        XCTAssertEqual(machine.phase, .ready)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        XCTAssertEqual(machine.researchVisualTicks, 350)
+
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "TimerCalls"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "After"), .integer(1))
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(machine.clickWaitRemaining, 1)
+        XCTAssertEqual(machine.ticksUntilTimer, 50)
+    }
+    func testResearchUntimedEventSkipFrameKeepsStopPendingAndAdvancesOneTimer() throws {
+        let source = #"""
+        \gvar,int,TimerCalls,StopCalls,After
+        \gvar,timer,Tick
+        \scp,Tick
+        \t,100
+        \l,@@Tick
+        \e
+        \if,1\then
+        \zero
+        \skip,250
+        \stop,@@!Wait
+        \end
+        \cal,After=1
+        \wait,1
+        @@!Wait
+        \cal,StopCalls=StopCalls+1
+        \ret
+        @@Tick
+        \cal,TimerCalls=TimerCalls+1
+        \ret
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(source)), allowExperimental: true)
+        machine.allowResearchSkipFrameCandidate = true
+        machine.allowResearchSkipTimeCandidate = true
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertTrue(machine.hasScopedStop)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 250)
+        XCTAssertEqual(machine.ticksUntilTimer, 100)
+
+        let elapsed = try machine.advanceResearchUntimedEventSkipFrame(hostTicks: 250)
+        XCTAssertEqual(elapsed, 250)
+        XCTAssertEqual(machine.phase, .ready)
+        XCTAssertEqual(machine.pendingResearchSkipTime, 0)
+        XCTAssertEqual(machine.researchSkipTimeConsumed, 250)
+        XCTAssertEqual(machine.researchWaitZeroClockFrames, 1)
+        XCTAssertEqual(machine.researchVisualTicks, 250)
+
+        try machine.run()
+        XCTAssertEqual(try machine.value(named: "TimerCalls"), .integer(1))
+        XCTAssertEqual(try machine.value(named: "StopCalls"), .integer(0))
+        XCTAssertEqual(try machine.value(named: "After"), .integer(0))
+        XCTAssertEqual(machine.phase, .waitingForEvent)
+        XCTAssertTrue(machine.hasScopedStop)
+        XCTAssertEqual(machine.ticksUntilTimer, 50)
     }
     func testSystemOutputMaskWriteQueryAndReset() throws {
         let machine = try run(#"""
@@ -1447,10 +1843,47 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(single.phase, .waiting, single.summary.stopReason ?? "unexpected phase")
         XCTAssertEqual(try single.value(named: "Count"), .integer(1))
     }
-    func testListSplitObservedFiveArgumentMode() throws {
+    func testRankedScalarArraysUseRightmostAxisStrideAndPersistDimensions() throws {
+        let machine = try run(#"""
+        \gvar,int,Rows,Columns,Across,Down,Fourth
+        \cal,Rows=2
+        \cal,Columns=3
+        \gvar,int,Grid[Rows,Columns],Space[2,2,2,2]
+        \cal,Grid[1,0]=17
+        \cal,Grid[0,1]=29
+        \cal,Across=Grid[3]
+        \cal,Down=Grid[1]
+        \cal,Space[1,0,0,0]=43
+        \cal,Fourth=Space[8]
+        \gvar,str,Thumbs[1,Columns],Chosen
+        \cal,Thumbs[0,2]="sample"
+        \cal,Chosen=Thumbs[0,2]
+        \wait,1
+        """#)
+        XCTAssertEqual(machine.phase, .waiting, machine.summary.stopReason ?? "unexpected phase")
+        XCTAssertEqual(try machine.value(named: "Across"), .integer(17))
+        XCTAssertEqual(try machine.value(named: "Down"), .integer(29))
+        XCTAssertEqual(try machine.value(named: "Fourth"), .integer(43))
+        XCTAssertEqual(try machine.value(named: "Chosen"), .string("sample"))
+
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0]) + Data(repeating: 0, count: 8)
+        let encoded = try machine.encodeTimedWaitGlobals(template: empty)
+        let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        var restored = try ScriptStorage.stageSavedGlobalScalars(arrays)
+        XCTAssertEqual(try restored.readIndexed("Grid", .coordinates([0, 1])), .integer(29))
+        XCTAssertEqual(try restored.readIndexed("Space", .coordinates([1, 0, 0, 0])), .integer(43))
+        XCTAssertEqual(try restored.readIndexed("Thumbs", .coordinates([0, 2])), .string("sample"))
+        try restored.writeIndexed("Grid", .coordinates([1, 2]), .integer(75))
+        let rewritten = try SaveVariableArrays.encodeCalValValues(template: encoded, storage: restored)
+        let reloaded = try ScriptStorage.stageSavedGlobalScalars(SaveVariableArrays.readCalVal(state: rewritten, at: 0))
+        XCTAssertEqual(try reloaded.readIndexed("Grid", 5), .integer(75))
+        XCTAssertEqual(try reloaded.readIndexed("Grid", .coordinates([1, 2])), .integer(75))
+    }
+    func testListSplitOptionalArguments() throws {
         let machine = try run(#"""
         \gvar,int,Count,EmptyCount,PaddedCount,LongCount
-        \gvar,list,Items[4]
+        \gvar,str,Stripped,Preserved
+        \gvar,list,Items[6]
         \scp,Items[0]
         \ad,",","one,two,",0,0,1
         \?c
@@ -1467,12 +1900,22 @@ final class ScriptTests: XCTestCase {
         \ad,",","one,two,three,four",0,0,3
         \?c
         \cal,LongCount=ResultInt[0]
+        \scp,Items[4]
+        \ad,",","one two,three",1
+        \?s,0
+        \cal,Stripped=ResultStr[0]
+        \scp,Items[5]
+        \ad,",","one two,three",2
+        \?s,0
+        \cal,Preserved=ResultStr[0]
         \wait,1
         """#)
         XCTAssertEqual(try machine.value(named: "Count"), .integer(3))
         XCTAssertEqual(try machine.value(named: "EmptyCount"), .integer(1))
         XCTAssertEqual(try machine.value(named: "PaddedCount"), .integer(3))
         XCTAssertEqual(try machine.value(named: "LongCount"), .integer(4))
+        XCTAssertEqual(try machine.value(named: "Stripped"), .string("onetwo"))
+        XCTAssertEqual(try machine.value(named: "Preserved"), .string("one two"))
     }
     func testMiscExtractExtensionUsesLastPathBoundary() throws {
         let machine = try run(#"""
@@ -1624,6 +2067,28 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(machine.activeStreamPlaybackSnapshots[channel]?.step, firstStep)
         try machine.acknowledgeSoundPlayback()
         XCTAssertTrue(machine.acknowledgeSoundControlChange(change, channel: channel, kind: .volume))
+    }
+
+    func testSnowOrdinaryVOverUnityEnvelopeIsMutedCandidateOnly() {
+        let ordinary = ScriptMachine.snowOrdinaryVEnvelopeCandidate(
+            target: 512, duration: 0, delay: 0, mutedOutput: true)
+        XCTAssertEqual(ordinary.gain, 2)
+        XCTAssertTrue(ordinary.acknowledgeable)
+
+        let audible = ScriptMachine.snowOrdinaryVEnvelopeCandidate(
+            target: 512, duration: 0, delay: 0, mutedOutput: false)
+        XCTAssertEqual(audible.gain, 1)
+        XCTAssertFalse(audible.acknowledgeable)
+
+        let delayed = ScriptMachine.snowOrdinaryVEnvelopeCandidate(
+            target: 512, duration: 100, delay: 10, mutedOutput: true)
+        XCTAssertEqual(delayed.gain, 1)
+        XCTAssertFalse(delayed.acknowledgeable)
+
+        let upper = ScriptMachine.snowOrdinaryVEnvelopeCandidate(
+            target: 16_384, duration: 0, delay: 0, mutedOutput: true)
+        XCTAssertEqual(upper.gain, 64)
+        XCTAssertTrue(upper.acknowledgeable)
     }
 
     func testStreamDurationQueryAcceptsMatchingHostPlaybackProbe() throws {
@@ -1869,6 +2334,13 @@ final class ScriptTests: XCTestCase {
         XCTAssertNil(machine.activeStreamPlaybackSnapshots[request.first])
         XCTAssertEqual(machine.activeStreamPlaybackSnapshots[request.second]?.source, original.source)
         XCTAssertEqual(machine.activeStreamPlaybackSnapshots[request.second]?.step, original.step)
+        let staleVolumeState = machine.soundControlAcknowledgementState(volume, channel: request.first, kind: .volume)
+        XCTAssertFalse(staleVolumeState.playbackActive)
+        XCTAssertFalse(staleVolumeState.tokenMatches)
+        let currentVolumeState = machine.soundControlAcknowledgementState(volume, channel: request.second, kind: .volume)
+        XCTAssertTrue(currentVolumeState.playbackActive)
+        XCTAssertTrue(currentVolumeState.tokenMatches)
+        XCTAssertTrue(currentVolumeState.playbackStepMatches)
         XCTAssertThrowsError(try machine.acknowledgeSoundSwap(.init(first: request.second, second: request.first)))
         XCTAssertEqual(machine.phase, .waitingForSoundSwap)
         try machine.acknowledgeSoundSwap(request)
@@ -1996,6 +2468,10 @@ final class ScriptTests: XCTestCase {
                                         allowExperimental: true, repository: repository)
         try machine.run()
         XCTAssertEqual(machine.moviePlaybackRequest?.volume, 96, "\(machine.summary.stopReason ?? "missing request") \(machine.traces.suffix(4))")
+        try machine.completeMoviePlayback(durationTicks: 1_250)
+        XCTAssertNil(machine.moviePlaybackRequest)
+        XCTAssertEqual(machine.phase, .ready)
+        XCTAssertEqual(machine.researchVisualTicks, 1_250)
     }
 
     func testStandaloneTheoraImageDimensionsRequireMatchingHeader() throws {
@@ -2956,7 +3432,14 @@ final class ScriptTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let source = Data("\\gvar,bar,B\n\\scp,B\n\\l2,\"button.b\",\"track.b\",\"\",0\n\\p,100,200,50\n\\e\n".utf8)
+        let source = Data("""
+        \\gvar,bar,B
+        \\scp,B
+        \\l2,"button.b","track.b","",0
+        \\l2,,"track.b","button.b",0
+        \\p,100,200,50
+        \\e
+        """.utf8)
         let button = Data("button-container".utf8)
         let track = Data("track-container".utf8)
         try source.write(to: directory.appendingPathComponent("root.s"))
@@ -2973,7 +3456,7 @@ final class ScriptTests: XCTestCase {
                                         imageLoader: { _ in (16, 8, 4) })
         try machine.run()
         XCTAssertEqual(machine.phase, .finished)
-        XCTAssertTrue(machine.traces.contains { $0.action == "bar_resources_loaded_candidate" })
+        XCTAssertEqual(machine.traces.count { $0.action == "bar_resources_loaded_candidate" }, 2)
     }
     func testDeleteLocalScalarRevealsOuterBinding() throws {
         let machine = try run("\\gvar,int,x\n\\cal,x=9\n\\sub,@@Work\n\\jmp,@@Done\n@@Work\n\\var,int,t\n\\cal,t=3\n\\del,t\n\\ret\n@@Done")
