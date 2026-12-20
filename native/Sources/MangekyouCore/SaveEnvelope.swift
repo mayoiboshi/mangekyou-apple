@@ -203,19 +203,31 @@ public struct SaveEnvelope: Encodable {
         return seed
     }
 
+    package struct SlotHeaderProfile: Sendable {
+        package let template: Data
+        package let version: Int32
+    }
+
     /// File offsets mapped from PE VAs 0x6908a4 and 0x6b6f50 in the pinned executables.
-    package static func slotHeaderTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
+    package static func slotHeaderProfile(from directory: SafeDirectory, executable: String) throws -> SlotHeaderProfile {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
         let offset: Int
+        let version: Int32
         switch binary.sha256Hex {
         case "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5":
             offset = 2_686_116
+            version = 10
         case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
             offset = 2_843_472
+            version = 11
         default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }
-        return binary.subdata(in: offset..<(offset + 40))
+        return .init(template: binary.subdata(in: offset..<(offset + 40)), version: version)
+    }
+
+    package static func slotHeaderTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
+        try slotHeaderProfile(from: directory, executable: executable).template
     }
 
     private static func payloadChecksum(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
@@ -250,7 +262,11 @@ public struct SaveEnvelope: Encodable {
     package static func encodeSlot(state: Data, metadata: [String], thumbnail: Data,
                                    savedDays: Double, seed: UInt32? = nil,
                                    headerVerification: Data? = nil, packedCodec: UInt32? = nil,
-                                   clearHeaderTemplate: Data? = nil, headerSeed: UInt32? = nil) throws -> Data {
+                                   clearHeaderTemplate: Data? = nil, headerSeed: UInt32? = nil,
+                                   headerVersion: Int32 = 10) throws -> Data {
+        guard (10...11).contains(headerVersion) else {
+            throw ResourceError.rejected("unsupported_slot_header_version")
+        }
         guard metadata.count == 8, savedDays.isFinite, (0..<2_958_466).contains(savedDays),
               state.count <= maxFileBytes, thumbnail.count <= maxFileBytes else {
             throw ResourceError.rejected("save_slot_encoding_bounds")
@@ -265,17 +281,19 @@ public struct SaveEnvelope: Encodable {
         }
         var payload = Data(repeating: 0, count: 138)
         payload.replaceSubrange(0..<10, with: "IMOSAVE110".utf8)
+        let plaintextFeedback = headerVersion == 11
         if let headerVerification {
             guard headerVerification.count == 40 else {
                 throw ResourceError.rejected("save_header_verification_size")
             }
             payload.replaceSubrange(16..<56, with: headerVerification)
         } else if let clearHeaderTemplate, let verificationSeed {
-            var stored = transformState(Data(clearHeaderTemplate.prefix(32)), seed: verificationSeed, encoding: true)
+            var stored = transformState(Data(clearHeaderTemplate.prefix(32)), seed: verificationSeed,
+                                        encoding: true, plaintextFeedback: plaintextFeedback)
             stored.append(contentsOf: clearHeaderTemplate.suffix(8))
             payload.replaceSubrange(16..<56, with: stored)
         }
-        payload[56] = 10
+        withUnsafeBytes(of: headerVersion.littleEndian) { payload.replaceSubrange(56..<60, with: $0) }
         if seed != nil { payload[60] = 1 }
         if let packedCodec {
             payload[61] = 1
@@ -301,7 +319,9 @@ public struct SaveEnvelope: Encodable {
         case 1: packedState = try SaveRunLength.encodeLiterals(state)
         default: throw ResourceError.rejected("unsupported_save_slot_codec")
         }
-        let storedState = seed.map { transformState(packedState, seed: $0, encoding: true) } ?? packedState
+        let storedState = seed.map {
+            transformState(packedState, seed: $0, encoding: true, plaintextFeedback: plaintextFeedback)
+        } ?? packedState
         guard payload.count + 20 + storedState.count + thumbnail.count <= maxFileBytes else {
             throw ResourceError.rejected("save_envelope_size")
         }

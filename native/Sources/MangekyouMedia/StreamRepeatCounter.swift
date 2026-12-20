@@ -17,6 +17,15 @@ package final class StreamRepeatCounter: @unchecked Sendable {
         return requested
     }
 
+    /// The remaining finite repeats, sampled independently of player time.
+    /// A terminal counter cannot establish a new playback pass.
+    package var remainingRepeats: Int32? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard requested > 0, !terminal else { return nil }
+        return remaining
+    }
+
     package func configure(_ repeats: Int32, player: AVAudioPlayer) {
         lock.lock()
         defer { lock.unlock() }

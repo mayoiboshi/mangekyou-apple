@@ -5,17 +5,21 @@ package struct ResearchVideoSaveProfile: Sendable {
     package let sourceSHA256: String
     package let filterSHA256: String
     package let duration: Int32
+    package let maximumStaleSnapshotTicks: Int64
 
-    package init(sourceSHA256: String, filterSHA256: String, duration: Int32) {
+    package init(sourceSHA256: String, filterSHA256: String, duration: Int32,
+                 maximumStaleSnapshotTicks: Int64 = 0) {
         self.sourceSHA256 = sourceSHA256
         self.filterSHA256 = filterSHA256
         self.duration = duration
+        self.maximumStaleSnapshotTicks = maximumStaleSnapshotTicks
     }
 
     func matches(_ source: ScriptLocation, filters: [Int32: String]) -> Bool {
         guard source.sourceSHA256 == sourceSHA256, source.rangeSHA256 == sourceSHA256,
-              source.byteOffset == 0, source.sourceFile.lowercased().hasSuffix(".ogv"),
-              filters.count == 1, let descriptor = filters[0] else { return false }
+              source.byteOffset == 0, source.sourceFile.lowercased().hasSuffix(".ogv") else { return false }
+        if filters.isEmpty { return filterSHA256 == Data().sha256Hex }
+        guard filters.count == 1, let descriptor = filters[0] else { return false }
         return Data(descriptor.utf8).sha256Hex == filterSHA256
     }
 }

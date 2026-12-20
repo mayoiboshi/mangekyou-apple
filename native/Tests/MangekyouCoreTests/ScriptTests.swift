@@ -3,6 +3,22 @@ import Foundation
 @testable import MangekyouCore
 
 final class ScriptTests: XCTestCase {
+    func testCompactTracePreservesResetAndDrawOrderAcrossEviction() throws {
+        for drawAfterReset in [false, true] {
+            let prefix = drawAfterReset ? "\\zero\n\\draw,1\n" : "\\draw,1\n\\zero\n"
+            let script = prefix + "\\gvar,int,Counter\n" +
+                String(repeating: "\\cal,Counter=1\n", count: 2200) + "\\wait,1\n"
+            var machine = try ScriptMachine(program: ScriptProgram(document(script)),
+                                            allowExperimental: true, retainFullTrace: false)
+            try machine.run()
+            XCTAssertEqual(machine.phase, .waiting)
+            let zero = try XCTUnwrap(machine.lastClockResetTrace)
+            let draw = try XCTUnwrap(machine.lastDrawRequestSequence)
+            XCTAssertLessThan(max(zero.sequence, draw), try XCTUnwrap(machine.traces.first).sequence)
+            XCTAssertEqual(draw > zero.sequence, drawAfterReset)
+        }
+    }
+
     func testStandaloneVideoClockCandidateWrapsAtLoopBoundary() throws {
         var times = [Int32](repeating: 0, count: 256)
         let auxiliary = [Int32](repeating: 0, count: 256)
@@ -25,6 +41,15 @@ final class ScriptTests: XCTestCase {
         delayed[0] = 1
         XCTAssertNil(StandaloneVideoClockCandidate.advance(times: times, auxiliary: delayed, delta: 1, duration: 3600))
     }
+    func testFifthTitleQuotedGeneratorFieldsSurviveBothSeparators() throws {
+        let operation = #"genfilter:"mode:sin,cycle:100",reset:1"#
+        let items = ScriptStringList.splitUnquoted(operation, separator: ",", honorQuotes: true)
+        XCTAssertEqual(items, [#"genfilter:"mode:sin,cycle:100""#, "reset:1"])
+        let filter = try XCTUnwrap(items.first)
+        XCTAssertEqual(ScriptStringList.splitUnquoted(filter, separator: ":", honorQuotes: true),
+                       ["genfilter", #""mode:sin,cycle:100""#])
+    }
+
     func testCameraFilterAndPriorityUseBoundCameraWithoutLocalInitFlag() throws {
         let filterMachine = try run(#"""
         \scp,camex
@@ -388,7 +413,7 @@ final class ScriptTests: XCTestCase {
             XCTAssertEqual(try machine.value(named: name), .integer(value))
         }
         XCTAssertTrue(try machine.commitHeadlessMessageOutput())
-        XCTAssertTrue(try XCTUnwrap(machine.messageTextLayers.first).unhandledDirectives.contains("config_message_alpha"))
+        XCTAssertFalse(try XCTUnwrap(machine.messageTextLayers.first).unhandledDirectives.contains("config_message_alpha"))
         XCTAssertTrue(try XCTUnwrap(machine.messageTextLayers.first).unhandledDirectives.contains("config_display_state"))
     }
     func testInitialDisplayQueriesUseConfiguredValuesAndFallbacks() throws {
@@ -411,7 +436,7 @@ final class ScriptTests: XCTestCase {
                            byteLength: 1, rangeSHA256: "range", lineNumber: 1)
         }
         func snapshot(_ name: String, filter: String? = nil) -> ScriptMachine.ResearchActiveAudioSnapshot {
-            .init(kind: "stream", index: 1, source: location(name), playbackStartStep: 1,
+            .init(kind: "stream", index: 1, source: location(name), requestedSourceNameSHA256: nil, playbackStartStep: 1,
                   probedDurationMilliseconds: 100, loopRequest: 0, filterRequest: filter, volumeFilterCandidate: nil,
                   filterChainCandidateText: nil,
                   volumeType: 0, appliedVolumeType: 0, volumeTarget: 128, volumeDuration: 0,
@@ -852,13 +877,16 @@ final class ScriptTests: XCTestCase {
     }
 
     func testMessagePreviewRetainsLineEndOverridesThatCanAffectText() throws {
-        for (text, expected) in [("name", []), ("0", ["kwe", "kwl"]), ("（name", ["kwe", "kwl"])] {
+        let cases = [("name", true, []), ("0", true, ["kwe", "kwl"]),
+                     ("（name", true, ["kwe", "kwl"]), ("（名", false, ["kwe"])]
+        for (text, setReserve, expected) in cases {
+            let reserve = setReserve ? "\\kwl,1" : ""
             let script = #"""
             \gvar,msg,sample
             \scp,sample
             \ts,0,0,240,80
             \kwe,0
-            \kwl,1
+            \#(reserve)
             \p,0,0,1
             \e
             \o,"\#(text)"
@@ -873,6 +901,38 @@ final class ScriptTests: XCTestCase {
             let layer = try XCTUnwrap(machine.messageTextLayers.first)
             XCTAssertEqual(layer.unhandledDirectives, expected, text)
             XCTAssertEqual(layer.lineBreakCandidate?.reserve, expected.isEmpty ? nil : 1, text)
+        }
+    }
+
+    func testZeroMessageSpacingNormalizesOnlyAnUnambiguousSingleLine() throws {
+        let cases: [(String, Int, Int, Bool)] = [
+            ("name", 240, 0, true), ("0", 240, 0, false),
+            ("（名", 240, 0, false), ("name", 8, 0, false), ("name", 240, -1, false)
+        ]
+        for (text, width, spacing, normalized) in cases {
+            let script = #"""
+            \gvar,msg,sample
+            \scp,sample
+            \ts,0,0,\#(width),80
+            \kwe,0
+            \ns,\#(spacing),\#(spacing)
+            \p,0,0,1
+            \e
+            \o,"\#(text)"
+            \if,1\then
+            \stop,@@!Resume
+            \end
+            @@!Resume
+            \ret
+            """#
+            var machine = try run(script)
+            XCTAssertTrue(try machine.commitHeadlessMessageOutput())
+            let layer = try XCTUnwrap(machine.messageTextLayers.first)
+            XCTAssertEqual(layer.returnSpacing == nil, normalized, text)
+            XCTAssertEqual(layer.lineBreakCandidate == nil, normalized, text)
+            let raw = try XCTUnwrap(machine.researchMessageLayoutState(layer.id))
+            XCTAssertEqual(raw.spacing, [Int32(spacing), Int32(spacing)])
+            if !normalized { XCTAssertTrue(layer.unhandledDirectives.contains("kwe"), text) }
         }
     }
 
@@ -1918,11 +1978,18 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(try machine.value(named: "Volume"), .integer(123))
     }
 
+    func testBoundedNaturalHostStepQuotaCapsSliceOnly() {
+        XCTAssertEqual(ScriptMachine.boundedNaturalHostStepQuota(maximumSteps: 5_000_000, boundedNatural: true), 65_536)
+        XCTAssertEqual(ScriptMachine.boundedNaturalHostStepQuota(maximumSteps: 32_000, boundedNatural: true), 32_000)
+        XCTAssertEqual(ScriptMachine.boundedNaturalHostStepQuota(maximumSteps: 5_000_000, boundedNatural: false), 5_000_000)
+    }
+
     func testDirectSoundCooldownUsesSignedWrappingMilliseconds() {
         XCTAssertFalse(DirectSoundTiming.permitsPlayback(now: 149, previous: 100, lockMilliseconds: 50))
         XCTAssertTrue(DirectSoundTiming.permitsPlayback(now: 150, previous: 100, lockMilliseconds: 50))
         XCTAssertTrue(DirectSoundTiming.permitsPlayback(now: 30, previous: UInt32.max - 20, lockMilliseconds: 50))
         XCTAssertFalse(DirectSoundTiming.permitsPlayback(now: 0x80000000, previous: 0, lockMilliseconds: 50))
+        XCTAssertTrue(DirectSoundTiming.permitsPlayback(now: 0x80000000, previous: nil, lockMilliseconds: 50))
     }
 
     func testStreamChannelObservedUpperBound() throws {
@@ -2679,6 +2746,61 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(machine.phase, .finished)
         XCTAssertTrue(machine.traces.contains { $0.action == "file_log_path_remove_candidate" })
     }
+    func testImageSlotFileLoadRecordsResolvedNameOnlyWhenEnabled() throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(".build/image-slot-file-log-test/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let script = Data(#"""
+        \gvar,img,Picture
+        \scp,flog
+        \i
+        \a,"cg"
+        \scp,Picture
+        \l,"base.png"
+        \li,0,"cg/overlay.png"
+        \li,1,"other.png"
+        """#.utf8)
+        let base = Data("base".utf8), overlay = Data("overlay".utf8), other = Data("other".utf8)
+        let files = [("root.s", script), ("base.png", base), ("cg/overlay.png", overlay), ("other.png", other)]
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("cg"), withIntermediateDirectories: true)
+        for (name, data) in files { try data.write(to: directory.appendingPathComponent(name)) }
+        let catalog = try ScriptModuleCatalog(entries: files.map {
+            ScriptModuleReference(logicalPath: $0.0, sourceFile: $0.0, sourceSHA256: $0.1.sha256Hex)
+        })
+        let repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
+        let program = try ScriptProgram(ScriptDocument(data: script, relativePath: "root.s"))
+        for enabled in [false, true] {
+            var machine = try ScriptMachine(program: program, allowExperimental: true, repository: repository,
+                                            imageLoader: { _ in (16, 16, 1) })
+            machine.allowImageFileLogCandidate = enabled
+            try machine.run()
+            XCTAssertEqual(machine.phase, .finished, machine.summary.stopReason ?? "")
+            XCTAssertEqual(machine.storage.fileLogValues[Data("cg\\overlay.png".utf8)], enabled ? 1 : nil)
+            XCTAssertNil(machine.storage.fileLogValues[Data("other.png".utf8)])
+            XCTAssertTrue(machine.traces.contains { $0.action == "image_slot_bind_candidate" })
+        }
+    }
+    func testRestoredFileLogRegistrationPreservesAnExistingLock() throws {
+        var machine = try ScriptMachine(program: ScriptProgram(document(#"""
+        \scp,flog
+        \i
+        \a,"cg"
+        \lk,1
+        """#)), allowExperimental: true)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .finished)
+        let staged = ScriptMachine.SavedExecutionCandidate(program: machine.program, index: machine.pc,
+            storage: machine.storage, repository: nil, wait: nil, clickInitial: nil, stopLabel: nil,
+            streamNames: [:], directNames: [:], streamFilters: [:])
+        let owner = machine
+        try owner.restoreFileLogRegistration(&machine, staged: staged)
+        XCTAssertEqual(machine.storage.fileLogPaths, ["cg"])
+        XCTAssertEqual(machine.storage.fileLogLocked, true)
+        XCTAssertEqual(try machine.storage.recordImageFileLogCandidate("cg/scene.jpg"), .locked)
+        XCTAssertTrue(machine.storage.fileLogValues.isEmpty)
+    }
     func testImageFileLogCandidateMatchesRegisteredPathAndHonorsLock() throws {
         var storage = ScriptStorage()
         try storage.addFileLogPath("CG\\Scene")
@@ -3180,5 +3302,26 @@ extension ScriptTests {
         XCTAssertNil(SoundmodeBarPointerCandidate.value(callback: "@@!Seek",
             trackSHA256: "unknown", trackSize: SIMD2(400, 32), origin: SIMD2(210, 92),
             maximum: 100_000, pointer: SIMD2(410, 108)))
+    }
+}
+
+extension ScriptTests {
+    func testActiveStreamMaskTracksChannelMutationsAndCopies() throws {
+        var storage = ScriptStorage()
+        let first = ScriptStorage.soundHandle
+        guard case .object(let last) = try storage.readIndexed("snd", 31) else {
+            return XCTFail("expected stream handle")
+        }
+        let direct = ScriptStorage.directSoundHandle(0)
+        storage.soundChannels[first] = .init(playing: true)
+        storage.soundChannels[last] = .init(playing: true)
+        storage.soundChannels[direct] = .init(playing: true)
+        XCTAssertEqual(storage.activeStreamMask, 0x8000_0001)
+        var copy = storage
+        copy.soundChannels[first]?.playing = false
+        XCTAssertEqual(copy.activeStreamMask, 0x8000_0000)
+        XCTAssertEqual(storage.activeStreamMask, 0x8000_0001)
+        copy.soundChannels = [:]
+        XCTAssertEqual(copy.activeStreamMask, 0)
     }
 }

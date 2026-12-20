@@ -159,21 +159,25 @@ struct ScriptStringList: Sendable {
         return nil
     }
 
-    // The native helper at 0x4e281c counts brackets even with quote parsing off.
-    static func splitUnquoted(_ input: String, separator: Character, stripSpacing: Bool = false) -> [String] {
+    // The fifth-title splitter at 0x4e65b4 retains quote characters and
+    // tests both quote state and bracket depth before accepting a delimiter.
+    static func splitUnquoted(_ input: String, separator: Character, stripSpacing: Bool = false,
+                              honorQuotes: Bool = false) -> [String] {
         var fields: [String] = []
         var depth = 0
+        var quoted = false
         var field = ""
         var lastWasSeparator = false
         let delimiter = separator.unicodeScalars.first
         for scalar in input.unicodeScalars {
             if stripSpacing, scalar == " " || scalar == "\t" || scalar.value == 0xa0 { continue }
             switch scalar {
+            case "\"" where honorQuotes: quoted.toggle()
             case "(", "[", "{": depth += 1
             case ")", "]", "}": depth -= 1
             default: break
             }
-            if depth == 0, scalar == delimiter {
+            if depth == 0, !quoted, scalar == delimiter {
                 fields.append(field)
                 field = ""
                 lastWasSeparator = true
