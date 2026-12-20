@@ -20,6 +20,7 @@ public struct ScriptStringListSummary: Encodable, Sendable {
 
 /// Distinct from the table component: no comment filter or empty-marker conversion.
 struct ScriptStringList: Sendable {
+    private static let maximumLineBytes = ScriptTextLimits.maximumValueBytes
     private(set) var rawLines: [String] = []
     private var lineLocations: [ScriptLocation] = []
     private var firstValues: [Data: String] = [:]
@@ -30,7 +31,7 @@ struct ScriptStringList: Sendable {
 
     mutating func append(_ text: String, at location: ScriptLocation) throws {
         let bytes = text.utf8.count
-        guard rawLines.count < 10_000, bytes <= 8192,
+        guard rawLines.count < 10_000, bytes <= Self.maximumLineBytes,
               !text.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0.value == 0 }) else {
             throw ResourceError.rejected("list_append_line_outside_profile")
         }
@@ -45,7 +46,7 @@ struct ScriptStringList: Sendable {
         guard index >= 0, Int(index) < rawLines.count else {
             throw ResourceError.rejected("list_line_index_out_of_range")
         }
-        guard text.utf8.count <= 8192,
+        guard text.utf8.count <= Self.maximumLineBytes,
               !text.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0.value == 0 }) else {
             throw ResourceError.rejected("list_write_line_outside_profile")
         }
@@ -58,19 +59,19 @@ struct ScriptStringList: Sendable {
             return (String(line[..<equal]), String(line[line.index(after: equal)...]), source)
         }
     }
-    mutating func setValue(_ value: String, for name: String, at location: ScriptLocation) throws {
-        guard !name.isEmpty, !name.contains("="), name.unicodeScalars.allSatisfy(\.isASCII) else {
+    mutating func setValue(_ value: String, for name: String, at location: ScriptLocation,
+                           locale: Locale? = nil) throws {
+        guard !name.isEmpty, !name.contains("="), locale != nil || name.unicodeScalars.allSatisfy(\.isASCII) else {
             throw ResourceError.rejected("list_write_name_outside_profile")
         }
         let text = name + "=" + value
-        guard text.utf8.count <= 8192,
+        guard text.utf8.count <= Self.maximumLineBytes,
               !text.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0.value == 0 }) else {
             throw ResourceError.rejected("list_write_line_outside_profile")
         }
-        let key = asciiLower(name)
         if let index = rawLines.firstIndex(where: { line in
-            line.firstIndex(of: "=").map { asciiLower(String(line[..<$0])) == key } ?? false
-        }), let entry = entries.firstIndex(where: { asciiLower($0.0) == key }) {
+            line.firstIndex(of: "=").map { Self.namesMatch(String(line[..<$0]), name, locale: locale) } ?? false
+        }), let entry = entries.firstIndex(where: { Self.namesMatch($0.0, name, locale: locale) }) {
             generatedBytes += max(0, text.utf8.count - rawLines[index].utf8.count)
             rawLines[index] = text
             lineLocations[index] = location
@@ -97,7 +98,7 @@ struct ScriptStringList: Sendable {
             let a = source.scalars[start].bytes.lowerBound
             let b = source.scalars[next-1].bytes.upperBound
             let location = source.location(a..<b,line: number)
-            guard text.utf8.count <= 8192 else { throw ScriptTableFailure(code: "list_line_length_limit",location: location) }
+            guard text.utf8.count <= Self.maximumLineBytes else { throw ScriptTableFailure(code: "list_line_length_limit",location: location) }
             var nameSHA: String?, valueSHA: String?, comparison: EvidenceStatus = .notTested
             if let equal = text.firstIndex(of: "=") {
                 let name = String(text[..<equal]), value = String(text[text.index(after: equal)...])
@@ -135,14 +136,25 @@ struct ScriptStringList: Sendable {
         return rawLines[Int(index)]
     }
 
-    func value(for name: String) throws -> String? {
-        guard name.unicodeScalars.allSatisfy({ $0.value < 128 }) else { throw ResourceError.rejected("list_non_ascii_name_comparison_unverified") }
-        let key = Data(asciiLower(name).utf8)
+    private static func namesMatch(_ lhs: String, _ rhs: String, locale: Locale?) -> Bool {
+        if let locale {
+            // Japanese Foundation collation also equates hiragana and katakana.
+            // Fold case and width explicitly while retaining the kana distinction.
+            let options: String.CompareOptions = [.caseInsensitive, .widthInsensitive]
+            return lhs.folding(options: options, locale: locale) == rhs.folding(options: options, locale: locale)
+        }
+        return asciiLower(lhs).utf8.elementsEqual(asciiLower(rhs).utf8)
+    }
+
+    func value(for name: String, locale: Locale? = nil) throws -> String? {
+        guard locale != nil || name.unicodeScalars.allSatisfy(\.isASCII) else {
+            throw ResourceError.rejected("list_non_ascii_name_comparison_unverified")
+        }
         for (candidate,value,location) in entries {
-            guard candidate.unicodeScalars.allSatisfy({ $0.value < 128 }) else {
+            guard locale != nil || candidate.unicodeScalars.allSatisfy(\.isASCII) else {
                 throw ScriptTableFailure(code: "list_name_locale_comparison_required",location: location)
             }
-            if Data(asciiLower(candidate).utf8) == key { return value.isEmpty ? nil : value }
+            if Self.namesMatch(candidate, name, locale: locale) { return value.isEmpty ? nil : value }
         }
         return nil
     }

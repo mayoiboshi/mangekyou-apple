@@ -8,6 +8,11 @@ public enum ScriptValue: Sendable, Equatable {
     public var integer: Int32? { if case .integer(let value) = self { return value }; return nil }
 }
 
+enum ScriptTextLimits {
+    // A fifth-title album index contains bounded 17,536-byte list lines.
+    static let maximumValueBytes = 32 * 1024
+}
+
 /// Experimental expression model with explicit indexed storage. No host eval, object coercions or update operators.
 public indirect enum ScriptExpression: Sendable {
     case literal(String)
@@ -50,6 +55,21 @@ public indirect enum ScriptExpression: Sendable {
                                          cost: 64 + size * 8)
         }
         return value
+    }
+
+    static func parseCallArgument(_ text: String) throws -> Self {
+        let expression = try parse(text)
+        guard case .literal(let raw) = expression, raw == text,
+              raw.utf8.contains(where: { !(48...57).contains($0) }),
+              raw.range(of: #"\A[0-9]+[A-Za-z_][A-Za-z0-9_]*\z"#,
+                        options: .regularExpression) != nil else { return expression }
+        do {
+            _ = try integerLiteral(raw)
+            return expression
+        } catch ResourceError.rejected("invalid_integer_digits_or_range") {
+            // The call dispatcher retains direct route tokens such as 04a in ParamStr.
+            return .string(raw)
+        }
     }
 
     private func validate(root: Bool, depth: Int) throws {
@@ -120,7 +140,7 @@ public indirect enum ScriptExpression: Sendable {
                 case .integer(let number): right = String(number)
                 case .object: throw ResourceError.rejected("unverified_string_or_object_operator")
                 }
-                guard left.utf8.count + right.utf8.count <= 8192 else {
+                guard left.utf8.count + right.utf8.count <= ScriptTextLimits.maximumValueBytes else {
                     throw ResourceError.rejected("string_value_limit")
                 }
                 return .string(left + right)
@@ -131,6 +151,31 @@ public indirect enum ScriptExpression: Sendable {
             }
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
+            }
+            // inferred title-02: gvar,str declares ExtraMode as string, cal writes a
+            // numeric value, and title/main.s:219 compares ExtraMode==1. The mirror
+            // path in writeElement fills the numeric field of string values, so the
+            // candidate equality compares that numeric field when one side is integer
+            // and the string side has an integer text cache.
+            if op == "==" || op == "!=", case .string(let left) = av, case .integer(let right) = bv,
+               let number = Self.integerTextCache(left) {
+                return .integer((op == "==" ? number == right : number != right) ? 1 : 0)
+            }
+            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv,
+               let number = Self.integerTextCache(right) {
+                return .integer((op == "==" ? left == number : left != number) ? 1 : 0)
+            }
+            // inferred title-02: avg/imoscripter_chara.s:301 compares the integer
+            // ResultInt[0] with the empty string literal. No other title-02 script
+            // mixes integer and non-numeric text in ==/!=. Use the decimal text
+            // form of the integer for this otherwise-unverified mixed comparison.
+            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv {
+                let equal = asciiLower(String(left)).utf8.elementsEqual(asciiLower(right).utf8)
+                return .integer((op == "==" ? equal : !equal) ? 1 : 0)
+            }
+            if op == "==" || op == "!=", case .string(let left) = av, case .integer(let right) = bv {
+                let equal = asciiLower(left).utf8.elementsEqual(asciiLower(String(right)).utf8)
+                return .integer((op == "==" ? equal : !equal) ? 1 : 0)
             }
             guard let left = av.integer, let right = bv.integer else { throw ResourceError.rejected("unverified_string_or_object_operator") }
             let value: Int32
@@ -190,7 +235,7 @@ private struct ExpressionToken {
 private struct ExpressionParser {
     static let groups = [["*","/","%"],["+","-"],["<<",">>"],["^","&","|"],["==","!=","<=",">=",">","<"],["&&","||"],["="]]
     static let binding = Dictionary(uniqueKeysWithValues: groups.enumerated().flatMap { i, group in group.map { ($0,(groups.count-i)*10) } })
-    static let operators = (groups.flatMap { $0 } + ["++","--"]).sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
+    static let operators = (groups.flatMap { $0 } + ["++","--","!"]).sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
     var tokens: [ExpressionToken] = []
     var index = 0
     var nodes = 0
@@ -227,7 +272,14 @@ private struct ExpressionParser {
         nodes += 1; guard nodes <= 2048 else { throw ResourceError.rejected("expression_node_limit") }
         let token = tokens[index]; index += 1
         var left: ScriptExpression
-        if token.kind == 1 { left = .string(token.text) }
+        if token.kind == 2, token.text == "!" {
+            // inferred title-02: avg/imoscripter_custom.s:531 and :572 test
+            // ResultInt[0]==! immediately after querying ?skp (0 or 1) and
+            // return when the skip flag is set. The bare bang is treated as
+            // the truthy integer 1 used by the surrounding ?skp checks.
+            left = .literal("1")
+        }
+        else if token.kind == 1 { left = .string(token.text) }
         else if token.kind == 0 {
             if token.text.first?.isNumber == true || token.text.first == "$" { left = .literal(token.text) }
             else {
