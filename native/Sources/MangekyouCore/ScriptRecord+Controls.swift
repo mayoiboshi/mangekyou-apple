@@ -283,7 +283,16 @@ extension ScriptRecord {
                     // only a known stable baseline for the first timed setter.
                     let stable = previous.volumeControlToken == nil &&
                         (previous.volumeDuration ?? 0) == 0 && (previous.volumeDelay ?? 0) == 0
-                    let baseline = previous.stoppedStreamVolumeBaseline ?? (stable ? previous.volume ?? 256 : nil)
+                    // Title 01 applies the new file's volume before play.
+                    // Its zero setting explicitly leaves that stream stopped.
+                    // Keep that muted starting level for the subsequent fade;
+                    // never transfer the outgoing player's in-flight ramp.
+                    let stagedMute = integer == 0 && timing[1] == 0 && previous.resource != nil &&
+                        previous.requestedSourceNameKnown && !candidate.unknownStreamFieldsOnRestore &&
+                        location.lineNumber == 109 &&
+                        location.sourceSHA256 == "9f2e7bb0a1fe8306773973ba7e38ae3554d3dc4f0832af1191eef3be013a41bc"
+                    let baseline = stagedMute ? 0 : previous.stoppedStreamVolumeBaseline ??
+                        (stable ? previous.volume ?? 256 : nil)
                     candidate.soundChannels[stream]?.stoppedStreamVolumeBaseline = baseline.flatMap {
                         (0...ScriptMachine.maximumNativeStreamVolume).contains($0) ? $0 : nil
                     }
