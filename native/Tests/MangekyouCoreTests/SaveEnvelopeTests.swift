@@ -202,6 +202,23 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: [Int32(bitPattern: Float.nan.bitPattern)]))
     }
 
+    func testStopBeforeElsePreservesActiveTrueArmLayout() throws {
+        let source = Data("@@Start\n\\scp,sys\n\\if,1\\then\n\\stop,@@!Avg_MessageWaitAutoOnStop\r\n\t\\else\n\\cal,0\n\\end\n\\wait,1\n@@!Avg_MessageWaitAutoOnStop\n\\play\n\\ret\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "branch.s"))
+        var live = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
+        try live.run()
+        XCTAssertEqual(live.phase, .waitingForEvent)
+        let thread = try live.encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64))
+        let reader = try SaveReaderCursor(threadState: thread)
+        let position = try program.sourcePosition(for: reader, anchor: program.document.records[0].location)
+        try program.validateSavedStop(position, label: "@@!Avg_MessageWaitAutoOnStop")
+        let next = try program.savedResumeIndex(position, reader: reader)
+        XCTAssertEqual(next, live.pc)
+        XCTAssertEqual(program.document.records[next].kind, .layout)
+        XCTAssertEqual(program.document.records[next + 1].command, "else")
+        XCTAssertEqual(program.ancestors[next], live.storage.frames[0].controls)
+    }
+
     func testPlainStopWaitThreadAndCallbackRoundTrip() throws {
         let source = Data("@@Start\n\\scp,sys\n\\stop,@@!Imo_MesWaitAutoOnStop\n\\lk,0\n\\scp,\n\\cal,7\n\\clk\n@@!Imo_MesWaitAutoOnStop\n\\play\n\\ret\n".utf8)
         let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "stop.s"))
