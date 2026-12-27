@@ -18,7 +18,7 @@ extension ScriptImageRecipe {
         }
     }
 
-    private static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
+    static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
         switch mode {
         case 1: return fraction
         case 3, 4, 8:
@@ -306,6 +306,11 @@ extension ScriptImageRecipe {
                 } else {
                     key.translationUnsupported = true
                 }
+            }
+            if key.type == 4, key.dual_texture_raw_inputs?.layout == "ablayer18",
+               selectedMember == 0, index + 1 < layer.count {
+                Self.sampleFirstTitleRaster(&key, next: layer[index + 1], source: container.sourceSHA256,
+                                            time: sampleTime)
             }
             if let mode = key.source_area_mode_input, let flag = key.source_area_interpolation_flag,
                let source = key.source_areas?.first, source.count == 4,
