@@ -128,7 +128,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
     let dragTarget: DragTarget?
     let onWheel: ((Int32) -> Void)?
     let onDrag: ((Int32) -> Void)?
-    let onRestoreDialogue: (() -> Void)?
+    let onSecondaryClick: (() -> Void)?
     let stopFastForwardTarget: CGRect?
     let onStopFastForward: (() -> Void)?
 
@@ -138,7 +138,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         view.dragTarget = dragTarget
         view.onWheel = onWheel
         view.onDrag = onDrag
-        view.onRestoreDialogue = onRestoreDialogue
+        view.onSecondaryClick = onSecondaryClick
         view.stopFastForwardTarget = stopFastForwardTarget
         view.onStopFastForward = onStopFastForward
     }
@@ -149,7 +149,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         override var isFlipped: Bool { true }
         var onWheel: ((Int32) -> Void)?
         var onDrag: ((Int32) -> Void)?
-        var onRestoreDialogue: (() -> Void)?
+        var onSecondaryClick: (() -> Void)?
         var stopFastForwardTarget: CGRect?
         var onStopFastForward: (() -> Void)?
         var dragTarget: DragTarget?
@@ -186,9 +186,9 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
             let position = convert(event.locationInWindow, from: nil)
             let viewport = PlayerViewport(bounds.size)
             if event.type == .rightMouseUp {
-                guard let onRestoreDialogue, visibleRect.contains(position),
+                guard let onSecondaryClick, visibleRect.contains(position),
                       viewport.canvasPoint(position) != nil else { return false }
-                onRestoreDialogue()
+                onSecondaryClick()
                 return true
             }
             if event.type == .leftMouseDown, let onStopFastForward, visibleRect.contains(position),
@@ -1246,6 +1246,7 @@ private actor PlayerSession {
              streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:],
              streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:],
              fifthSampler: FifthSaveAudio,
+             pauseStoryVoice: @MainActor @Sendable (UInt64) -> Void,
              presentTimedFrame: @MainActor @Sendable (PlayerState) -> Void,
              captureScene: @MainActor @Sendable (PlayerState, Int32) throws -> Data,
              updateFilter: @MainActor @Sendable (ScriptMachine.SoundFilterRequest, UUID, Data) throws -> Void,
@@ -1283,7 +1284,8 @@ private actor PlayerSession {
                 try task.dispatchLoadMenuEscape()
             }
             let initial = try advanceSystemLoadTask(task)
-            let status = try await runSystemLoadWaits(initial, presentTimedFrame: presentTimedFrame, captureScene: captureScene)
+            let status = try await runSystemLoadWaits(initial, presentTimedFrame: presentTimedFrame,
+                                                      captureScene: captureScene, pauseStoryVoice: pauseStoryVoice)
             if machine.retainExperimentalSaveCandidate,
                case .loadConfirmation(true) = input,
                let task = systemLoadTask, task.stopReason == "save_restore_candidate_ready" {
@@ -1341,7 +1343,7 @@ private actor PlayerSession {
                 try task.dispatchSoundmodeBarValueChange(handle: handle, value: value)
                 let initial = try advanceSystemLoadTask(task)
                 let status = try await runSystemLoadWaits(initial,
-                    presentTimedFrame: presentTimedFrame, captureScene: captureScene)
+                    presentTimedFrame: presentTimedFrame, captureScene: captureScene, pauseStoryVoice: pauseStoryVoice)
                 if try await finishCompletedSystemLoadTask() { break }
                 guard let frame = systemLoadFrame() else {
                     throw ResourceError.rejected(status.reason ?? "system_task_frame_unavailable")
@@ -1385,7 +1387,7 @@ private actor PlayerSession {
                 try task.dispatchStopCallback(pointer: (x, y), click: true)
                 let initial = try advanceSystemLoadTask(task)
                 let status = try await runSystemLoadWaits(initial,
-                    presentTimedFrame: presentTimedFrame, captureScene: captureScene)
+                    presentTimedFrame: presentTimedFrame, captureScene: captureScene, pauseStoryVoice: pauseStoryVoice)
                 if try await finishCompletedSystemLoadTask() { break }
                 guard let frame = systemLoadFrame() else {
                     throw ResourceError.rejected(status.reason ?? "system_task_frame_unavailable")
@@ -1432,7 +1434,7 @@ private actor PlayerSession {
                                               buttonArray: array, click: true)
                 let initial = try advanceSystemLoadTask(task)
                 let status = try await runSystemLoadWaits(initial,
-                    presentTimedFrame: presentTimedFrame, captureScene: captureScene)
+                    presentTimedFrame: presentTimedFrame, captureScene: captureScene, pauseStoryVoice: pauseStoryVoice)
                 if try await finishCompletedSystemLoadTask() { break }
                 guard let frame = systemLoadFrame() else {
                     throw ResourceError.rejected(status.reason ?? "system_task_frame_unavailable")
@@ -4279,34 +4281,79 @@ private actor PlayerSession {
         let decodedStateLength: Int
     }
 
-    private var configurationPreview: AVAudioPlayer?
+    private var menuPreview: (id: UUID, player: AVAudioPlayer, completion: PlayerAudioCompletion, gain: Float)?
+
+    func refreshMenuVolume() {
+        guard let preview = menuPreview else { return }
+        let preferences = UserDefaults.standard
+        let muted = preferences.bool(forKey: "player.isMuted")
+        let master = preferences.object(forKey: "player.masterVolume") as? Double ?? 1
+        preview.player.volume = muted ? 0 : min(1, Float(min(1, max(0, master))) * preview.gain)
+    }
+
+    private func stopMenuPreview() {
+        #if TITLE05_CHECKS
+        if menuPreview != nil { FileHandle.standardError.write(Data("audit_menu_audio_end=stopped\n".utf8)) }
+        #endif
+        menuPreview?.player.stop()
+        menuPreview = nil
+    }
+
+    private func menuSoundEnded(_ id: UUID, channel: UInt64, step: Int, failed: Bool) {
+        guard menuPreview?.id == id else { return }
+        menuPreview = nil
+        if failed {
+            FileHandle.standardError.write(Data("player_menu_audio_decode_error=1\n".utf8))
+        } else {
+            #if TITLE05_CHECKS
+            FileHandle.standardError.write(Data("audit_menu_audio_end=finished\n".utf8))
+            #endif
+            systemLoadTask?.acknowledgeSoundCompletion(channel: channel, playbackStartStep: step)
+        }
+    }
+
+    private func playMenuSound(_ sound: FifthMenuSound, in task: inout ScriptMachine) async throws {
+        let id = UUID()
+        let step = task.playbackStatus.steps
+        let channel = sound.channel
+        let completion = await MainActor.run {
+            PlayerAudioCompletion { [weak self] _, error in
+                Task { await self?.menuSoundEnded(id, channel: channel, step: step, failed: error != nil) }
+            }
+        }
+        try Task.checkCancellation()
+        let player = try AVAudioPlayer(data: convertedAudio(sound.source, filter: sound.filter))
+        try PlayerMovie.validateDuration(player.duration)
+        try Task.checkCancellation()
+        player.delegate = completion
+        player.pan = sound.pan
+        stopMenuPreview()
+        menuPreview = (id, player, completion, sound.gain)
+        refreshMenuVolume()
+        guard player.play() else {
+            stopMenuPreview()
+            throw ResourceError.rejected("menu_audio_start_failed")
+        }
+        try task.acknowledgeSoundPlayback(durationMilliseconds: Int32((player.duration * 1000).rounded()))
+        #if TITLE05_CHECKS
+        FileHandle.standardError.write(Data("audit_menu_audio voice=\(sound.isVoice) step=\(step) playing=\(player.isPlaying) muted=\(player.volume == 0) filtered=\(sound.filter.active) source=\(sound.source.rangeSHA256)\n".utf8))
+        #endif
+    }
 
     func runSystemLoadWaits(_ initial: SystemLoadStatus,
                             presentTimedFrame: @MainActor @Sendable (PlayerState) -> Void,
-                            captureScene: @MainActor @Sendable (PlayerState, Int32) throws -> Data) async throws -> SystemLoadStatus {
+                            captureScene: @MainActor @Sendable (PlayerState, Int32) throws -> Data,
+                            pauseStoryVoice: @MainActor @Sendable (UInt64) -> Void) async throws -> SystemLoadStatus {
         var status = initial
         var remainingCaptures = 8 - systemCaptures.count
         let clock = ContinuousClock()
         var deadline = clock.now
         while true {
             try Task.checkCancellation()
-            if systemLoadTaskEntryLabel?.lowercased() == "@@!config",
-               var task = systemLoadTask, let source = task.soundPlaybackRequest,
-               let channel = task.soundPlaybackChannel,
-               source.sourceSHA256 == "e2b894389ffa44c1acc6a0ea17299a4eb20b48c5d73916e6d57c08e53fbee183",
-               ScriptMachine.streamSaveChannelIndex(channel) == 14 {
-                let sample = try AVAudioPlayer(data: convertedAudio(source))
-                try PlayerMovie.validateDuration(sample.duration)
-                let gain = try task.soundCategoryGains(only: [channel])[channel] ?? 256
-                let preferences = UserDefaults.standard
-                let muted = preferences.bool(forKey: "player.isMuted")
-                let hostGain = preferences.object(forKey: "player.masterVolume") as? Double ?? 1
-                sample.volume = muted ? 0 : Float(min(1, max(0, hostGain))) * Float(gain) / 256
-                configurationPreview?.stop()
-                guard sample.play() else { throw ResourceError.rejected("configuration_preview_audio_start_failed") }
-                configurationPreview = sample
-                try task.acknowledgeSoundPlayback(durationMilliseconds: Int32((sample.duration * 1000).rounded()))
-                writeDisplayConfigurationTrace("player_configuration_audio_preview gain=\(gain)")
+            if fifthTitle != nil, var task = systemLoadTask,
+               let sound = try FifthMenuSound(task, entry: systemLoadTaskEntryLabel) {
+                if sound.isVoice { await pauseStoryVoice(sound.channel) }
+                try await playMenuSound(sound, in: &task)
                 status = try advanceSystemLoadTask(task)
                 deadline = clock.now
                 continue
@@ -4475,8 +4522,7 @@ private actor PlayerSession {
 
     func recoverFailedSaveLoad() -> Bool {
         guard machine.abortSystemLoad() else { return false }
-        configurationPreview?.stop()
-        configurationPreview = nil
+        stopMenuPreview()
         requestedAutosaveSlot = nil
         systemLoadTask = nil
         systemLoadTaskEntryLabel = nil
@@ -4507,8 +4553,7 @@ private actor PlayerSession {
 
     func finishCompletedSystemLoadTask() async throws -> Bool {
         guard let task = systemLoadTask, task.systemTaskExitRequested else { return false }
-        configurationPreview?.stop()
-        configurationPreview = nil
+        stopMenuPreview()
         if task.completedLinkedLogJump {
             let assets = assets, decoder = ffmpeg
             var restored = machine
@@ -4989,7 +5034,11 @@ private actor PlayerSession {
         // an audio preview advances the host clock by a full second.
         let steady = fifthTitle != nil && layer.selectedMember == 0 && machine.isButtonLayer(layer.id)
         let motionTime = timeOverride ?? (steady ? 0 : layer.motionElapsedTicks)
-        guard Self.composedButtonRasterHashes.contains(layer.resource.sourceSHA256),
+        // The fifth title's log enables this motion button only when older rows remain.
+        // Keep its centered, scaled type-4 texture separate from the type-6 hit key.
+        let logExtend = steady && machine.isLinkedLogTask &&
+            layer.resource.sourceSHA256 == FifthTitleScene.logExtend
+        guard logExtend || Self.composedButtonRasterHashes.contains(layer.resource.sourceSHA256),
               let member = memberOverride ?? layer.selectedMember, let time = motionTime,
               layer.boundRasterPreview == nil, !layer.unappliedTransform,
               layer.fractionalScalePercent == nil,
@@ -5071,10 +5120,14 @@ private actor PlayerSession {
             let origin = SIMD2(canvasWidth / 2, canvasHeight / 2)
             var canvas = Array(repeating: Array(repeating: SIMD4<UInt8>.zero, count: canvasWidth),
                                count: canvasHeight)
+            // The log key scales its embedded texture to 60% with bilinear sampling.
+            let sampling = logExtend ? drawable.first.flatMap {
+                recipe.composedRasterModes(texture: $0.texture, states: $0.states)?.sampling
+            } : nil
             guard try recipe.drawScopedTexturePreview(drawable, container: payload,
                 boundTextures: boundTextures, origin: origin,
                 hostScale: SIMD2(1, 1), anchorOverride: nil, layerOpacity: 255,
-                allowTinyAnchorCandidate: tinyAnchorCandidate, canvas: &canvas) else {
+                allowTinyAnchorCandidate: tinyAnchorCandidate, projectionSampling: sampling, canvas: &canvas) else {
                 throw ResourceError.rejected("button_texture_composition_no_coverage")
             }
             var minX = canvasWidth, minY = canvasHeight, maxX = -1, maxY = -1
@@ -5625,6 +5678,7 @@ struct PlayerWindow: View {
     @State private var videoStatus: NSKeyValueObservation?
     @State private var displayedPlaybackIdentity: UUID?
     @State private var audio: [UInt64: AVAudioPlayer] = [:]
+    @State private var pausedStoryVoice: (channel: UInt64, player: AVAudioPlayer)?
     @State private var audioSources: [UInt64: ScriptLocation] = [:]
     @State private var audioPlaybackSteps: [UInt64: Int] = [:]
     @State private var audioCompletions: [UInt64: PlayerAudioCompletion] = [:]
@@ -5816,8 +5870,10 @@ struct PlayerWindow: View {
                             PlayerCanvasPointerInput(dragTarget: dragTarget,
                                 onWheel: state.isDialogueLogFrame ? { send(.scrollDialogueLog($0)) } : nil,
                                 onDrag: state.isDialogueLogFrame ? { send(.dragDialogueLogScrollbar($0)) } : nil,
-                                onRestoreDialogue: (state.dialogueWindowHidden || state.dialogueAutoActive) && !state.isSystemLoadFrame
-                                    ? { send(.restoreDialogueWindow) } : nil,
+                                onSecondaryClick: state.fifth && state.isDialogueLogFrame && !state.isWaitingForLoadConfirmation
+                                    ? { send(.loadMenuEscape) }
+                                    : (state.dialogueWindowHidden || state.dialogueAutoActive) && !state.isSystemLoadFrame
+                                        ? { send(.restoreDialogueWindow) } : nil,
                                 stopFastForwardTarget: state.layers.first(where: { $0.isFastForwardButton })?.bounds,
                                 onStopFastForward: state.dialogueFastForwardActive
                                     ? { Task { await session?.stopDialogueFastForward() } } : nil)
@@ -6047,6 +6103,8 @@ struct PlayerWindow: View {
                                                             case "systembutton": return "系统信息"
                                                             case "clickvoicebutton": return target.index == 0 ? "点击时停止语音" : "点击时继续语音"
                                                             case "voicestaybutton": return target.index == 0 ? "等待语音播放完毕" : "不等待语音播放完毕"
+                                                            case "extendbutton" where state.fifth && state.isDialogueLogFrame:
+                                                                return "加载更早的对白"
                                                             case "button" where state.isDialogueLogFrame:
                                                                 return target.index == 2 ? "返回剧情" : "记录按钮 \(target.index + 1)"
                                                             case "button" where state.isSystemLoadFrame && state.fifth:
@@ -6121,6 +6179,12 @@ struct PlayerWindow: View {
                                     }
                                     .onKeyPress(keys: [.space, .return]) { press in
                                         guard state.fifth else { return .ignored }
+                                        #if TITLE05_LOG
+                                        if state.isDialogueLogFrame, press.key == .return, !state.isWaitingForLoadConfirmation {
+                                            send(.navigateDialogueLog(.voice))
+                                            return .handled
+                                        }
+                                        #endif
                                         if state.isWaitingForLoadConfirmation {
                                             if press.key == .return { send(.loadConfirmation(true)) }
                                         } else if !state.isSystemLoadFrame, !state.waitingForChoice,
@@ -6137,6 +6201,10 @@ struct PlayerWindow: View {
                                         return .handled
                                     }
                                     .onKeyPress(.tab) {
+                                        if state.fifth, state.isDialogueLogFrame, !state.isWaitingForLoadConfirmation {
+                                            send(.loadMenuEscape)
+                                            return .handled
+                                        }
                                         guard state.canOpenDialogueLog else { return .ignored }
                                         send(.openDialogueLog(playback: state.playbackIdentity, steps: state.status.steps))
                                         return .handled
@@ -6467,8 +6535,8 @@ struct PlayerWindow: View {
             stopSession()
             launched = false
         }
-        .onChange(of: masterVolume) { _, _ in applyMasterVolume() }
-        .onChange(of: isMuted) { _, _ in applyMasterVolume() }
+        .onChange(of: masterVolume) { _, _ in masterVolumeChanged() }
+        .onChange(of: isMuted) { _, _ in masterVolumeChanged() }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime).receive(on: DispatchQueue.main)) { notification in
             guard let item = notification.object as? AVPlayerItem else { return }
             let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
@@ -6786,6 +6854,28 @@ struct PlayerWindow: View {
     }
 
     #if TITLE05_CHECKS
+    private func logProbe(_ command: String, frame: PlayerState) -> PlayerSession.Input? {
+        guard frame.isDialogueLogFrame, let bar = frame.dialogueLogScrollbar else { return nil }
+        switch command {
+        case "logtop": return .dragDialogueLogScrollbar(bar.y)
+        case "logbottom": return .dragDialogueLogScrollbar(bar.y + ScriptMachine.DialogueLogScrollbar.trackHeight)
+        case "logup": return .navigateDialogueLog(.pageUp)
+        case "logdown": return .navigateDialogueLog(.pageDown)
+        case "logwheel": return .scrollDialogueLog(-120)
+        #if TITLE05_LOG
+        case "logreturn": return .navigateDialogueLog(.voice)
+        #endif
+        case "logvoice":
+            let canvas = CGRect(x: 0, y: 0, width: PlayerViewport.width, height: PlayerViewport.height)
+            guard let button = frame.layers.first(where: {
+                frame.dialogueLogButtons.contains($0.id) && frame.systemTaskSlotAccessibilityLabels[$0.id] == "重播语音" &&
+                    canvas.contains($0.bounds) && $0.containsInteractivePoint(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY))
+            }) else { return nil }
+            return .loadMenuButton(button.id, x: Int32(button.bounds.midX), y: Int32(button.bounds.midY))
+        default: return nil
+        }
+    }
+
     // The QA build resolves visible handles and sends normal player inputs.
     // There is no direct state mutation or scene jump in this path.
     private func checkFifthControls(_ current: PlayerState) {
@@ -6799,13 +6889,30 @@ struct PlayerWindow: View {
         let command = sequence[step]
         let parts = command.split(separator: ".").map(String.init)
         guard let name = parts.first else { return }
+        if options.hasPrefix("logcheck ") {
+            let text = current.messageLayers.filter(\.isVisible).map(\.text)
+            let digest = (try? JSONEncoder().encode(text))?.sha256Hex ?? "-"
+            let more = current.stopCallbackButtons.values.contains { $0.array == "extendbutton" }
+            let voice = audio.contains { ScriptMachine.streamSaveChannelIndex($0.key) == 16 && $0.value.isPlaying }
+            let row = "audit_log command=\(command) step=\(current.status.steps) log=\(current.isDialogueLogFrame) rows=\(current.messages.count) more=\(more) scroll=\(current.dialogueLogScrollbar?.value ?? -1) max=\(current.dialogueLogScrollbar?.maximum ?? -1) quick=\(current.hasQuickSlot) text=\(digest) storyVoice=\(voice)"
+            FileHandle.standardError.write(Data("\(row)\n".utf8))
+            if name == "finish" {
+                let ok = masterGain == 0 && issue == nil && !current.isSystemLoadFrame && current.canOpenDialogueLog
+                FileHandle.standardError.write(Data("audit_log_finished=\(ok)\n".utf8))
+                auditInputIndex += 1
+                DispatchQueue.main.async { NSApp.terminate(nil) }
+                return
+            }
+        }
         if (name == "copybank" || name == "localbank"), current.canStartFromTitle {
             auditInputIndex += 1
             switchFifthBank(useCopy: name == "copybank")
             return
         }
         let input: PlayerSession.Input?
-        if name == "click", !current.isSystemLoadFrame, !current.canStartFromTitle,
+        if let action = logProbe(command, frame: current) {
+            input = action
+        } else if name == "click", !current.isSystemLoadFrame, !current.canStartFromTitle,
            !current.waitingForChoice {
             input = .click
         } else if name == "choice", parts.count == 2, let index = Int32(parts[1]),
@@ -6849,7 +6956,10 @@ struct PlayerWindow: View {
         }
         let bars = current.soundmodeBarControls.map { "\($0.callbackName)=\($0.value)/\($0.maximum)" }
         FileHandle.standardError.write(Data("audit_input=\(step) command=\(command) resolved=\(input != nil) bars=\(bars.joined(separator: ","))\n".utf8))
-        guard let input else { return }
+        guard let input else {
+            if options.hasPrefix("logcheck ") { DispatchQueue.main.async { NSApp.terminate(nil) } }
+            return
+        }
         auditInputIndex += 1
         auditInputScheduled = true
         Task { @MainActor in
@@ -7290,6 +7400,13 @@ struct PlayerWindow: View {
 
     private var masterGain: Float { isMuted || FifthLocalLaunch.selfCheck || FifthRoute.selected != nil || launch?.dialogueLogProbe != nil ? 0 : Float(min(1, max(0, masterVolume))) }
 
+    private func masterVolumeChanged() {
+        applyMasterVolume()
+        if state?.isSystemLoadFrame == true {
+            Task { await session?.refreshMenuVolume() }
+        }
+    }
+
     private func applyMasterVolume() {
         let master = masterGain
         if let buttonAudioPlayer, buttonAudioPlayer.volume != master * buttonGain {
@@ -7440,6 +7557,7 @@ struct PlayerWindow: View {
     }
 
     private func stopAudio() {
+        pausedStoryVoice = nil
         buttonAudioTask?.cancel()
         buttonAudioTask = nil
         buttonAudioPlayer?.stop()
@@ -7764,6 +7882,15 @@ struct PlayerWindow: View {
                 saveCheckStreamTransitionsOmitted += max(0, transitions.count - remaining)
             }
         }
+        let pauseForLogReplay: @MainActor @Sendable (UInt64) -> Void = { channel in
+            guard self.session === session, pausedStoryVoice == nil,
+                  let player = audio[channel], player.isPlaying else { return }
+            player.pause()
+            pausedStoryVoice = (channel, player)
+            #if TITLE05_CHECKS
+            FileHandle.standardError.write(Data("audit_story_pause=\(player.currentTime)\n".utf8))
+            #endif
+        }
         let captureCheckpointScene: @MainActor @Sendable (PlayerState, Int32) throws -> Data = { scene, priority in
             try captureScenePNG(scene, through: priority, showPointerHover: false)
         }
@@ -7776,7 +7903,8 @@ struct PlayerWindow: View {
             }
             return try await session.run(input: input, streamPositions: streamPositions, streamPans: streamPans,
                 streamVolumes: streamVolumes, streamRepeats: streamRepeats,
-                fifthSampler: sampler, presentTimedFrame: presentTimedFrame, captureScene: captureCheckpointScene,
+                fifthSampler: sampler, pauseStoryVoice: pauseForLogReplay,
+                presentTimedFrame: presentTimedFrame, captureScene: captureCheckpointScene,
                 updateFilter: replaceFilteredStream, exchangeStreams: exchangeStreams)
         }
         while true {
@@ -7844,6 +7972,17 @@ struct PlayerWindow: View {
                 return
             }
             synchronizePlaybackIdentity(next)
+            // A log jump or load can replace the entire playback. Resume only the original player.
+            if let paused = pausedStoryVoice {
+                pausedStoryVoice = nil
+                if !next.isTerminal, next.activeSoundChannels.contains(paused.channel),
+                   next.soundChannel != paused.channel, audio[paused.channel] === paused.player {
+                    guard paused.player.play() else { throw ResourceError.rejected("fifth_story_voice_resume_failed") }
+                    #if TITLE05_CHECKS
+                    FileHandle.standardError.write(Data("audit_story_resume=\(paused.player.currentTime)\n".utf8))
+                    #endif
+                }
+            }
             while let source = next.soundSource, let channel = next.soundChannel {
                 if launch?.checkDialogueSaveWrite == true {
                     FileHandle.standardError.write(Data(
@@ -8303,7 +8442,8 @@ struct PlayerWindow: View {
                         }
                     }
                     status = try await session.runSystemLoadWaits(status, presentTimedFrame: presentTimedFrame,
-                                                                 captureScene: captureCheckpointScene)
+                                                                 captureScene: captureCheckpointScene,
+                                                                 pauseStoryVoice: pauseForLogReplay)
                     try Task.checkCancellation()
                     if try await session.finishCompletedSystemLoadTask() {
                         pending = nil

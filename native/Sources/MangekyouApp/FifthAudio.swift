@@ -6,6 +6,42 @@ struct PlayerButtonAudio: Sendable {
     let gain: Float
 }
 
+/// Menu audio belongs to the suspended task. Do not replace a story stream or its save cursor.
+struct FifthMenuSound {
+    let source: ScriptLocation
+    let channel: UInt64
+    let filter: FifthAudioFilter
+    let gain: Float
+    let pan: Float
+    let isVoice: Bool
+
+    init?(_ task: ScriptMachine, entry: String?) throws {
+        guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel,
+              let index = ScriptMachine.streamSaveChannelIndex(channel) else { return nil }
+        switch entry?.lowercased() {
+        case "@@!config" where index == 14 && source.sourceSHA256 == FifthTitle.testSoundSHA:
+            isVoice = false
+        case "@@!log" where task.isLinkedLogTask:
+            guard task.playbackStatus.currentLocation?.sourceSHA256 ==
+                    "c987b389b77b6931152bebd17b5d4ad5c9f43c3bfaa2fee04068a7d024c999b3",
+                  try task.value(named: "#VoicePlaySoundChannel").integer == index,
+                  task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
+                  !task.researchSoundPlaybackHasPendingSeek else {
+                throw ResourceError.rejected("fifth_log_voice_outside_profile")
+            }
+            isVoice = true
+        default: return nil
+        }
+        self.source = source
+        self.channel = channel
+        filter = .current(in: task, channel: channel)
+        let category = try task.soundCategoryGains(only: [channel])[channel] ?? 256
+        let volume = task.soundPlaybackInitialVolume ?? task.immediateSoundVolumes[channel] ?? 256
+        gain = Float(category) / 256 * Float(min(ScriptMachine.maximumNativeStreamVolume, max(0, volume))) / 256
+        pan = Float(min(256, max(-256, task.immediateSoundPans[channel] ?? 0))) / 256
+    }
+}
+
 /// Effects on existing game recordings, using the same PCM representation
 /// and bounded implementations as the fifth-title command-line host.
 struct FifthAudioFilter: Sendable, Equatable {
