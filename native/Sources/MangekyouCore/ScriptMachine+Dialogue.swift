@@ -145,7 +145,10 @@ extension ScriptMachine {
             guard let caller = frame.returnProgram, let index = frame.returnIndex, index > 0,
                   caller.document.records.indices.contains(index - 1) else { continue }
             let position = caller.document.records[index - 1].location
-            if position.sourceFile.lowercased().contains("/scenario/本編/") { return position }
+            let source = position.sourceFile.lowercased()
+            if source.contains("/scenario/本編/") || source.hasPrefix("data0.pack/scenario/ks_01/kk_") {
+                return position
+            }
         }
         return nil
     }
