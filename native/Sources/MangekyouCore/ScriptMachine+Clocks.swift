@@ -537,14 +537,25 @@ extension ScriptMachine {
                      playbackStartStep: channel?.playbackStartStep)
     }
 
+    private func matchesMessageWait(_ standard: String, firstTitle: String) -> Bool {
+        guard hasScopedStop, let callback = stopCallback, timedStopRequest == nil,
+              !isWaitingForStoryChoice else { return false }
+        if callback == (try? program.label(standard)) { return true }
+        // The original AVG library uses separate text-completion and
+        // advance callbacks. Bind aliases only in that exact source.
+        guard let location = researchStopCallbackLocation,
+              location.sourceFile == "data7.pack/library/avg/avgsystem.s",
+              location.sourceSHA256 == "62dfdf4404edc7e250163e43fb8d0e51ab8cbf5c7ae1da756e9f5bd041e61249"
+        else { return false }
+        return callback == (try? program.label(firstTitle))
+    }
+
     package var isResearchMessageTextWait: Bool {
-        hasScopedStop && stopCallback == (try? program.label("@@!Imo_MesWaitTextOnStop")) &&
-            timedStopRequest == nil && !isWaitingForStoryChoice
+        matchesMessageWait("@@!Imo_MesWaitTextOnStop", firstTitle: "@@!Avg_MessageWaitTextOnStop")
     }
 
     package var isResearchMessageAutoWait: Bool {
-        hasScopedStop && stopCallback == (try? program.label("@@!Imo_MesWaitAutoOnStop")) &&
-            timedStopRequest == nil && !isWaitingForStoryChoice
+        matchesMessageWait("@@!Imo_MesWaitAutoOnStop", firstTitle: "@@!Avg_MessageWaitAutoOnStop")
     }
 
     package var dialogueVoiceWaitChannel: Int32? {
