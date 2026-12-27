@@ -15,6 +15,7 @@ enum FifthTitleScene {
     static let fontPreview = "bb2f0e86b62c7477f222aa6497026d42e18524f4eefdbaecc423063e9b6889b0"
     static let opacityPreview = "218cc14aa407a8618b2d9af569de97ea238840ef83114a0ad064a43cec8699e7"
     static let saveFooter = "2a1c539d8c32aecd153fab2b5c0758e649413c5271bb735f361886bb63cb4884"
+    static let logExtend = "669c0a3f6931344b2cbb1484eed422516fb0ccfeaaf7e1196d5ca5e910c05894"
     static let yes = "1318d7a81bf11d4f5d0f4b8422c7496ce05387a8b4cae483a301eee1c5d888af"
     static let no = "478866beca49a4124346b4f5fc0e92a69bcad1385d06e5e3e10600157e7dd933"
     static let background = "5f4b9bacbe549982b734330d89648bb41bcdbadbbfb7ea136ad3eb59d1d47af0"
