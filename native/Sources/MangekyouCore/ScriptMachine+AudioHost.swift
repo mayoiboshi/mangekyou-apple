@@ -230,6 +230,23 @@ extension ScriptMachine {
         }
     }
 
+    /// A script can explicitly unload a player before its fade completes.
+    /// Preserve the measured level only for the same now-empty channel.
+    @discardableResult
+    package mutating func recordDetachedStreamVolume(channel: UInt64, playbackStartStep: Int,
+                                                    level: Int32) -> Bool {
+        guard ScriptStorage.isStreamHandle(channel), !storage.unknownStreamFieldsOnRestore,
+              (0...Self.maximumNativeStreamVolume).contains(level),
+              var stream = storage.soundChannels[channel], !stream.playing,
+              stream.resource == nil, stream.requestedSourceNameKnown, stream.requestedSourceName == "",
+              stream.playbackStartStep == playbackStartStep, stream.stoppedStreamVolumeBaseline == nil,
+              stream.volumeControlToken == nil, (stream.volumeDuration ?? 0) > 0,
+              stream.volumeDelay == 0 else { return false }
+        stream.stoppedStreamVolumeBaseline = level
+        storage.soundChannels[channel] = stream
+        return true
+    }
+
     /// A short clip can reach EOF before its fade completes. Retain the
     /// observed level, not the unreached target, on this playback only.
     @discardableResult

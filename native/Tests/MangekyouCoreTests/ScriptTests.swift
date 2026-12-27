@@ -1842,6 +1842,42 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(machine.storage.soundChannels[channel]?.stoppedStreamVolumeBaseline, 72)
     }
 
+    func testDetachedStreamAcceptsOnlyItsOwnObservedLevel() throws {
+        var machine = try run("\\wait,1\n")
+        let c = ScriptStorage.soundHandle
+        machine.storage.soundChannels[c] = .init(playbackStartStep: 7, volumeDuration: 500,
+            volumeDelay: 0, volume: 256, requestedSourceName: "")
+        XCTAssertFalse(machine.recordDetachedStreamVolume(channel: c, playbackStartStep: 6, level: 20))
+        XCTAssertTrue(machine.recordDetachedStreamVolume(channel: c, playbackStartStep: 7, level: 90))
+        XCTAssertFalse(machine.recordDetachedStreamVolume(channel: c, playbackStartStep: 7, level: 120))
+        XCTAssertEqual(machine.storage.soundChannels[c]?.stoppedStreamVolumeBaseline, 90)
+    }
+
+    func testEmptyCrossfadeKeepsExplicitLevelAcrossChannelSwaps() throws {
+        let text = #"""
+        \scp,snd[0]
+        \l,""
+        \v,1,0
+        \v,256,3000
+        \swap,snd[0],snd[1]
+        \swap,snd[0],snd[1]
+        \l,""
+        \v,256,500
+        \wait,1
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(text)), allowExperimental: true)
+        let handle = ScriptStorage.soundHandle
+        machine.storage.soundChannels[handle] = .init(playing: true, playbackStartStep: 1,
+            volumeDuration: 3000, volumeDelay: 0, volume: 0)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "no wait")
+        let sound = try XCTUnwrap(machine.storage.soundChannels[handle])
+        XCTAssertEqual(sound.stoppedStreamVolumeBaseline, 1)
+        XCTAssertEqual(sound.volume, 256)
+        XCTAssertEqual(sound.volumeDuration, 500)
+        XCTAssertFalse(sound.playing)
+    }
+
     func testFreshEmptyStreamRetainsBaselineUntilFirstLoad() throws {
         let machine = try run(#"""
         \scp,snd[6]

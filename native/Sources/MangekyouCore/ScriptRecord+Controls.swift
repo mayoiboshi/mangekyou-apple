@@ -272,12 +272,18 @@ extension ScriptRecord {
                 candidate.soundChannels[stream]?.volumeLastDuration = timing[0]
                 candidate.soundChannels[stream]?.volumeDelay = timing[1]
                 candidate.soundChannels[stream]?.savedVolumeRampTarget = nil
-                // Title 01 sets a timed volume before the first nonempty load.
-                // An unused, fresh channel cannot have an advancing envelope.
-                // A restored or previously played channel needs its own evidence.
-                if let previous, !previous.playing,
-                   previous.resource != nil || (!candidate.unknownStreamFieldsOnRestore &&
-                       previous.playbackStartStep == nil && previous.requestedSourceName == ""),
+                // Title 01 can stage a fade on an empty side of the music
+                // swap. The prior player step may still be recorded, but a
+                // newer immediate setter or a completed control can supply
+                // a known level even after the channel resource is cleared.
+                let stagedOnEmpty = previous.map { channel in
+                    !candidate.unknownStreamFieldsOnRestore && channel.requestedSourceNameKnown &&
+                        channel.requestedSourceName == "" && (channel.playbackStartStep == nil ||
+                            channel.stoppedStreamVolumeBaseline != nil ||
+                            (channel.volume != nil && channel.volumeControlToken == nil &&
+                             channel.volumeDuration == 0 && channel.volumeDelay == 0))
+                } ?? false
+                if let previous, !previous.playing, previous.resource != nil || stagedOnEmpty,
                    timing[0] > 0, (0...ScriptMachine.maximumNativeStreamVolume).contains(integer) {
                     // A stopped stream has no advancing host envelope. Preserve
                     // only a known stable baseline for the first timed setter.
