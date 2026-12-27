@@ -3,6 +3,39 @@ import XCTest
 import MangekyouMedia
 
 final class K07SepiaClockTests: XCTestCase {
+    func testK14SepiaRequiresAllFourTerminatedSlots() {
+        let hash = "688d4a9e390f4838401dd39179f542053d67641ba98a570f7ef0cd456f21eaf0"
+        let bg = ScriptLocation(sourceFile: "data3.pack/画像/bg/bg_彼岸花畑幻.jpg", sourceSHA256: hash,
+            byteOffset: 0, byteLength: 553715, rangeSHA256: hash, lineNumber: 1)
+        let filter = K07SepiaFilterProfile.descriptor + "\\"
+        var slots: [Int32: String] = [0: filter, 1: filter, 2: filter, 3: filter]
+        XCTAssertTrue(K07SepiaFilterProfile.matchesBackground(source: bg, member: 0, bindings: [:], filters: slots))
+        XCTAssertFalse(K07SepiaFilterProfile.matchesBackground(source: bg, member: 1, bindings: [:], filters: slots))
+        slots[3] = K07SepiaFilterProfile.descriptor
+        XCTAssertFalse(K07SepiaFilterProfile.matchesBackground(source: bg, member: 0, bindings: [:], filters: slots))
+        slots[3] = nil
+        XCTAssertFalse(K07SepiaFilterProfile.matchesBackground(source: bg, member: 0, bindings: [:], filters: slots))
+        XCTAssertNil(K07SepiaFilterProfile.portraitPriority(for: bg))
+        let portraitSHA = "9c820bd614d740a3cf66ff418694610f869d6a94f553404741c47555e7985845"
+        let portrait = ScriptLocation(sourceFile: "data4.pack/立ち絵/蓮華_中_着物2_069悲しみ4.png",
+            sourceSHA256: portraitSHA, byteOffset: 0, byteLength: 352363, rangeSHA256: portraitSHA, lineNumber: 1)
+        XCTAssertEqual(K07SepiaFilterProfile.portraitPriority(for: portrait), 100)
+    }
+
+    func testK14SepiaPreservesOnlyTheObservedModeZeroGenerator() {
+        var image = ScriptStorage.ImageObject()
+        let idle = ScriptStorage.GeneratorRequest(index: 0, arguments: Array(repeating: 0, count: 8), persistent: false)
+        image.generatorRequests[0] = idle
+        XCTAssertTrue(K07SepiaFilterProfile.supportsGenerators(image))
+        image.generatorRequests[0] = .init(index: 0, arguments: [1,0,0,0,0,0,0,0], persistent: false)
+        XCTAssertFalse(K07SepiaFilterProfile.supportsGenerators(image))
+        image.generatorRequests = [1: idle]
+        XCTAssertFalse(K07SepiaFilterProfile.supportsGenerators(image))
+        image.generatorRequests = [0: idle]
+        image.generatorFilterRequests = ["unknown"]
+        XCTAssertFalse(K07SepiaFilterProfile.supportsGenerators(image))
+    }
+
     func testPinnedCharacterClockLoopsAndRejectsChangedBinding() throws {
         let hash = "52d65f9113d5c32e62800398ffcda3a3046a248e9c6098fa5cb583dfc86fdc11"
         let location = ScriptLocation(sourceFile: "data4.pack/立ち絵/motion/motion_basicset.b",

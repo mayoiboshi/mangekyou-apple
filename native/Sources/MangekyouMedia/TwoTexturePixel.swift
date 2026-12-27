@@ -2,6 +2,15 @@
 /// Lane order follows the scan input. Later color operations and destination
 /// blending are the caller's responsibility.
 package enum TwoTexturePixel {
+    /// K07 type 9, software command 2. The endpoints select a single
+    /// texture (0x56207c, 0x5620b6). Interior weights are seven-bit and
+    /// use an arithmetic shift of the signed difference (0x538454).
+    package static func crossfade(_ first: SIMD4<Int16>, _ second: SIMD4<Int16>, value: UInt8) -> SIMD4<Int16> {
+        if value == 0 { return first }
+        if value == 255 { return second }
+        return first &+ (((second &- first) &* Int16(value >> 1)) &>> 7)
+    }
+
     /// 0x5333ec prepares the command-3 direct-path threshold and gain.
     /// This does not select a renderer, sampling branch, or input channel.
     package static func command3Threshold(value: Int32, rawMode: UInt32) -> (threshold: Int16, gain: Int16, inverted: Bool)? {

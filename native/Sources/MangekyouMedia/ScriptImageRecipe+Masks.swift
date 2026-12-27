@@ -4,6 +4,59 @@ import CoreGraphics
 import MangekyouCore
 
 extension ScriptImageRecipe {
+    package static let k07LinesSHA256 = "bec439059b878c98dba37969b30e1cd87e689a385ada55d908d9aa5ed74ca786"
+
+    /// The two full-size PNGs occupy identical rectangles. Project once,
+    /// sample both on the same grid and combine their straight color lanes.
+    package func drawK07Lines(_ key: MotionKey, container: Data, layer: ScriptMachine.StaticImageLayer,
+                              projection: CGAffineTransform, sampling: UInt8?,
+                              canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+        let location = layer.resource
+        let hostBlend = layer.imageBlendMode ?? 0
+        guard location.sourceSHA256 == Self.k07LinesSHA256, location.rangeSHA256 == Self.k07LinesSHA256,
+              location.byteOffset == 0, location.byteLength == 726_997, container.count == location.byteLength,
+              ImageMemberRecipe.digest(container) == location.sourceSHA256,
+              layer.selectedMember == 0, layer.boundTextureLocations.isEmpty, layer.filterOverrides.isEmpty,
+              !layer.unappliedTransform, layer.fractionalScalePercent == nil,
+              (layer.generatorPositionOffset ?? .zero) == .zero,
+              let color = layer.imageColor, color.add == 0, color.multiply == 0xffffff, color.duration == 0,
+              [0, 1, 7].contains(hostBlend), [0, 2].contains(layer.textureFilter ?? 0),
+              key.type == 9, [203, 365].contains(key.offset), key.texture_numbers == [0, 1],
+              key.blend == 0, key.sampling == 0, key.sampledOpacity == 255, key.opacity_mode_input == 1,
+              key.source_areas == [[0,0,0,0],[0,0,0,0]], let ratio = key.literalAnchorRatio,
+              ratio.x == 0.5, ratio.y == 0.5,
+              let raw = key.dual_texture_raw_inputs, raw.layout == "ablayer18", raw.key_cc == 0,
+              let transfer = key.sampledDualTransferValue.flatMap(UInt8.init(exactly:)),
+              let members = texturesByContainer[location.sourceSHA256], members.count == 2,
+              let first = members[0], let second = members[1],
+              first.sha256 == "c69daad97132bc7ea28fe4b4cc078c59f62f95f716c3a198be21bf2b761b844d",
+              second.sha256 == "e7f84290c2e433cad3c73eea9b5db5753cb0e0a2a3470df972920ae88ee8824f",
+              first.image_anchor_words == [0,0,0], second.image_anchor_words == [0,0,0] else {
+            throw ResourceError.rejected("k07_lines_binding_or_motion_unverified")
+        }
+        let width = 1280, height = 720
+        let a = try ResourceImage.straightPNGPixels(first.payload(container))
+        let b = try ResourceImage.straightPNGPixels(second.payload(container))
+        let host = CGAffineTransform(translationX: CGFloat(layer.x), y: CGFloat(layer.y))
+            .scaledBy(x: CGFloat(layer.scaleXPercent) / 100, y: CGFloat(layer.scaleYPercent) / 100)
+        guard a.count == height, b.count == height, a.allSatisfy({ $0.count == width }),
+              b.allSatisfy({ $0.count == width }), layer.scaleXPercent > 0, layer.scaleYPercent > 0,
+              let rect = fullTextureRectangle(key, size: CGSize(width: width, height: height),
+                  host: host, anchorOverride: nil), rect.width > 0, rect.height > 0 else {
+            throw ResourceError.rejected("k07_lines_geometry_unverified")
+        }
+        let corners = [CGPoint(x: rect.minX,y: rect.minY), CGPoint(x: rect.maxX,y: rect.minY),
+                       CGPoint(x: rect.maxX,y: rect.maxY), CGPoint(x: rect.minX,y: rect.maxY)]
+        let vertices = corners.map { $0.applying(projection) }.map { SIMD2(Float($0.x), Float($0.y)) }
+        guard vertices.allSatisfy({ abs($0.x) <= 65_536 && abs($0.y) <= 65_536 }) else {
+            throw ResourceError.rejected("k07_lines_projection_bounds")
+        }
+        return TextureQuadRaster(pixels: a, vertices: vertices, opacity: layer.opacity,
+            blend: hostBlend == 7 ? .additive : .normal, multiplierRGB: 0xffffff,
+            sampling: sampling == 2 || layer.textureFilter == 2 ? 2 : 0,
+            crossfade: (b, transfer)).draw(canvas: &canvas)
+    }
+
     func drawDirectNestedMask(_ key: MotionKey, data: Data, state: DirectNestedDrawState,
                                       textureCache: TexturePixelsCache?,
                                       canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {

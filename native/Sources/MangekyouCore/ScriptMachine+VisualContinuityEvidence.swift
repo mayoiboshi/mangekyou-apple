@@ -22,6 +22,7 @@ extension ScriptMachine {
             let enabled: Bool
             let position: [Int32]
             let offsetBits: [UInt32]?
+            let depthOffsetBits: UInt32?
             let opacity: UInt8
             let motionHundredths: Int64?
             let layerTimesSHA256: String?
@@ -60,6 +61,7 @@ extension ScriptMachine {
                 nameSHA256: image.resourceName.map { Data($0.utf8).sha256Hex }, bindings: bindings,
                 member: layer.selectedMember, enabled: image.enabled, position: [layer.x, layer.y, layer.priority],
                 offsetBits: layer.generatorPositionOffset.map { [$0.x.bitPattern, $0.y.bitPattern] },
+                depthOffsetBits: layer.generatorDepthOffset?.bitPattern,
                 opacity: layer.opacity, motionHundredths: image.motionElapsedHundredths(at: storage.visualTicks),
                 layerTimesSHA256: times.isEmpty ? nil : times.sha256Hex,
                 layerTime0: image.savedLayerTimeSnapshot?.times.first,

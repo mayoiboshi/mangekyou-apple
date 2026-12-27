@@ -9,7 +9,9 @@ extension ScriptMachine {
         let bindings: [Binding]
         let filters: [Field]
         let generators: [String]
+        let generatorModes: [Int32: Int32]
         let member: Int32?
+        let placement: [Int32]?
         let enabled: Bool
         let drawable: Bool
         let sourceNameSHA256: String?
@@ -18,11 +20,14 @@ extension ScriptMachine {
     }
 
     /// Exercise the V11 image validator and writer without publishing a slot.
-    package mutating func researchVisualSaveDiscovery() -> Bool {
+    package mutating func researchVisualSaveDiscovery(bindingsOnly: Bool = false) -> Bool {
         guard saveWriteHeaderVersion == 11, liveSaveWait != nil else { return false }
+        if bindingsOnly && researchVisualDiscoveryEvents >= 384 { return false }
         let selected = storage.images.filter {
             !$0.value.filterOverrides.isEmpty || !$0.value.generatorFilterRequests.isEmpty ||
-                !$0.value.generatorRequests.isEmpty
+                !$0.value.generatorRequests.isEmpty ||
+                $0.value.boundImages.values.contains { $0.sourceFile.lowercased().hasSuffix(".ogv") } ||
+                (bindingsOnly && $0.value.isTheoraResource)
         }.sorted { $0.key < $1.key }
         let images: [VisualSaveImageEvidence] = selected.map { id, image in
             .init(id: id, source: image.resource, bindings: image.boundImages.sorted { $0.key < $1.key }.map {
@@ -30,7 +35,10 @@ extension ScriptMachine {
                       nameSHA256: image.boundImageNames[$0.key].map { Data($0.utf8).sha256Hex })
             }, filters: image.filterOverrides.sorted { $0.key < $1.key }.map {
                 .init(slot: $0.key, descriptor: $0.value)
-            }, generators: image.generatorFilterRequests, member: image.selectedMember, enabled: image.enabled,
+            }, generators: image.generatorFilterRequests,
+            generatorModes: image.generatorRequests.compactMapValues { $0.arguments.first },
+            member: image.selectedMember, placement: image.placement,
+            enabled: image.enabled,
             drawable: image.isDrawable, sourceNameSHA256: image.resourceName.map { Data($0.utf8).sha256Hex },
             generatorClock: image.generatorFilterModeClock,
             motionHundredths: image.motionElapsedHundredths(at: storage.visualTicks))
@@ -41,6 +49,21 @@ extension ScriptMachine {
         let fingerprint = encoded.sha256Hex
         guard fingerprint != researchVisualDiscoveryFingerprint else { return false }
         researchVisualDiscoveryFingerprint = fingerprint
+        if bindingsOnly {
+            struct Sample: Encodable {
+                let status: String
+                let story: ScriptLocation?
+                let steps: Int
+                let images: [VisualSaveImageEvidence]
+            }
+            let sample = Sample(status: "not_tested", story: researchCurrentStoryDialoguePosition,
+                                steps: playbackStatus.steps, images: images)
+            if let data = try? encoder.encode(sample) {
+                FileHandle.standardError.write(Data("visual_binding_sample=".utf8) + data + Data([10]))
+            }
+            researchVisualDiscoveryEvents += 1
+            return false
+        }
         var issue: String?
         var failedImage: UInt64?
         do {

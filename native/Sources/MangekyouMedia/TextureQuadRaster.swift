@@ -13,6 +13,7 @@ struct TextureQuadRaster {
     let blend: Blend
     let multiplierRGB: UInt32
     var sampling: UInt8 = 0
+    var crossfade: (pixels: [[SIMD4<UInt8>]], value: UInt8)?
 
     private struct Intersection {
         var x: Float
@@ -22,6 +23,10 @@ struct TextureQuadRaster {
     func draw(canvas: inout [[SIMD4<UInt8>]]) -> Bool {
         guard let targetWidth = canvas.first?.count, let sourceWidth = pixels.first?.count else { return false }
         let sourceHeight = pixels.count
+        if let crossfade {
+            guard crossfade.pixels.count == sourceHeight,
+                  crossfade.pixels.allSatisfy({ $0.count == sourceWidth }) else { return false }
+        }
         // 0x532648 rounds vertices to 1/1024 before building the edge table.
         let points = vertices.map { point in
             SIMD2(Float(floor(Double(point.x) * 1024 + 0.5) / 1024),
@@ -79,8 +84,7 @@ struct TextureQuadRaster {
             func fixed(_ v: Float) -> Int { Int(floor(Double(v) * 65536 + 0.5)) }
             var u = fixed(start.x), v = fixed(start.y)
             let du = fixed(step.x), dv = fixed(step.y)
-            for x in first...last {
-                let pixel: SIMD4<Int16>
+            func sample(_ pixels: [[SIMD4<UInt8>]], _ u: Int, _ v: Int) -> SIMD4<Int16> {
                 if sampling == 2 {
                     // The filtered scanner subtracts half a texel, then uses
                     // seven fractional bits for each axis and replicated borders.
@@ -97,10 +101,15 @@ struct TextureQuadRaster {
                                     SIMD4<Int16>(truncatingIfNeeded: pixels[y0][x1]), wx)
                     let south = mix(SIMD4<Int16>(truncatingIfNeeded: pixels[y1][x0]),
                                     SIMD4<Int16>(truncatingIfNeeded: pixels[y1][x1]), wx)
-                    pixel = mix(north, south, wy)
-                } else {
-                    pixel = SIMD4<Int16>(truncatingIfNeeded:
-                        pixels[min(max(v >> 16, 0), sourceHeight - 1)][min(max(u >> 16, 0), sourceWidth - 1)])
+                    return mix(north, south, wy)
+                }
+                return SIMD4<Int16>(truncatingIfNeeded:
+                    pixels[min(max(v >> 16, 0), sourceHeight - 1)][min(max(u >> 16, 0), sourceWidth - 1)])
+            }
+            for x in first...last {
+                var pixel = sample(pixels, u, v)
+                if let crossfade {
+                    pixel = TwoTexturePixel.crossfade(pixel, sample(crossfade.pixels, u, v), value: crossfade.value)
                 }
                 u += du
                 v += dv

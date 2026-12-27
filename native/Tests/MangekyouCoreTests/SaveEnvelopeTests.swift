@@ -98,6 +98,8 @@ final class SaveEnvelopeTests: XCTestCase {
             ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:10,y:0,z:0", 400, 10, 0),
             ("mode:sin,cycle:100,fade:out,time:800,delay:0,infinity:false,target:position,x:10,y:0,z:0", 800, 10, 0),
             ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:0,y:5,z:0", 400, 0, 5),
+            ("mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:4,z:0", 400, 0, 4),
+            ("mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:10,z:0", 400, 0, 10),
         ]
         let template = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
 
@@ -141,6 +143,52 @@ final class SaveEnvelopeTests: XCTestCase {
 
         XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(
             "mode:sin,cycle:100,fade:out,time:600,delay:0,infinity:false,target:position,x:10,y:0,z:0"))
+    }
+
+    func testV11K05ImagePulseReachesThePeakAndExpires() throws {
+        let pulse = "mode:abssin,cycle:500,fade:none,time:250,delay:0,infinity:false,target:position,x:5,y:0,z:0"
+        XCTAssertEqual(V11CameraSaveState.imageFilterInitialClock(pulse), 0)
+        let peak = try V11CameraSaveState.imageFilterRecord(pulse, clock: 125)
+        XCTAssertEqual(Array(peak[12...14]), [8, 0, 0])
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(pulse, clock: 125,
+            usesDefaultRandomTable: false), SIMD3<Float>(5, 0, 0))
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(pulse, clock: 250,
+            usesDefaultRandomTable: false), .zero)
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(pulse.replacingOccurrences(of: "x:5", with: "x:6")))
+    }
+
+    func testV11K17PersistentClockAndDepthRecord() throws {
+        let loop = "mode:sin,cycle:2000,fade:none,delay:0,infinity:true,target:position,x:1,y:0,z:0"
+        XCTAssertEqual(V11CameraSaveState.imageFilterInitialClock(loop), 1)
+        XCTAssertThrowsError(try V11CameraSaveState.imageFilterRecord(loop, clock: 0))
+        let record = try V11CameraSaveState.imageFilterRecord(loop, clock: 2500)
+        XCTAssertEqual(record[51], 1)
+        XCTAssertEqual(record.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 15, as: UInt32.self)) }, 2500)
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(loop, clock: 2500,
+            usesDefaultRandomTable: false), SIMD3<Float>(1, 0, 0))
+
+        let depth = "mode:abssin,cycle:1000,fade:none,time:500,delay:0,infinity:false,target:position,x:0,y:0,z:5"
+        let peak = try V11CameraSaveState.imageFilterRecord(depth, clock: 250)
+        XCTAssertEqual(peak.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 47, as: UInt32.self)) }, Float(5).bitPattern)
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(depth, clock: 250,
+            usesDefaultRandomTable: false), SIMD3<Float>(0, 0, 5))
+        var camera = V11CameraSaveState()
+        XCTAssertTrue(camera.depthPreservesImagePlane(at: 250, usesDefaultRandomTable: false))
+        camera.place(.init(position: [0, 0, 0], scale: [100, 100, 100], rotation: [15, 0, 0],
+                           duration: 0, loop: 0), mode: 1, strength: 100, at: 0)
+        XCTAssertFalse(camera.depthPreservesImagePlane(at: 250, usesDefaultRandomTable: false))
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(depth, clock: 500,
+            usesDefaultRandomTable: false), .zero)
+    }
+
+    func testV11FiniteQuakeRequiresTheDefaultRandomTable() throws {
+        let quake = "mode:random,cycle:25,fade:out,time:500,infinity:false,target:position,x:10,y:10,z:0"
+        XCTAssertThrowsError(try V11CameraSaveState.imageFilterRecord(quake, clock: 25))
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(quake.replacingOccurrences(of: "time:500", with: "time:501")))
+        let sample = try V11CameraSaveState.imageFilterRecord(quake, clock: 25, usesDefaultRandomTable: true)
+        XCTAssertEqual(Array(sample[12...14]), [1, 0, 2])
+        XCTAssertNotEqual(try V11CameraSaveState.imageFilterPosition(quake, clock: 25, usesDefaultRandomTable: true), .zero)
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(quake, clock: 500, usesDefaultRandomTable: true), .zero)
     }
 
     func testLayerClockWordsConvertBetweenSerializedIntegersAndRuntimeFloats() throws {
@@ -1967,6 +2015,27 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(savedIdle.rawMode, 1)
         XCTAssertEqual(savedIdle.resumeVolume, 128)
         XCTAssertEqual(savedIdle.resumePan, -32)
+        var finishedPan = idleAudio
+        finishedPan.soundChannels[liveChannel]?.playbackStartStep = 42
+        finishedPan.soundChannels[liveChannel]?.naturalCompletionStep = 42
+        finishedPan.soundChannels[liveChannel]?.loopRequest = 0
+        finishedPan.requestStreamPan(liveChannel, position: -32, duration: 1200, delay: 0)
+        let finishedBank = try prefix.replacingLiveStreams(in: streamState, storage: finishedPan,
+            catalog: catalog, positions: [:], channelCount: 32)
+        let stationary = try XCTUnwrap(SaveStatePrefix(state: finishedBank, after: reader)
+            .ssndReferences[0].streamChannel)
+        XCTAssertEqual(stationary.rawMode, 1)
+        XCTAssertEqual(stationary.resumePan, -32)
+        XCTAssertEqual(stationary.rawPanControlArgumentAt21, 1200)
+        XCTAssertNil(stationary.savedPanDelay)
+        XCTAssertNil(stationary.resumeRepeatCount)
+        var movingPan = finishedPan
+        movingPan.requestStreamPan(liveChannel, position: 32, duration: 1200, delay: 0)
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: movingPan,
+            catalog: catalog, positions: [:], channelCount: 32))
+        finishedPan.soundChannels[liveChannel]?.naturalCompletionStep = 41
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: finishedPan,
+            catalog: catalog, positions: [:], channelCount: 32))
         var stoppedAudio = liveAudio
         stoppedAudio.soundChannels[liveChannel]?.playing = false
         stoppedAudio.soundChannels[liveChannel]?.stoppedStreamVolumeBaseline = 192
@@ -2155,6 +2224,23 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(nativeRecord.resumeVolume, 307)
         XCTAssertEqual(nativeRecord.rawVolumeControlArgumentAt08, 2_000)
         XCTAssertEqual(nativeRecord.rawPlayerStateWords510To524[2], 0)
+        // A measured 1 s rise to 150% writes its target and original control
+        // duration. The V11 reader applies its own 2 s restart on load.
+        var shortFade = nativeFade
+        shortFade.soundChannels[liveChannel]?.volume = 384
+        shortFade.soundChannels[liveChannel]?.volumeDuration = 1_000
+        shortFade.soundChannels[liveChannel]?.volumeLastDuration = 1_000
+        let shortChange = ScriptMachine.SoundControlChange(target: 384, duration: 1_000, delay: 0, token: volumeToken)
+        let shortSample = try XCTUnwrap(ScriptMachine.SavedDelayedVolumeSample(playbackStep: 42,
+            change: shortChange, elapsedMilliseconds: 250, initialGain: 0, currentGain: 0.375))
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: shortFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: nativeSample], channelCount: 32))
+        let shortBank = try prefix.replacingLiveStreams(in: streamState, storage: shortFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: shortSample], channelCount: 32)
+        let shortRecord = try XCTUnwrap(SaveStatePrefix(state: shortBank, after: reader).ssndReferences[0].streamChannel)
+        XCTAssertEqual(shortRecord.resumeVolume, 384)
+        XCTAssertEqual(shortRecord.rawVolumeControlArgumentAt08, 1_000)
+        XCTAssertNil(try shortRecord.savedVolumeDelay())
         dispatchedFade.soundChannels[liveChannel]?.volumeControlPlaybackStep = 41
         XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: dispatchedFade,
             catalog: catalog, positions: [0: 1250], channelCount: 32))

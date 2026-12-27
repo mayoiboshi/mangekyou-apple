@@ -113,11 +113,15 @@ extension ResourceImage {
             }
             let base = advance(run.text, font: messageTextFont(name: run.fontName, width: run.width, height: run.height))
             let annotation = advance(ruby.text, font: font)
-            return base == Double(run.width) * Double(run.text.utf16.count) &&
-                annotation.isFinite && annotation > 0 && annotation * 2 <= base * 3
+            guard base == Double(run.width) * Double(run.text.utf16.count),
+                  annotation.isFinite, annotation > 0 else { return false }
+            if annotation * 2 <= base * 3 { return true }
+            // K17 also has a single full-width base with four half-size
+            // annotations. Admit the measured two-cell case only.
+            return run.text.utf16.count == 1 && units.count == 4 && annotation == 2 * base
         }
-        func hasDeclaredGlyphAdvances(_ run: ScriptMachine.MessageTextLayer.Run) -> Bool {
-            let units = Array(run.text.utf16)
+        func hasDeclaredGlyphAdvances(_ run: ScriptMachine.MessageTextLayer.Run, text: String? = nil) -> Bool {
+            let units = Array((text ?? run.text).utf16)
             guard run.width > 0, run.height > 0, !units.isEmpty, units.count <= 8192 else { return false }
             let font = messageTextFont(name: run.fontName, width: run.width, height: run.height)
             var glyphs = [CGGlyph](repeating: 0, count: units.count)
@@ -126,12 +130,20 @@ extension ResourceImage {
             _ = CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
             return advances.allSatisfy { $0.width == CGFloat(run.width) }
         }
-        // Reserve the measured ruby advance together with its base. Wider
-        // annotations remain bounded to the observed 1.5x case.
+        // Keep the measured annotation and its base in one layout token.
         let rubySpacingEligible: Bool = {
             guard layer.runs.contains(where: { $0.ruby != nil }),
                   let spacing = layer.returnSpacing, spacing.matching == -1, spacing.ordinary == -1,
-                  let first = layer.runs.first, first.ruby == nil, !first.text.isEmpty else { return false }
+                  let first = layer.runs.first, !first.text.isEmpty else { return false }
+            if first.ruby != nil {
+                // The K17 paragraph starts with one annotated base followed by
+                // plain text. The ordinary indent is measured from the first
+                // spacing word (0x6a0795–0x6a0810), independently of the ruby.
+                guard layer.runs.count >= 2, layer.runs[1].ruby == nil, !layer.runs[1].text.isEmpty,
+                      let opener = spacing.words.first, String(opener).utf16.count == 1,
+                      !spacing.words.contains(first.text),
+                      hasDeclaredGlyphAdvances(first, text: String(opener)) else { return false }
+            }
             return layer.runs.allSatisfy {
                 $0.width > 0 && $0.height > 0 && $0.horizontalAdvance == nil && $0.estimatedTracking == 0 &&
                 $0.width == first.width && $0.height == first.height && $0.fontName == first.fontName &&
@@ -177,6 +189,20 @@ extension ResourceImage {
                 .init(kCTRunDelegateAttributeName as String): delegate
             ]))
         }
+        func applyLineHead(_ run: ScriptMachine.MessageTextLayer.Run, units: [UInt16], advance: Double) throws {
+            guard let spacing = plainSpacing, isFirstParagraphToken else { return }
+            // Both ordinary and ruby paths check wrapping first, then call
+            // the same line-head routine (0x69d679 and 0x69feca).
+            if containsToken(units, in: returnWords) {
+                continuationIndent = spacing.matching < 0 ? advance : Double(spacing.matching)
+            } else {
+                continuationIndent = spacing.ordinary < 0
+                    ? Double(Int64(run.width) + Int64(run.estimatedTracking)) : Double(spacing.ordinary)
+                try appendAdvance(continuationIndent)
+                candidatePen += continuationIndent
+            }
+            isFirstParagraphToken = false
+        }
         for (runIndex, run) in layer.runs.enumerated() {
             if let advance = run.horizontalAdvance {
                 try appendAdvance(Double(advance))
@@ -214,7 +240,10 @@ extension ResourceImage {
                         Double(Int64(run.width) + Int64(run.estimatedTracking)))
                     // Treat the annotation and its base as one token. Near a
                     // wrap boundary the native ruby break remains unsupported.
-                    if available < Int64(candidate.reserve) + 2 + Int64(run.text.utf16.count) {
+                    let indentUnits: Int64 = isFirstParagraphToken && plainSpacing != nil ? 1 : 0
+                    let extraCell = run.text.utf16.count == 1 && run.ruby?.text.utf16.count == 4
+                    let tokenCells = Int64(run.text.utf16.count) + (extraCell ? 1 : 0)
+                    if available < Int64(candidate.reserve) + 2 + tokenCells + indentUnits {
                         rubyBreakSafe = false
                     }
                     let priorPen = candidatePen
@@ -225,11 +254,15 @@ extension ResourceImage {
                     }
                     let token = NSAttributedString(string: run.text, attributes: attributes)
                     let advance = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(token), nil, nil, nil)
+                    if extraCell && advance != 2 * Double(run.width) {
+                        rubyBreakSafe = false
+                    }
                     if audit != nil, auditTokens.count < 2048 {
                         auditTokens.append(.init(run: runIndex, units: Array(run.text.utf16), ruby: true,
                             pen: priorPen, available: available, atStart: false, atEnd: false,
                             breakBefore: available < 1, advance: advance))
                     }
+                    try applyLineHead(run, units: Array(run.text.utf16), advance: advance)
                     candidatePen += advance
                     text.append(token)
                     continue
@@ -266,19 +299,7 @@ extension ResourceImage {
                             available: available, atStart: atStart, atEnd: atEnd,
                             breakBefore: breakBefore, advance: glyphAdvance))
                     }
-                    if let spacing = plainSpacing, isFirstParagraphToken {
-                        // 0x678455 checks wrapping before 0x67b220 applies line-head spacing.
-                        // A matching opener remembers an indent for subsequent automatic lines.
-                        if containsToken(units, in: returnWords) {
-                            continuationIndent = spacing.matching < 0 ? glyphAdvance : Double(spacing.matching)
-                        } else {
-                            continuationIndent = spacing.ordinary < 0
-                                ? Double(Int64(run.width) + Int64(run.estimatedTracking)) : Double(spacing.ordinary)
-                            try appendAdvance(continuationIndent)
-                            candidatePen += continuationIndent
-                        }
-                        isFirstParagraphToken = false
-                    }
+                    try applyLineHead(run, units: units, advance: glyphAdvance)
                     candidatePen += glyphAdvance
                     text.append(token)
                 }

@@ -61,16 +61,19 @@ extension ScriptStorage {
             image.filterOverrides == [0: "chroma,-100"]
     }
 
-    // A K06 log checkpoint retains the named blur on an enabled image
-    // placeholder with no source or texture. There is no raster to filter.
-    // A later resource binding still goes through the normal blur validator.
-    static func k06UnboundBlurPlaceholder(_ image: ImageObject) -> Bool {
-        image.enabled && image.isDrawable && image.resource == nil && image.resourceName == nil &&
-            image.memberCount == 0 && image.selectedMember == nil && image.motionStartTick == nil &&
-            image.savedLayerTimeSnapshot == nil && !image.hasExtendedContainerMetadata && !image.isTheoraResource &&
-            image.boundImages.isEmpty && image.boundImageNames.isEmpty &&
-            image.generatorRequests.isEmpty && image.generatorFilterRequests.isEmpty &&
-            image.placement == [620, 336, 0] && image.filterOverrides == [0: "blur,10,10"]
+    // An empty K06 or K17 layer may retain its descriptor between bindings.
+    // A subsequent raster still requires the complete source and filter check.
+    static func unboundFilterPlaceholder(_ image: ImageObject) -> Bool {
+        guard image.enabled, image.isDrawable, image.resource == nil, image.resourceName == nil,
+              image.memberCount == 0, image.selectedMember == nil, image.motionStartTick == nil,
+              image.savedLayerTimeSnapshot == nil, !image.hasExtendedContainerMetadata, !image.isTheoraResource,
+              image.boundImages.isEmpty, image.boundImageNames.isEmpty,
+              image.generatorFilterRequests.isEmpty else { return false }
+        if image.placement == [620, 336, 0], image.filterOverrides == [0: "blur,10,10"] {
+            return image.generatorRequests.isEmpty
+        }
+        return image.placement == [640, 360, 10] && image.filterOverrides == [0: K18SepiaFilterProfile.descriptor] &&
+            K07SepiaFilterProfile.supportsGenerators(image)
     }
 
     func validateSavedImageFilters(_ validator: @Sendable (ScriptLocation, String) throws -> Void,
@@ -78,7 +81,7 @@ extension ScriptStorage {
                                       resourceIdentity: (@Sendable (ScriptLocation) throws -> Void)? = nil) throws -> Int {
         var count = 0
         for (handle, image) in images where !image.filterOverrides.isEmpty {
-            if Self.k06UnboundBlurPlaceholder(image) {
+            if Self.unboundFilterPlaceholder(image) {
                 count += 1
                 continue
             }
@@ -97,7 +100,7 @@ extension ScriptStorage {
                 count += 1
                 continue
             }
-            if !image.isTheoraResource, image.generatorRequests.isEmpty, image.generatorFilterRequests.isEmpty,
+            if !image.isTheoraResource, K07SepiaFilterProfile.supportsGenerators(image),
                let bound = K07SepiaFilterProfile.binding(container: image.resource, member: image.selectedMember,
                    bindings: image.boundImages, names: image.boundImageNames, filters: image.filterOverrides),
                let source = image.resource, let resourceIdentity {
@@ -108,7 +111,7 @@ extension ScriptStorage {
                 continue
             }
             if !image.hasExtendedContainerMetadata, !image.isTheoraResource, image.memberCount == 1,
-               image.generatorRequests.isEmpty, image.generatorFilterRequests.isEmpty,
+               K07SepiaFilterProfile.supportsGenerators(image),
                K07SepiaFilterProfile.matchesBackground(source: image.resource, member: image.selectedMember,
                    bindings: image.boundImages, filters: image.filterOverrides),
                let source = image.resource, let resourceIdentity {

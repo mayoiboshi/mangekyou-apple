@@ -16,13 +16,22 @@ package struct K07SepiaPixelEvidence: Encodable, Sendable {
 }
 
 extension ResourceImage {
-    /// The pinned character uses disjoint horizontal DPNG bands. A flag-one
+    /// The pinned portraits use disjoint horizontal DPNG bands. A flag-one
     /// band clears the entire row before its optional, narrower PNG is drawn.
-    private static func k07SepiaDPNGPixels(_ data: Data) throws -> Data {
+    private static func k07SepiaDPNGPixels(_ data: Data) throws -> (width: Int, height: Int, pixels: Data) {
         let d = try DPNGDescriptor.parse(data)
-        let layout = [(0,0,0,88,1), (88,88,216,88,1), (56,176,280,88,1), (48,264,296,96,1),
+        let layout: [(Int, Int, Int, Int, Int)]
+        switch d.width {
+        case 386:
+            layout = [(0,0,0,88,1), (88,88,216,88,1), (56,176,280,88,1), (48,264,296,96,1),
                       (24,360,344,88,1), (32,448,328,88,1), (24,536,344,88,1), (0,624,386,96,0)]
-        guard d.headerField == 1, d.width == 386, d.height == 720, d.tiles.count == layout.count else {
+        case 586:
+            layout = [(0,0,0,88,1), (192,88,192,88,1), (160,176,272,88,1), (144,264,288,96,1),
+                      (120,360,312,88,1), (80,448,344,88,1), (40,536,416,88,1), (0,624,504,96,1)]
+        default:
+            throw ResourceError.rejected("k07_sepia_dpng_shape")
+        }
+        guard d.headerField == 1, d.height == 720, d.tiles.count == layout.count else {
             throw ResourceError.rejected("k07_sepia_dpng_shape")
         }
         var pixels = [UInt8](repeating: 0, count: d.width * d.height * 4)
@@ -55,7 +64,7 @@ extension ResourceImage {
                 }
             }
         }
-        return Data(pixels)
+        return (d.width, d.height, Data(pixels))
     }
 
     package static func savedK07SepiaRaster(_ data: Data, source: ScriptLocation, descriptor: String,
@@ -66,8 +75,7 @@ extension ResourceImage {
         }
         let width: Int, height: Int, input: Data
         if InventoryScanner.signature(data) == "DPNG" {
-            width = 386; height = 720
-            input = try k07SepiaDPNGPixels(data)
+            (width, height, input) = try k07SepiaDPNGPixels(data)
         } else {
             guard InventoryScanner.signature(data) == "JPEG" else { throw ResourceError.rejected("k07_sepia_format") }
             width = 1280; height = 720

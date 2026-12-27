@@ -358,10 +358,28 @@ package struct V11CameraSaveState: Sendable {
         }
     }
 
+    private static let quake =
+        "mode:random,cycle:25,fade:out,time:500,infinity:false,target:position,x:10,y:10,z:0"
+
     // The observed image g2 descriptor uses the same single vgene group record
     // as the V11 camera. Keep the existing mode-only record's initial tick.
     static func imageFilterInitialClock(_ descriptor: String) -> UInt32? {
         if descriptor == "mode" || K04RandomBezierProfile.supports(descriptor) { return 1 }
+        // K05, K07, K15 (quake_v) and K17 use these exact finite forms.
+        // Keep the omitted delay and the explicit zero delay distinct.
+        switch descriptor {
+        case quake,
+             "mode:abssin,cycle:500,fade:none,time:250,delay:0,infinity:false,target:position,x:5,y:0,z:0",
+             "mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:4,z:0",
+             "mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:10,z:0",
+             "mode:abssin,cycle:1000,fade:none,time:500,delay:0,infinity:false,target:position,x:0,y:0,z:5":
+            return 0
+        case "mode:sin,cycle:2000,fade:none,delay:0,infinity:true,target:position,x:1,y:0,z:0":
+            // The persistent K17 motion omits time. Generator.encoded starts
+            // zero-duration groups at tick one and records a minimum length of one.
+            return 1
+        default: break
+        }
         guard (87...88).contains(descriptor.utf16.count) else { return nil }
         // The K04 background and character fades use the same deterministic
         // position generator as K02/K20. Only the observed amplitude pairs
@@ -382,9 +400,9 @@ package struct V11CameraSaveState: Sendable {
 
     static func imageFilterRecord(_ descriptor: String, clock: UInt32,
                                   usesDefaultRandomTable: Bool = false) throws -> Data {
-        let random = K04RandomBezierProfile.supports(descriptor)
-        guard clock <= 0x0fff_ffff, imageFilterInitialClock(descriptor) != nil,
-              !random || (usesDefaultRandomTable && clock > 0) else {
+        let random = descriptor == quake || K04RandomBezierProfile.supports(descriptor)
+        guard clock <= 0x0fff_ffff, let initial = imageFilterInitialClock(descriptor),
+              !random || usesDefaultRandomTable else {
             throw ResourceError.rejected("save_image_generator_group_state_unmapped")
         }
         if descriptor == "mode" {
@@ -392,17 +410,32 @@ package struct V11CameraSaveState: Sendable {
                                                          persistent: false, currentTime: clock)
             return try SaveVisualObjectEncoder.encodeGeneratorRecord(request, outputWords: [0, 0, 0])
         }
+        guard clock >= initial else {
+            throw ResourceError.rejected("save_image_generator_group_state_unmapped")
+        }
         let generator = try Generator(descriptor: descriptor[...], tick: 0)
         var pose = identity
-        return try generator.encoded(at: Int64(clock) - (random ? 1 : 0), addingTo: &pose,
+        return try generator.encoded(at: Int64(clock - initial), addingTo: &pose,
                                      usesDefaultRandomTable: usesDefaultRandomTable)
     }
 
     static func imageFilterPosition(_ descriptor: String, clock: UInt32,
-                                    usesDefaultRandomTable: Bool) throws -> SIMD2<Float> {
+                                    usesDefaultRandomTable: Bool) throws -> SIMD3<Float> {
         let record = try imageFilterRecord(descriptor, clock: clock, usesDefaultRandomTable: usesDefaultRandomTable)
-        return SIMD2(Float(bitPattern: UInt32(bitPattern: word(record, at: 39))),
-                     Float(bitPattern: UInt32(bitPattern: word(record, at: 43))))
+        return SIMD3(Float(bitPattern: UInt32(bitPattern: word(record, at: 39))),
+                     Float(bitPattern: UInt32(bitPattern: word(record, at: 43))),
+                     Float(bitPattern: UInt32(bitPattern: word(record, at: 47))))
+    }
+
+    // 0x5d1594 adds the three outputs independently. The translation at
+    // 0x4fc2c0 updates the Z column without changing X or Y. Verify the
+    // sampled camera before reducing this to the compositor's affine plane.
+    func depthPreservesImagePlane(at tick: Int64, usesDefaultRandomTable: Bool) -> Bool {
+        guard restoredClockIssue == nil, let current = pose(at: tick),
+              let sample = try? sampleGenerators(at: tick, from: current, usesDefaultRandomTable: usesDefaultRandomTable),
+              sample.pose.rotation.x == 0, sample.pose.rotation.y == 0,
+              let matrix = try? Self.transformMatrices(sample.pose).forward else { return false }
+        return matrix[8] == 0 && matrix[9] == 0 && matrix[11] == 0 && matrix[15] == 1
     }
 
     private struct Generator: Sendable {

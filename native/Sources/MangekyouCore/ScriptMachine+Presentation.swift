@@ -39,6 +39,7 @@ extension ScriptMachine {
         package var imageColor: (multiply: Int32, add: Int32, duration: Int32)? = nil
         package var imageBlendMode: Int32? = nil
         package var generatorPositionOffset: SIMD2<Float>? = nil
+        package var generatorDepthOffset: Float? = nil
     }
 
     var usesDefaultCameraRandomTable: Bool {
@@ -272,6 +273,7 @@ extension ScriptMachine {
                 unresolvedScaleTransition: unresolvedScaleTransition,
                 configDisplayPending: storage.configDisplayNeedsHostUpdate)
             var generatorPositionOffset: SIMD2<Float>?
+            var generatorDepthOffset: Float?
             if image.generatorFilterRequests.contains(where: { !$0.isEmpty }) {
                 let descriptor = image.generatorFilterRequests.last ?? ""
                 let bindingOK = !K04RandomBezierProfile.supports(descriptor) ||
@@ -282,7 +284,23 @@ extension ScriptMachine {
                    let clock = image.generatorFilterModeClock,
                    let offset = try? V11CameraSaveState.imageFilterPosition(descriptor, clock: clock,
                        usesDefaultRandomTable: usesDefaultCameraRandomTable) {
-                    generatorPositionOffset = offset
+                    if offset.z == 0 {
+                        generatorPositionOffset = SIMD2(offset.x, offset.y)
+                    } else if saveWriteHeaderVersion == 11, unappliedReasons.isEmpty,
+                              image.selectedMember == 0, image.boundImages.isEmpty, image.filterOverrides.isEmpty,
+                              resource.sourceSHA256 == "00e4dcd9f4caf998aebcaa4253621586629303b8325d58cb52b46c49e01289c3",
+                              resource.rangeSHA256 == resource.sourceSHA256, resource.byteOffset == 0,
+                              resource.byteLength == 150_767, placement == [640, 80, 10],
+                              offset.x == 0, offset.y == 0, (0...5).contains(offset.z),
+                              storage.v11Camera.depthPreservesImagePlane(at: storage.visualTicks,
+                                  usesDefaultRandomTable: usesDefaultCameraRandomTable) {
+                        // This K17 cut-in has no tilt or perspective. Keep its
+                        // Z translation separate from its authored draw priority.
+                        generatorPositionOffset = SIMD2(offset.x, offset.y)
+                        generatorDepthOffset = offset.z
+                    } else {
+                        unappliedReasons.append("image_generator_filter_unverified")
+                    }
                 } else {
                     unappliedReasons.append("image_generator_filter_unverified")
                 }
@@ -317,7 +335,8 @@ extension ScriptMachine {
                                     imageColor: (image.colorMultiply ?? 0x00ff_ffff, image.colorAdd ?? 0,
                                                  image.colorTransitionActive && image.colorTransitionChangesRGB != false
                                                     ? (image.colorRequest?.duration ?? -1) : 0),
-                                    imageBlendMode: image.blendMode, generatorPositionOffset: generatorPositionOffset)
+                                    imageBlendMode: image.blendMode, generatorPositionOffset: generatorPositionOffset,
+                                    generatorDepthOffset: generatorDepthOffset)
         }
         let buttons: [StaticImageLayer] = storage.enabledButtons.compactMap { handle in
             let container = storage.buttonResources[handle]

@@ -331,8 +331,9 @@ extension ScriptMachine {
             }
             if !summary.buttonPayloads.isEmpty || !summary.imagePayloads.isEmpty || !summary.messagePayloads.isEmpty {
                 // The original reload pass calls 0x5ae808 for named slots 0–31.
-                // Only the player's existing ordinary raster binding is staged here.
+                // Slot-zero motion videos use the separate bounded video budget.
                 let slotHeaderVersion = slot.headerVersion
+                let imageOffsets = Set(summary.imagePayloads.map(\.decodedOffset))
                 let owners = summary.imagePayloads.map { ($0.decodedOffset, $0.textureSlots) } +
                     summary.buttonPayloads.map { button in
                         let digest = savedVisualResources[button.decodedOffset]?.location.sourceSHA256
@@ -349,6 +350,28 @@ extension ScriptMachine {
                               let path = try? name.utf16Text(in: state) else {
                             return .init(objectOffset: offset, slot: slot.index, status: .unsupported,
                                          issue: "saved_texture_slot_or_source_unresolved")
+                        }
+                        if path.lowercased().hasSuffix(".ogv") {
+                            guard slotHeaderVersion == 11, imageOffsets.contains(offset), slot.index == 0,
+                                  slots.count == 1, slot.embeddedLength == 0,
+                                  let owner = savedVisualResources[offset], owner.hasExtendedContainerMetadata,
+                                  let pin = V11MotionVideoBinding.resolve(owner: owner.location, name: path),
+                                  pin.movieLength <= remainingVideoBytes, var repository = step.repository else {
+                                return .init(objectOffset: offset, slot: slot.index, status: .unsupported,
+                                             issue: "saved_motion_video_texture_unverified")
+                            }
+                            remainingVideoBytes -= pin.movieLength
+                            guard let (reference, video) = try? repository.readResource(path, byteLimit: pin.movieLength),
+                                  pin.matches(reference.wholeFileLocation(byteLength: video.count)),
+                                  video.sha256Hex == pin.movieSHA256,
+                                  let size = try? ScriptMovieHeader.theoraDimensions(video),
+                                  size.0 == 1280, size.1 == 720 else {
+                                return .init(objectOffset: offset, slot: slot.index, status: .unsupported,
+                                             issue: "saved_motion_video_texture_identity")
+                            }
+                            savedVisualResources[offset]?.boundTextures[0] = reference.wholeFileLocation(byteLength: video.count)
+                            savedVisualResources[offset]?.boundTextureNames[0] = path
+                            return .init(objectOffset: offset, slot: slot.index, status: .inferred, issue: nil)
                         }
                         let bytes: Data
                         let location: ScriptLocation

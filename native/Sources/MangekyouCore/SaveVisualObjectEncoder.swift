@@ -505,6 +505,16 @@ package enum SaveVisualObjectEncoder {
             guard let location = image.boundImages[Int32(index)] else {
                 throw ResourceError.rejected("save_image_texture_payload_unavailable")
             }
+            if location.sourceFile.lowercased().hasSuffix(".ogv") {
+                guard slotHeaderVersion == 11, index == 0, imageNames.count == 1,
+                      image.hasExtendedContainerMetadata, image.selectedMember == 0,
+                      let binding = V11MotionVideoBinding.resolve(owner: image.resource, name: name),
+                      binding.matches(location), let repository else {
+                    throw ResourceError.rejected("save_motion_video_texture_unverified")
+                }
+                _ = try Self.serializedResourceName(name, location: location, repository: repository, checks: identityChecks)
+                return .init(name: name, jpeg: nil)
+            }
             let source = try Self.readTexture(location, storage: storage, repository: repository)
             return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder, cache: jpegCache))
         }

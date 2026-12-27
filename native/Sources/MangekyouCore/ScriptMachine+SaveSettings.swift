@@ -3,6 +3,12 @@ import Foundation
 extension ScriptMachine {
     public func value(named name: String) throws -> ScriptValue { try storage.read(name) }
 
+    /// The primary machine owns the active task even when a load is followed
+    /// immediately by another system action in the same host session.
+    package var isWaitingForSlotSave: Bool {
+        phase == .waitingForSystemTask && (systemTaskEntryLabel == "@@!Save" || systemTaskEntryLabel == "@@!QuickSave")
+    }
+
     /// Explicit research import; automatic label-history tracking remains unsupported.
     package mutating func stageSystemDataScalars(_ source: SaveSystemData, reloadName: String? = nil) throws -> Int {
         guard executedSteps == 0, phase == .ready, storage.system.isEmpty else {
@@ -165,7 +171,7 @@ extension ScriptMachine {
         let waitState: (remaining: Int32, initial: Int32?)?
         if phase == .waiting {
             waitState = clickWaitRemaining.map { ($0, clickWaitInitial) }
-        } else if phase == .waitingForSystemTask, ["@@!Save", "@@!QuickSave"].contains(systemTaskEntryLabel ?? ""),
+        } else if isWaitingForSlotSave,
                   let resume = systemTaskResumeState, resume.phase == .waiting,
                   let remaining = resume.clickWaitRemaining {
             waitState = (remaining, resume.clickWaitInitial)
@@ -182,8 +188,7 @@ extension ScriptMachine {
                 return (waitState.remaining, initial, 4, command, nil, previousCommandIndex)
             }
         }
-        let waitingAtSaveMenu = phase == .waitingForSystemTask && ["@@!Save", "@@!QuickSave"].contains(systemTaskEntryLabel ?? "")
-        if (phase == .waitingForEvent || waitingAtSaveMenu), command == "stop", timedStopRequest == nil,
+        if (phase == .waitingForEvent || isWaitingForSlotSave), command == "stop", timedStopRequest == nil,
            stopCallbackFrameDepth == nil, let callback = stopCallback {
             let fields = previousCommand.fields
             if fields.count == 1, fields[0].key == nil, fields[0].raw.hasPrefix("@@"),

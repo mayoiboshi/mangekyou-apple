@@ -284,14 +284,22 @@ extension ScriptMachine {
         package let controlToken: UUID
         package let remainingFrames: Int32
         package let baselineVolume: Int32?
-        // The V11 reader restarts a zero-delay stream at zero for 2000 ms.
-        // This sample proves that the live host owns the matching control.
+        // The live control and the V11 reader's 2000 ms restart can differ.
+        // Only a measured zero-start gain curve can supply this sample.
         package struct ZeroDelayRestart: Sendable {
             package let target: Int32
             package let duration: Int32
             package let elapsedMilliseconds: Double
             package let initialGain: Float
             package let currentGain: Float
+
+            static func supports(target: Int32, duration: Int32) -> Bool {
+                switch duration {
+                case 1_000: return target == 384  // Observed 0 -> 150% script fade.
+                case 2_000: return (257...ScriptMachine.maximumNativeStreamVolume).contains(target)
+                default: return false
+                }
+            }
         }
         package let zeroDelayRestart: ZeroDelayRestart?
 
@@ -315,10 +323,7 @@ extension ScriptMachine {
 
         package init?(playbackStep: Int, change: SoundControlChange, elapsedMilliseconds: Double,
                       initialGain: Float, currentGain: Float) {
-            // Only the measured, zero-start, 2000 ms upward stream ramp is
-            // admitted. The saved native target can exceed unity.
-            guard change.delay == 0, change.duration == 2_000,
-                  (257...ScriptMachine.maximumNativeStreamVolume).contains(change.target),
+            guard change.delay == 0, ZeroDelayRestart.supports(target: change.target, duration: change.duration),
                   initialGain == 0, currentGain.isFinite, elapsedMilliseconds.isFinite,
                   (0..<Double(change.duration)).contains(elapsedMilliseconds) else { return nil }
             let target = Float(change.target) / 256

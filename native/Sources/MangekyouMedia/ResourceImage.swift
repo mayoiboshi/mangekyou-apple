@@ -391,12 +391,17 @@ public struct ResourceImage: Sendable {
             opacity: opacity, flipX: flipX, flipY: flipY, interpolation: interpolation, canvas: &canvas)
     }
 
+    package enum RasterBlend {
+        case normal, additive, linearLight
+    }
+
     /// Some compositors only need the canvas mutation, others also inspect coverage.
     @discardableResult
     package func drawRasterPreview(bounds: CGRect, opacity: UInt8,
                                    flipX: Bool = false, flipY: Bool = false,
                                    interpolation: CGInterpolationQuality = .none,
                                    projection: CGAffineTransform = .identity,
+                                   blend: RasterBlend = .normal,
                                    canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         let width = bounds.size.width
         let height = bounds.size.height
@@ -423,7 +428,9 @@ public struct ResourceImage: Sendable {
             let data = context.data else { throw ResourceError.rejected("raster_preview_context") }
         context.clear(CGRect(x: 0, y: 0, width: right - left, height: bottom - top))
         context.interpolationQuality = interpolation
-        context.setAlpha(CGFloat(opacity) / 255)
+        // Linear light acts on the unattenuated source. Composite the result
+        // with the authored layer opacity after evaluating the blend.
+        context.setAlpha(blend == .linearLight ? 1 : CGFloat(opacity) / 255)
         let imageToScene = CGAffineTransform(a: flipX ? -1 : 1, b: 0, c: 0, d: flipY ? 1 : -1,
             tx: flipX ? bounds.maxX : bounds.minX, ty: flipY ? bounds.minY : bounds.maxY)
         let sceneToBitmap = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -CGFloat(left), ty: CGFloat(bottom))
@@ -439,7 +446,16 @@ public struct ResourceImage: Sendable {
                 coveredPixels = true
                 let target = canvas[y][x]
                 func channel(_ source: UInt8, _ destination: UInt8) -> UInt8 {
-                    UInt8(clamping: Int(source) + (Int(destination) * (255 - alpha) + 127) / 255)
+                    let s = Int(source), d = Int(destination)
+                    switch blend {
+                    case .normal: return UInt8(clamping: s + (d * (255 - alpha) + 127) / 255)
+                    case .additive: return UInt8(clamping: s + d)
+                    case .linearLight:
+                        let unassociated = (s * 255 + alpha / 2) / alpha
+                        let mixed = min(255, max(0, d + 2 * unassociated - 255))
+                        let weight = (alpha * Int(opacity) + 127) / 255
+                        return UInt8((mixed * weight + d * (255 - weight) + 127) / 255)
+                    }
                 }
                 canvas[y][x] = SIMD4(channel(bytes[i + 2], target.x), channel(bytes[i + 1], target.y),
                                      channel(bytes[i], target.z), 255)

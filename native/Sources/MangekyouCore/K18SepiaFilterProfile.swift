@@ -1,10 +1,19 @@
 import Foundation
 
-/// The audited K18 images are three standalone JPEGs and a tiled
-/// continuation. The descriptor is one ordered pipeline in slot zero.
+/// The audited K17 and K18 images use the same ordered pipeline in slot zero.
 package enum K18SepiaFilterProfile {
     package static let descriptor = "chroma,-100\\colorfill,$FF442211,2"
     private static let resources: [String: (path: String, length: Int, height: Int)] = [
+        "0a24285406ae0e6ec492625b5cd066ca28d58dfe15bca07112422216ba4bc070":
+            ("data3.pack/画像/ev/kot14_013.jpg", 550104, 720),
+        "68270bce3cfa650ef263ace788025a35537b4ba7fd82e9336178998861b9a6eb":
+            ("data3.pack/画像/biman01/1_08ヒロイン家寝室夜.jpg", 616041, 720),
+        "8d7edd11eccd9b76a381c5d07aa843597f7134430b206d1fc3b995818d59f8a8":
+            ("data3.pack/画像/biman02/bg_住宅街1.jpg", 761411, 720),
+        "6a2af692b7356a9c8e730ba575243096f57f97486713675a74092f88bfba0953":
+            ("data3.pack/画像/biman04/bg/bg_学園駅ビル_昼.jpg", 624397, 720),
+        "69273f34f05ba85396c8be845ad0e0c96c1d1e29efef0b925ad108a5517cd818":
+            ("data3.pack/画像/bg/bg_山間昼.jpg", 701519, 720),
         "7c8e98119619521f29a3e689840ddf2e184a30cd20d8f955334e695c0993cd84":
             ("data3.pack/画像/biman01/n01_1_16.jpg", 513698, 720),
         "462d99d8a9e4462e89537c49954d6670a01641df522a4465ad21dbe20cbb5e1f":

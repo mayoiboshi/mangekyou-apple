@@ -111,6 +111,10 @@ final class ResourceTests: XCTestCase {
                 ["time": 0, "time_control_inputs": [0, 0, 0, 0]],
                 ["time": 10, "time_control_inputs": [8, 1, 255, 0]],
                 ["time": 1_000, "time_control_inputs": [0, 0, 0, 0]]
+            ]], "2": [[
+                ["time": 0, "time_control_inputs": [0, 0, 0, 0]],
+                ["time": 1_250, "time_control_inputs": [0, 1, 0, 0]],
+                ["time": 2_250, "time_control_inputs": [0, 0, 0, 0]]
             ]]]
         ]])
         let recipe = try JSONDecoder().decode(ScriptImageRecipe.self, from: recipeData)
@@ -133,6 +137,11 @@ final class ResourceTests: XCTestCase {
         XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: held.times[0])), 17.5)
         XCTAssertNil(recipe.advanceSavedLayerClockCandidate(location,
             selectedMember: 1, layerTimes: times, auxiliary: auxiliary, delta: 10))
+        var boundary = times
+        boundary[0] = Int32(bitPattern: Float(1_200).bitPattern)
+        let next = try XCTUnwrap(recipe.advanceSavedLayerClockCandidate(location,
+            selectedMember: 2, layerTimes: boundary, auxiliary: auxiliary, delta: 50))
+        XCTAssertEqual(Float(bitPattern: UInt32(bitPattern: next.times[0])), 1_250)
     }
 
     func testPitchShiftCandidateKeepsSpectralStateAcrossBlocks() throws {
@@ -380,6 +389,17 @@ final class ResourceTests: XCTestCase {
             backgroundBoundTextureLocations: [:], backgroundMemberCount: 0, backgroundName: nil,
             x: 0, y: 0, scaleXPercent: 100, scaleYPercent: 100, isVisible: true, priority: 0)
         XCTAssertFalse(try ResourceImage.textPreview(layer, width: 400, height: 100).notes.contains("ruby_no_wrap_layout_inferred"))
+        let leading = ScriptMachine.MessageTextLayer(id: 1, runs: [
+            run("丙丁", ruby: ruby), run(String(repeating: "甲", count: 44))],
+            lineBreakCandidate: .init(reserve: 3, prohibitedLineStart: "、。", prohibitedLineEnd: "「"),
+            returnSpacing: .init(matching: -1, ordinary: -1, words: "「『"),
+            canvasBounds: [0, 0, 920, 300], surfaceMargins: [0, 0], backgroundResource: nil,
+            backgroundBoundTextureLocations: [:], backgroundMemberCount: 0, backgroundName: nil,
+            x: 0, y: 0, scaleXPercent: 100, scaleYPercent: 100, isVisible: true, priority: 0)
+        let wrapped = try ResourceImage.textPreview(leading, width: 920, height: 300)
+        XCTAssertTrue(wrapped.notes.contains("ruby_wrapped_layout_inferred"))
+        XCTAssertTrue(wrapped.notes.contains("plain_line_layout_applied"))
+        XCTAssertFalse(try ResourceImage.textPreview(leading, width: 130, height: 500).notes.contains("ruby_wrapped_layout_inferred"))
     }
 
     func testRubySpacingKeepsAnInteriorRubyTogetherAcrossWraps() throws {
@@ -413,6 +433,10 @@ final class ResourceTests: XCTestCase {
         XCTAssertTrue(try ResourceImage.textPreview(withRuby("かなの"), width: 260, height: 300)
             .notes.contains("ruby_wrapped_layout_inferred"))
         XCTAssertTrue(try ResourceImage.textPreview(withRuby("かなのは"), width: 260, height: 300)
+            .notes.contains("line_break_candidate_ruby:1"))
+        XCTAssertTrue(try ResourceImage.textPreview(withRuby("かなのは"), width: 312, height: 300)
+            .notes.contains("ruby_wrapped_layout_inferred"))
+        XCTAssertTrue(try ResourceImage.textPreview(withRuby("かなのはな"), width: 312, height: 300)
             .notes.contains("line_break_candidate_ruby:1"))
     }
 
@@ -753,6 +777,28 @@ final class ResourceTests: XCTestCase {
         try source.drawRasterPreview(origin: SIMD2(-1, 0), opacity: 255,
                                      flipX: true, flipY: true, canvas: &clipped)
         XCTAssertEqual(clipped, [[original[1][0]], [original[0][0]]])
+    }
+
+    func testNoiseRasterBlendAppliesLayerOpacityOnce() throws {
+        let white = try ResourceImage.decode(png([255, 255, 255, 255], width: 1, height: 1))
+        let bounds = CGRect(x: 0, y: 0, width: 1, height: 1)
+        var canvas = [[SIMD4<UInt8>(0, 60, 210, 255)]]
+        XCTAssertTrue(try white.drawRasterPreview(bounds: bounds, opacity: 153, blend: .additive, canvas: &canvas))
+        XCTAssertEqual(canvas[0][0], SIMD4<UInt8>(153, 213, 255, 255))
+        canvas = [[SIMD4<UInt8>(0, 85, 170, 255)]]
+        XCTAssertTrue(try white.drawRasterPreview(bounds: bounds, opacity: 90, blend: .linearLight, canvas: &canvas))
+        XCTAssertEqual(canvas[0][0], SIMD4<UInt8>(90, 145, 200, 255))
+        let black = try ResourceImage.decode(png([0, 0, 0, 255], width: 1, height: 1))
+        XCTAssertTrue(try black.drawRasterPreview(bounds: bounds, opacity: 255, blend: .linearLight, canvas: &canvas))
+        XCTAssertEqual(canvas[0][0], SIMD4<UInt8>(0, 0, 0, 255))
+    }
+
+    func testCrossfadeSelectsEndpointsAndRoundsSignedDifferencesDown() {
+        let a = SIMD4<Int16>(255, 0, 32, 255), b = SIMD4<Int16>(0, 255, 128, 0)
+        XCTAssertEqual(TwoTexturePixel.crossfade(a, b, value: 0), a)
+        XCTAssertEqual(TwoTexturePixel.crossfade(a, b, value: 128), SIMD4(127, 127, 80, 127))
+        XCTAssertEqual(TwoTexturePixel.crossfade(a, b, value: 129), SIMD4(127, 127, 80, 127))
+        XCTAssertEqual(TwoTexturePixel.crossfade(a, b, value: 255), b)
     }
 
     func testTwoTexturePixelUsesOnlyLowSecondaryByteAndWrapsWordProducts() {
@@ -1671,14 +1717,20 @@ extension ResourceTests {
         image.savedDrawGate = true
         image.placement = [620, 336, 0]
         image.filterOverrides = [0: "blur,10,10"]
-        XCTAssertTrue(ScriptStorage.k06UnboundBlurPlaceholder(image))
+        XCTAssertTrue(ScriptStorage.unboundFilterPlaceholder(image))
         image.savedDrawGate = false
-        XCTAssertFalse(ScriptStorage.k06UnboundBlurPlaceholder(image))
+        XCTAssertFalse(ScriptStorage.unboundFilterPlaceholder(image))
         image.savedDrawGate = true
         image.filterOverrides[1] = "blur,10,10"
-        XCTAssertFalse(ScriptStorage.k06UnboundBlurPlaceholder(image))
+        XCTAssertFalse(ScriptStorage.unboundFilterPlaceholder(image))
         image.filterOverrides = [0: "blur,10,10"]
         image.placement = [621, 336, 0]
-        XCTAssertFalse(ScriptStorage.k06UnboundBlurPlaceholder(image))
+        XCTAssertFalse(ScriptStorage.unboundFilterPlaceholder(image))
+        image.placement = [640, 360, 10]
+        XCTAssertFalse(ScriptStorage.unboundFilterPlaceholder(image))
+        image.filterOverrides = [0: K18SepiaFilterProfile.descriptor]
+        XCTAssertTrue(ScriptStorage.unboundFilterPlaceholder(image))
+        image.resourceName = "bound.jpg"
+        XCTAssertFalse(ScriptStorage.unboundFilterPlaceholder(image))
     }
 }

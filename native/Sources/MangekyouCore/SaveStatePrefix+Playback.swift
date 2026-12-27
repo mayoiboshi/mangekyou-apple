@@ -331,11 +331,12 @@ extension SaveStatePrefix {
                           let step = channel.playbackStartStep, sample.playbackStep == step,
                           channel.volumeControlPlaybackStep == step, channel.volumeControlToken == sample.controlToken,
                           !channel.volumeChangePending, (channel.volumeDelay ?? 0) == 0,
-                          channel.volumeDuration == 2_000, channel.volumeLastDuration == 2_000,
-                          channel.volume == ramp.target, ramp.duration == 2_000,
-                          (257...ScriptMachine.maximumNativeStreamVolume).contains(ramp.target),
+                          channel.volumeDuration == ramp.duration, channel.volumeLastDuration == ramp.duration,
+                          channel.volume == ramp.target,
+                          ScriptMachine.SavedDelayedVolumeSample.ZeroDelayRestart.supports(
+                              target: ramp.target, duration: ramp.duration),
                           ramp.initialGain == 0, ramp.currentGain.isFinite,
-                          (0..<2_000).contains(ramp.elapsedMilliseconds) else { return false }
+                          (0..<Double(ramp.duration)).contains(ramp.elapsedMilliseconds) else { return false }
                     return true
                 } ?? false
                 let stoppedVolumeFrames = channel.stoppedStreamVolumeDelayFrames.flatMap { frames -> Int32? in
@@ -350,13 +351,31 @@ extension SaveStatePrefix {
                           (channel.panRequest?.delay ?? 0) > 0, frames > 0 else { return nil }
                     return frames
                 }
+                // A fade can issue a pan setter after the same stream has
+                // naturally completed. The writer reads current pan at
+                // 0x584878, not the target at +0x4f0. They agree for a
+                // stationary zero-delay request. Keep its duration at +0x21.
+                let stationaryAfterEnd = !channel.playing && channel.resource != nil &&
+                    channel.playbackStartStep != nil && channel.naturalCompletionStep == channel.playbackStartStep &&
+                    channel.panChangePending && channel.panControlToken == nil &&
+                    channel.stoppedStreamPanDelayFrames == nil && channel.savedPanDelayOperands == nil &&
+                    channel.panRequest.map {
+                        $0.duration > 0 && $0.delay == 0 && $0.duration == channel.panLastDuration &&
+                        (-256...256).contains($0.position) && channel.savedPanBaseline == $0.position
+                    } == true
+                if !channel.playing, channel.panChangePending, let request = channel.panRequest,
+                   request.duration > 0, ProcessInfo.processInfo.environment["MANGEKYOU_STOPPED_PAN_AUDIT"] == "1" {
+                    let observation = "stopped_pan_sample=\(index) playing=0 start=\(channel.playbackStartStep ?? -1) end=\(channel.naturalCompletionStep ?? -1) source=\(channel.resource?.sourceSHA256 ?? "-") baseline=\(channel.savedPanBaseline ?? -999) target=\(request.position) duration=\(request.duration) delay=\(request.delay) stable=\(stationaryAfterEnd)\n"
+                    FileHandle.standardError.write(Data(observation.utf8))
+                }
                 if (channel.playing || channel.resource != nil),
-                   let issue = liveControlIssue(channel, acceptsActivePan: invariantPan || observedPan != nil || stoppedPanFrames != nil,
+                   let issue = liveControlIssue(channel,
+                                               acceptsActivePan: invariantPan || observedPan != nil || stoppedPanFrames != nil || stationaryAfterEnd,
                                                acceptsDelayedPan: observedPan?.remainingFrames != nil || stoppedPanFrames != nil,
                                                acceptsDelayedVolume: observedVolume != nil || stoppedVolumeFrames != nil,
                                                acceptsNativeRestartVolume: nativeRestartVolume,
                                                preservesStoppedVolume: stoppedVolumeFrames != nil,
-                                               preservesStoppedPan: stoppedPanFrames != nil) {
+                                               preservesStoppedPan: stoppedPanFrames != nil || stationaryAfterEnd) {
                     throw ResourceError.rejected(
                         "saved_stream_live_control_outside_profile: channel=\(index) playing=\(channel.playing) resource=\(channel.resource != nil) \(issue)")
                 }

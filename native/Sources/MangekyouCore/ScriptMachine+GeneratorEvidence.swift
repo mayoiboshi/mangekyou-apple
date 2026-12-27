@@ -36,7 +36,7 @@ extension ScriptMachine {
                 nameSHA256: image.boundImageNames[slot].map { Data($0.utf8).sha256Hex })
         }
         let outputWords: [UInt32]? = {
-            guard let descriptor, K04RandomBezierProfile.supports(descriptor),
+            guard let descriptor, V11CameraSaveState.imageFilterInitialClock(descriptor) != nil,
                   let clock = image.generatorFilterModeClock,
                   let record = try? V11CameraSaveState.imageFilterRecord(descriptor, clock: clock,
                       usesDefaultRandomTable: usesDefaultCameraRandomTable) else { return nil }

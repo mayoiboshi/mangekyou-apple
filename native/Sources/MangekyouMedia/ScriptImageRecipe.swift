@@ -683,9 +683,10 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             // alter either stored clock. This clock API does not dispatch cues.
             let heldSoundCue = activeControl.first == 8 &&
                 active == (layer.lastIndex(where: { Float($0.time) <= current }) ?? 0)
-            if activeControl == [0, 0, 0, 0] || heldSoundCue {
-                let crossed = layer.enumerated().filter { $0.offset > active && Float($0.element.time) <= next }
-                guard crossed.allSatisfy({ $0.element.time_control_inputs == [0, 0, 0, 0] }) else { return nil }
+            // 0x59efed reads only the control byte at +0xd0. For mode zero
+            // it stores the selected key and goes directly to the next layer.
+            // Unused parameters (e.g. K07's +0xd4 = 1) do not cause a jump.
+            if activeControl.first == 0 || heldSoundCue {
                 times[index] = min(next, endTime)
                 continue
             }
