@@ -42,7 +42,19 @@ final class ListTests: XCTestCase {
         for bytes in [Data(),Data([0xef,0xbb,0xbf])] { XCTAssertEqual(try ScriptStringList(data: bytes,relativePath: "owned.txt").lineCount,0) }
     }
     func testNameAndSizeFailuresRemainExplicit() throws {
-        for bytes in [utf8(String(repeating: "x",count: 8193)),Data(repeating: 32,count: 1024*1024+1),utf8(String(repeating: "a\n",count: 10001)),Data([0xff,0xfe,0])] {
+        let albumIndexLine = String(repeating: "x", count: 17_536)
+        let parsed = try ScriptStringList(data: utf8(albumIndexLine), relativePath: "album-list.txt")
+        XCTAssertEqual(parsed.lineCount, 1)
+        XCTAssertEqual(try parsed.line(at: 0), albumIndexLine)
+        var appended = ScriptStringList()
+        let location = try XCTUnwrap(parsed.summary?.lines.first?.location)
+        try appended.append(albumIndexLine, at: location)
+        XCTAssertEqual(try appended.line(at: 0), albumIndexLine)
+        let oversized = String(repeating: "x", count: 32 * 1024 + 1)
+        XCTAssertThrowsError(try ScriptStringList(data: utf8(oversized), relativePath: "album-list.txt")) { error in
+            XCTAssertEqual((error as? ScriptTableFailure)?.code, "list_line_length_limit")
+        }
+        for bytes in [Data(repeating: 32,count: 1024*1024+1),utf8(String(repeating: "a\n",count: 10001)),Data([0xff,0xfe,0])] {
             XCTAssertThrowsError(try ScriptStringList(data: bytes,relativePath: "owned.txt"))
         }
     }
@@ -50,6 +62,31 @@ final class ListTests: XCTestCase {
         let m = try run("\\var,list,x\n\\scp,x\n\\l,\"owned.txt\"\n\\?v,\"word\",7",files: [("owned.txt",utf8("word=owned\n"))])
         XCTAssertEqual(m.phase,.finished); XCTAssertEqual(try m.value(named: "ResultStr"),.string("owned"))
         XCTAssertEqual(try m.value(named: "ResultInt"),.integer(0)); XCTAssertEqual(m.summary.listObjectCount,1); XCTAssertEqual(m.summary.listLineCount,1)
+    }
+    func testLongAlbumIndexLineFlowsThroughListResultStorageAndDirectCall() throws {
+        let longLine = String(repeating: "A", count: 17_536)
+        let m = try run(#"""
+        \gvar,list,LongList
+        \gvar,str,Queried,Split,Passed
+        \scp,LongList
+        \l,"owned.txt"
+        \?s,0
+        \cal,Queried=ResultStr[0]
+        \ad,",",ResultStr[0]
+        \?s,1
+        \cal,Split=ResultStr[0]
+        \sub,@@Capture,self,ResultStr[0]
+        \jmp,@@Done
+        @@Capture
+        \cal,Passed=ParamStr[0]
+        \ret
+        @@Done
+        \wait,1
+        """#, files: [("owned.txt", utf8(longLine))])
+        XCTAssertEqual(m.phase, .waiting)
+        XCTAssertEqual(try m.value(named: "Queried"), .string(longLine))
+        XCTAssertEqual(try m.value(named: "Split"), .string(longLine))
+        XCTAssertEqual(try m.value(named: "Passed"), .string(longLine))
     }
     func testMissingEmptyAndNumericValuesKeepSeparateDefaultContracts() throws {
         for (key,expected) in [("missing",7),("empty",7),("number",12)] {
@@ -93,6 +130,22 @@ final class ListTests: XCTestCase {
         XCTAssertEqual(m.phase,.stopped); XCTAssertEqual(m.summary.listLineCount,1)
         XCTAssertEqual(m.summary.sourceSnapshotCount,2); XCTAssertEqual(m.summary.listSnapshots.first?.source.sourceFile,"good.txt")
     }
+    func testJapaneseListLookupAndWriteUseTheFirstEquivalentName() throws {
+        var list = try ScriptStringList(data: utf8("鍵A=first\n鍵a=second"), relativePath: "owned.txt")
+        let locale = Locale(identifier: "ja_JP")
+        let location = try XCTUnwrap(list.summary?.lines.first?.location)
+        XCTAssertEqual(try list.value(for: "鍵a", locale: locale), "first")
+        XCTAssertEqual(try list.value(for: "鍵Ａ", locale: locale), "first")
+        try list.setValue("updated", for: "鍵a", at: location, locale: locale)
+        XCTAssertEqual(try list.value(for: "鍵A", locale: locale), "updated")
+        XCTAssertEqual(try list.line(at: 1), "鍵a=second")
+        XCTAssertNil(try list.value(for: "未登録", locale: locale))
+        try list.setValue("new", for: "未登録", at: location, locale: locale)
+        XCTAssertEqual(try list.value(for: "未登録", locale: locale), "new")
+        try list.setValue("hiragana", for: "かな", at: location, locale: locale)
+        XCTAssertNil(try list.value(for: "カナ", locale: locale))
+    }
+
     func testUnicodeNamesArePreservedAndCannotBeSilentlySkippedDuringLookup() throws {
         let list = try ScriptStringList(data: utf8("known=1\n鍵=value\nlater=2"),relativePath: "owned.txt")
         XCTAssertEqual(list.summary?.unresolvedNameCount,1); XCTAssertEqual(list.lineCount,3)

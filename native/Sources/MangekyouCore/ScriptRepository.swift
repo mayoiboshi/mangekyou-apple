@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct ScriptModuleReference: Codable, Sendable, Equatable {
     public let logicalPath: String
@@ -23,19 +24,64 @@ public struct ScriptCatalogFile: Codable, Sendable {
     public init(items: [ScriptModuleReference]) { self.items = items }
 }
 
+/// Explicit, digest-bound per-logical-path selections for one exact catalog.
+/// This records a source choice; it does not establish original mount precedence.
+public struct ScriptCatalogSelectionManifest: Codable, Sendable {
+    public struct CatalogIdentity: Codable, Sendable {
+        public let path: String?
+        public let sha256: String
+        public let entryCount: Int?
+        public init(path: String? = nil, sha256: String, entryCount: Int? = nil) {
+            self.path = path; self.sha256 = sha256; self.entryCount = entryCount
+        }
+    }
+
+    public struct Selection: Codable, Sendable {
+        public let logicalPath: String
+        public let sourceFile: String
+        public let sourceSHA256: String
+        public init(logicalPath: String, sourceFile: String, sourceSHA256: String) {
+            self.logicalPath = logicalPath; self.sourceFile = sourceFile; self.sourceSHA256 = sourceSHA256
+        }
+    }
+
+    public let schemaVersion: Int
+    public let status: EvidenceStatus
+    public let catalog: CatalogIdentity
+    public let selections: [Selection]
+    public init(schemaVersion: Int = 1, status: EvidenceStatus, catalog: CatalogIdentity,
+                selections: [Selection]) {
+        self.schemaVersion = schemaVersion; self.status = status
+        self.catalog = catalog; self.selections = selections
+    }
+}
+
+public struct ScriptCatalogSelectionManifestSummary: Encodable, Sendable {
+    public let status: EvidenceStatus
+    public let manifestSHA256: String
+    public let catalogSHA256: String
+    public let selectionCount: Int
+}
+
 /// Host-supplied mapping. No PACK mount precedence is inferred from directory or filename order.
 public struct ScriptModuleCatalog: Sendable {
+    private static let maximumResourceReferences = 50_000
     public let entries: [ScriptModuleReference]
     private var indexedResourceKeys: Set<Data>?
     private var groups: [Data: [ScriptModuleReference]] = [:]
     private var physical: [Data: ScriptModuleReference] = [:]
     private var selections: [Data: Data] = [:]
+    fileprivate private(set) var savedSearchPrefixes: [String] = []
 
     public init(entries: [ScriptModuleReference], indexedResourceNames: [String]? = nil) throws {
-        guard (1...2000).contains(entries.count) else { throw ResourceError.rejected("module_catalog_count_limit") }
+        // A materialized catalogue includes media as well as script modules.
+        // ScriptRepository separately limits the number of loaded modules.
+        guard (1...Self.maximumResourceReferences).contains(entries.count) else {
+            throw ResourceError.rejected("module_catalog_count_limit")
+        }
         self.entries = entries
         if let indexedResourceNames {
-            guard (1...50_000).contains(indexedResourceNames.count) else {
+            guard (1...Self.maximumResourceReferences).contains(indexedResourceNames.count) else {
                 throw ResourceError.rejected("resource_index_count_limit")
             }
             indexedResourceKeys = Set(try indexedResourceNames.map(Self.key))
@@ -118,8 +164,8 @@ public struct ScriptModuleCatalog: Sendable {
 
     public func reference(forPhysical relative: String) -> ScriptModuleReference? { physical[Data(relative.utf8)] }
 
-    /// Reviewed self-directory candidate, then the literal logical name. Configured
-    /// native search prefixes and Windows filesystem expansion remain unsupported.
+    /// Self-directory, literal logical name, then restored search prefixes.
+    /// All candidates stay inside the indexed catalogue.
     public func resourcePath(_ raw: String, currentSourceFile: String) throws -> String {
         let path = raw.replacingOccurrences(of: "\\", with: "/")
         if path.split(separator: "/", omittingEmptySubsequences: false).contains("..") {
@@ -134,7 +180,7 @@ public struct ScriptModuleCatalog: Sendable {
                 return relative
             }
         }
-        _ = try Self.key(raw)
+        let literalKey = try Self.key(raw)
         guard let source = reference(forPhysical: currentSourceFile) else { throw ResourceError.rejected("resource_current_module_not_in_catalog") }
         let parts = source.logicalPath.replacingOccurrences(of: "\\",with: "/").split(separator: "/")
         if parts.count > 1 {
@@ -142,7 +188,41 @@ public struct ScriptModuleCatalog: Sendable {
             let key = try Self.key(relative)
             if indexedResourceKeys?.contains(key) == true || groups[key] != nil { return relative }
         }
+        if groups[literalKey] == nil, indexedResourceKeys?.contains(literalKey) != true {
+            for prefix in savedSearchPrefixes {
+                let candidate = prefix + path
+                let key = try Self.key(candidate)
+                if groups[key] != nil || indexedResourceKeys?.contains(key) == true { return candidate }
+            }
+        }
         return raw
+    }
+
+    /// Saved visual names can be literal names resolved through the saved
+    /// search path. Prefer an already indexed literal and retain ambiguity
+    /// checks in resolve/readResource.
+    func savedVisualResourcePath(_ name: String, currentSourceFile: String) throws -> String {
+        if (try? variants(for: name).isEmpty) == false { return name }
+        if (try? isIndexed(name)) == true { return name }
+        return try resourcePath(name, currentSourceFile: currentSourceFile)
+    }
+
+    fileprivate mutating func setSavedSearchPrefixes(_ paths: [String]) throws -> Bool {
+        guard paths.count <= 256 else { throw ResourceError.rejected("saved_search_path_count") }
+        let prefixes = try paths.map { raw in
+            let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+            guard normalized.hasSuffix("/"), normalized.utf8.count <= 1024 else {
+                throw ResourceError.rejected("saved_search_path_outside_profile")
+            }
+            _ = try Self.key(String(normalized.dropLast()))
+            return normalized
+        }
+        if prefixes.count == savedSearchPrefixes.count,
+           zip(prefixes, savedSearchPrefixes).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) {
+            return false
+        }
+        savedSearchPrefixes = prefixes
+        return true
     }
 
     func relativeResourcePath(_ raw: String, currentSourceFile: String) throws -> String {
@@ -179,6 +259,38 @@ public struct ScriptModuleCatalog: Sendable {
         selections[try Self.key(reference.logicalPath)] = Data(reference.sourceFile.utf8)
     }
 
+    /// Apply exact source selections only when both the manifest and every
+    /// source reference match the catalog bytes supplied by the host.
+    public mutating func applySelectionManifest(_ manifestData: Data, catalogData: Data) throws
+        -> ScriptCatalogSelectionManifestSummary {
+        let manifest = try JSONDecoder().decode(ScriptCatalogSelectionManifest.self, from: manifestData)
+        let catalogSHA256 = catalogData.sha256Hex
+        guard manifest.schemaVersion == 1,
+              manifest.catalog.sha256 == catalogSHA256,
+              manifest.catalog.sha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+              manifest.catalog.entryCount == nil || manifest.catalog.entryCount == entries.count,
+              (1...512).contains(manifest.selections.count) else {
+            throw ResourceError.rejected("invalid_catalog_selection_manifest")
+        }
+        var seen = Set<Data>()
+        var selectedSources: [String] = []
+        selectedSources.reserveCapacity(manifest.selections.count)
+        for selection in manifest.selections {
+            let logicalKey = try Self.key(selection.logicalPath)
+            guard seen.insert(logicalKey).inserted,
+                  let reference = reference(forPhysical: selection.sourceFile),
+                  try Self.key(reference.logicalPath) == logicalKey,
+                  reference.sourceSHA256 == selection.sourceSHA256 else {
+                throw ResourceError.rejected("catalog_selection_reference_mismatch")
+            }
+            selectedSources.append(selection.sourceFile)
+        }
+        for sourceFile in selectedSources { try select(sourceFile: sourceFile) }
+        return ScriptCatalogSelectionManifestSummary(status: manifest.status,
+            manifestSHA256: manifestData.sha256Hex, catalogSHA256: catalogSHA256,
+            selectionCount: selectedSources.count)
+    }
+
     /// Apply the scoped Mac replay policy recorded in its manifest. This is a
     /// candidate source selection for this catalog only; it is not PACK mount
     /// precedence or an original-engine equivalence claim.
@@ -212,49 +324,101 @@ public struct ScriptModuleCatalog: Sendable {
 }
 
 private struct ScriptIncludeState {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+    let started = ContinuousClock.now
+    let initialProviderWait: Duration
     var visits = 0
     var records = 0
     var seen = Set<Data>()
     var active = Set<Data>()
     var sources: [Data: ScriptSource] = [:]
+
+    func checkBudget(providerWait: Duration) throws {
+        guard !Task.isCancelled else { throw ResourceError.rejected("include_expansion_cancelled") }
+        let waiting = max(.zero, providerWait - initialProviderWait)
+        // Provider calls are independently bounded. Keep their wait separate
+        // from the ten seconds available for parsing and expanding records.
+        guard waiting < .seconds(180) else { throw ResourceError.rejected("include_expansion_provider_wait_limit") }
+        guard started.duration(to: .now) - waiting < .seconds(10) else {
+            throw ResourceError.rejected("include_expansion_time_limit")
+        }
+    }
 }
 
 public struct ScriptRepository: Sendable {
     public var reportsMissingLocalResources = false
     public let directory: SafeDirectory
-    public let catalog: ScriptModuleCatalog
+    public private(set) var catalog: ScriptModuleCatalog
     private var cache: [Data: ScriptProgram] = [:]
     private var cacheOrder: [Data] = []
+    private static let maximumLoadedSourceSnapshots = 1024
+    private var loadedSourceSnapshotKeys = Set<ScriptSourceSnapshot>()
+    private var loadedSourceSnapshotStorage: [ScriptSourceSnapshot] = []
     private var cachedInstructionCount = 0
     private var dataCache: [Data: Data] = [:]
+    private var memoryBackedSources = Set<Data>()
     private var suppliedResources: [Data: ScriptModuleReference] = [:]
     private let supplyResource: (@Sendable (String) throws -> ScriptModuleReference)?
     private let materializePinnedResource: (@Sendable (ScriptModuleReference) throws -> Void)?
+    private let loadPinnedResourceData: (@Sendable (ScriptModuleReference) throws -> Data)?
     package private(set) var resourceProviderWait: Duration = .zero
     public private(set) var snapshotBytes = 0
     public var loadedModuleCount: Int { cache.count }
     public var sourceSnapshotCount: Int { dataCache.count }
+    public var loadedSourceSnapshots: [ScriptSourceSnapshot] {
+        loadedSourceSnapshotStorage.sorted { left, right in
+            if left.sourceFile != right.sourceFile { return left.sourceFile < right.sourceFile }
+            return left.sourceSHA256 < right.sourceSHA256
+        }
+    }
+    public private(set) var loadedSourceSnapshotsTruncated = false
     public let maximumModules: Int
     public let maximumBytes: Int
     public private(set) var pendingVariants: [ScriptModuleReference] = []
+
+    mutating func restoreSavedSearchPaths(_ paths: [String], flag: UInt8) throws {
+        guard flag == 0 else { throw ResourceError.rejected("saved_search_path_flag_unsupported") }
+        if try catalog.setSavedSearchPrefixes(paths) {
+            // Include expansion uses the catalogue's path resolution.
+            cache.removeAll()
+            cacheOrder.removeAll()
+            cachedInstructionCount = 0
+        }
+    }
+
+    mutating func appendSearchPath(_ path: String) throws {
+        guard !path.isEmpty else { return }
+        let prefix = path.hasSuffix("/") || path.hasSuffix("\\") ? path : path + "/"
+        try restoreSavedSearchPaths(catalog.savedSearchPrefixes + [prefix], flag: 0)
+    }
+
+    mutating func removeSearchPath(_ path: String) throws {
+        guard path.utf8.count <= 1024 else { throw ResourceError.rejected("saved_search_path_outside_profile") }
+        let normalized = asciiLower(path.replacingOccurrences(of: "\\", with: "/"))
+        var paths = catalog.savedSearchPrefixes
+        guard let index = paths.firstIndex(where: { asciiLower($0).utf8.elementsEqual(normalized.utf8) }) else { return }
+        paths.remove(at: index)
+        try restoreSavedSearchPaths(paths, flag: 0)
+    }
 
     public init(directory: SafeDirectory, catalog: ScriptModuleCatalog, maximumModules: Int = 512,
                 maximumBytes: Int = 128*1024*1024,
                 supplyResource: (@Sendable (String) throws -> ScriptModuleReference)? = nil) throws {
         try self.init(directory: directory, catalog: catalog, maximumModules: maximumModules,
-                      maximumBytes: maximumBytes, materializePinnedResource: nil, supplyResource: supplyResource)
+                      maximumBytes: maximumBytes, materializePinnedResource: nil,
+                      loadPinnedResourceData: nil, supplyResource: supplyResource)
     }
 
     package init(directory: SafeDirectory, catalog: ScriptModuleCatalog, maximumModules: Int = 512,
                  maximumBytes: Int = 128*1024*1024,
                  materializePinnedResource: (@Sendable (ScriptModuleReference) throws -> Void)?,
+                 loadPinnedResourceData: (@Sendable (ScriptModuleReference) throws -> Data)? = nil,
                  supplyResource: (@Sendable (String) throws -> ScriptModuleReference)?) throws {
         guard (1...512).contains(maximumModules), (1...128*1024*1024).contains(maximumBytes)
         else { throw ResourceError.rejected("module_repository_limits") }
         self.directory = directory; self.catalog = catalog; self.maximumModules = maximumModules; self.maximumBytes = maximumBytes
         self.supplyResource = supplyResource
         self.materializePinnedResource = materializePinnedResource
+        self.loadPinnedResourceData = loadPinnedResourceData
     }
 
     mutating func attachRoot(_ program: ScriptProgram) throws -> ScriptProgram {
@@ -296,6 +460,27 @@ public struct ScriptRepository: Sendable {
         cache[key] = program
         cacheOrder.append(key)
         cachedInstructionCount += instructionCount
+        recordLoadedSourceSnapshots(from: program)
+    }
+
+    private mutating func recordLoadedSourceSnapshots(from program: ScriptProgram) {
+        var sources: [ScriptSourceSnapshot] = []
+        sources.reserveCapacity(program.sources.count)
+        for source in program.sources.values {
+            sources.append(ScriptSourceSnapshot(sourceFile: source.relativePath, sourceSHA256: source.sha256))
+        }
+        sources.sort { left, right in
+            if left.sourceFile != right.sourceFile { return left.sourceFile < right.sourceFile }
+            return left.sourceSHA256 < right.sourceSHA256
+        }
+        for source in sources where !loadedSourceSnapshotKeys.contains(source) {
+            guard loadedSourceSnapshotStorage.count < Self.maximumLoadedSourceSnapshots else {
+                loadedSourceSnapshotsTruncated = true
+                continue
+            }
+            loadedSourceSnapshotKeys.insert(source)
+            loadedSourceSnapshotStorage.append(source)
+        }
     }
 
     static func vorbisLocation(_ reference: ScriptModuleReference, data: Data) throws -> ScriptLocation {
@@ -321,6 +506,7 @@ public struct ScriptRepository: Sendable {
                   catalog.reference(forPhysical: entry.sourceFile).map({ $0 == entry }) ?? true else {
                 throw ResourceError.rejected("supplied_resource_identity")
             }
+            suppliedResources[logicalKey] = entry
         } else {
             if pendingVariants.isEmpty { try catalog.requireResourceCopyIfIndexed(logical) }
             entry = try catalog.resolve(logical)
@@ -351,8 +537,33 @@ public struct ScriptRepository: Sendable {
                                             expectedSHA256: entry.sourceSHA256)
     }
 
-    public mutating func readResource(_ logical: String, byteLimit: Int = 32 * 1024 * 1024) throws -> (ScriptModuleReference, Data) {
-        let entry = try resolveResource(logical)
+    private func contextualizeBadFileDescriptor(_ error: Error, operation: String) -> Error {
+        let underlying = error as NSError
+        guard underlying.domain == NSPOSIXErrorDomain, underlying.code == EBADF else { return error }
+        return ResourceError.rejected("\(operation):bad_file_descriptor")
+    }
+
+    private mutating func loadPinnedPayload(_ entry: ScriptModuleReference, logicalKey: Data) throws -> Data? {
+        guard let loadPinnedResourceData,
+              catalog.reference(forPhysical: entry.sourceFile) == entry || suppliedResources[logicalKey] == entry else {
+            return nil
+        }
+        let started = ContinuousClock.now
+        defer { resourceProviderWait += started.duration(to: .now) }
+        do {
+            return try loadPinnedResourceData(entry)
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_provider_payload")
+        }
+    }
+
+    public mutating func readResource(_ logical: String, byteLimit: Int = 64 * 1024 * 1024) throws -> (ScriptModuleReference, Data) {
+        let entry: ScriptModuleReference
+        do {
+            entry = try resolveResource(logical)
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_resolve")
+        }
         let logicalKey = try ScriptModuleCatalog.key(logical)
         let key = Data(entry.sourceFile.utf8)
         if let data = dataCache[key] {
@@ -360,13 +571,50 @@ public struct ScriptRepository: Sendable {
             return (entry, data)
         }
         let foldedPath = asciiLower(entry.sourceFile)
-        try materializeIfPinned(entry)
-        let data = try localResource(entry) {
-            try directory.read(entry.sourceFile, limit: min(byteLimit, foldedPath.hasSuffix(".b") ? 32*1024*1024 : 16*1024*1024))
+        let resourceLimit: Int
+        if foldedPath.hasSuffix(".b") {
+            resourceLimit = 32 * 1024 * 1024
+        } else if foldedPath.hasSuffix(".ogv") {
+            resourceLimit = ScriptMovieHeader.standaloneVideoByteLimit
+        } else {
+            resourceLimit = 16 * 1024 * 1024
+        }
+        do {
+            try materializeIfPinned(entry)
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_materialize")
+        }
+        let data: Data
+        var loadedFromPinnedPayload = false
+        do {
+            data = try localResource(entry) {
+                try directory.read(entry.sourceFile, limit: min(byteLimit, resourceLimit))
+            }
+        } catch ResourceError.missingLocalResource(let path, let digest) {
+            guard let payload = try loadPinnedPayload(entry, logicalKey: logicalKey) else {
+                throw ResourceError.missingLocalResource(relativePath: path, expectedSHA256: digest)
+            }
+            data = payload
+            loadedFromPinnedPayload = true
+        } catch ResourceError.system("open_component", ENOENT) {
+            // Match movieLocation: when a catalog-bound source is supplied by
+            // the pinned provider, an absent local materialization is a
+            // provider fallback, not a terminal filesystem error.
+            guard let payload = try loadPinnedPayload(entry, logicalKey: logicalKey) else {
+                throw ResourceError.system("open_component", ENOENT)
+            }
+            data = payload
+            loadedFromPinnedPayload = true
+        } catch {
+            throw contextualizeBadFileDescriptor(error, operation: "resource_local_read")
+        }
+        guard data.count <= min(byteLimit, resourceLimit) else {
+            throw ResourceError.rejected("resource_read_byte_limit")
         }
         guard data.sha256Hex == entry.sourceSHA256 else {
             throw mismatchedResource(entry, fallback: "module_source_identity")
         }
+        if loadedFromPinnedPayload { memoryBackedSources.insert(key) }
         if pendingVariants.isEmpty { suppliedResources[logicalKey] = entry }
         let media = [".png", ".jpg", ".jpeg", ".ogg", ".ogv", ".wav", ".b"].contains {
             foldedPath.hasSuffix($0)
@@ -380,25 +628,41 @@ public struct ScriptRepository: Sendable {
 
     mutating func movieLocation(_ logical: String) throws -> (location: ScriptLocation, size: (Int32, Int32)) {
         let reference = try resolveResource(logical)
+        let logicalKey = try ScriptModuleCatalog.key(logical)
         try materializeIfPinned(reference)
-        let movie = try localResource(reference) {
-            try directory.withFile(reference.sourceFile) { fd, size in
-                let digest = try SafeDirectory.movieSHA256(fd: fd, size: size)
-                guard digest == reference.sourceSHA256 else {
+        let headerLimit = 1024 * 1024
+        let input: (header: Data, length: Int)
+        do {
+            input = try localResource(reference) {
+                try directory.withFile(reference.sourceFile) { fd, size in
+                    guard try SafeDirectory.movieSHA256(fd: fd, size: size) == reference.sourceSHA256 else {
+                        throw mismatchedResource(reference, fallback: "movie_source_identity")
+                    }
+                    let header = try SafeDirectory.read(fd: fd, offset: 0, count: Int(min(size, Int64(headerLimit))))
+                    return (header, Int(size))
+                }
+            }
+        } catch let error as ResourceError {
+            switch error {
+            case .missingLocalResource, .system("open_component", ENOENT):
+                guard let payload = try loadPinnedPayload(reference, logicalKey: logicalKey) else { throw error }
+                guard (1...ScriptMovieHeader.standaloneVideoByteLimit).contains(payload.count) else {
+                    throw ResourceError.rejected("movie_size_limit")
+                }
+                guard payload.sha256Hex == reference.sourceSHA256 else {
                     throw mismatchedResource(reference, fallback: "movie_source_identity")
                 }
-                let header = try SafeDirectory.read(fd: fd, offset: 0, count: Int(min(size, 1024*1024)))
-                let (width, height) = try ScriptMovieHeader.theoraDimensions(header)
-                guard (1...8192).contains(width), (1...8192).contains(height) else {
-                    throw ResourceError.rejected("theora_movie_dimensions")
-                }
-                let location = ScriptLocation(sourceFile: reference.sourceFile, sourceSHA256: digest,
-                    byteOffset: 0, byteLength: Int(size), rangeSHA256: digest, lineNumber: 1)
-                return (location, (Int32(width), Int32(height)))
+                input = (payload.prefix(headerLimit), payload.count)
+            default:
+                throw error
             }
         }
-        if pendingVariants.isEmpty { suppliedResources[try ScriptModuleCatalog.key(logical)] = reference }
-        return movie
+        let (width, height) = try ScriptMovieHeader.theoraDimensions(input.header)
+        guard (1...8192).contains(width), (1...8192).contains(height) else {
+            throw ResourceError.rejected("theora_movie_dimensions")
+        }
+        if pendingVariants.isEmpty { suppliedResources[logicalKey] = reference }
+        return (reference.wholeFileLocation(byteLength: input.length), (Int32(width), Int32(height)))
     }
 
     public mutating func load(_ logical: String) throws -> ScriptProgram {
@@ -409,23 +673,42 @@ public struct ScriptRepository: Sendable {
             cacheOrder.append(key)
             return snapshot
         }
-        let (_,data) = try readResource(logical)
-        let document = try ScriptDocument(data: data,relativePath: entry.sourceFile)
+        let (_, data) = try ScriptModuleWorkTrace.measure("script_module_read", source: entry.sourceSHA256) {
+            try readResource(logical)
+        }
+        let document = try ScriptModuleWorkTrace.measure("script_module_parse", source: entry.sourceSHA256) {
+            try ScriptDocument(data: data, relativePath: entry.sourceFile)
+        }
         let program: ScriptProgram
         if document.records.contains(where: { $0.kind == .include }) {
-            var state = ScriptIncludeState()
-            let records = try expand(entry,document: document,state: &state,depth: 0)
-            program = try ScriptProgram(ScriptDocument(expandedSource: document.source,records: records),
-                sources: state.sources,includesExpanded: true)
-        } else { program = try ScriptProgram(document) }
-        guard try directory.read(entry.sourceFile).sha256Hex == entry.sourceSHA256 else { throw ResourceError.rejected("module_source_changed_during_load") }
+            var state = ScriptIncludeState(initialProviderWait: resourceProviderWait)
+            let records = try ScriptModuleWorkTrace.measure("script_module_expand", source: entry.sourceSHA256) {
+                try expand(entry, document: document, state: &state, depth: 0)
+            }
+            program = try ScriptModuleWorkTrace.measure("script_module_index", source: entry.sourceSHA256) {
+                try ScriptProgram(ScriptDocument(expandedSource: document.source, records: records),
+                    sources: state.sources, includesExpanded: true)
+            }
+        } else {
+            program = try ScriptModuleWorkTrace.measure("script_module_index", source: entry.sourceSHA256) {
+                try ScriptProgram(document)
+            }
+        }
+        guard data.sha256Hex == entry.sourceSHA256 else { throw ResourceError.rejected("module_source_changed_during_load") }
+        // Preserve the disk re-read race check. Only an exact source previously
+        // supplied as a digest-checked pinned payload has no local file to re-open.
+        if !memoryBackedSources.contains(key) {
+            guard try directory.read(entry.sourceFile).sha256Hex == entry.sourceSHA256 else {
+                throw ResourceError.rejected("module_source_changed_during_load")
+            }
+        }
         try store(program); pendingVariants = []; return program
     }
 
     private mutating func expand(_ entry: ScriptModuleReference, document preparedDocument: ScriptDocument? = nil,
                                  state: inout ScriptIncludeState, depth: Int) throws -> [ScriptRecord] {
         guard depth < 16, state.visits < 100 else { throw ResourceError.rejected("include_depth_or_file_limit") }
-        guard ContinuousClock.now < state.deadline else { throw ResourceError.rejected("include_expansion_time_limit") }
+        try state.checkBudget(providerWait: resourceProviderWait)
         let key = try ScriptModuleCatalog.key(entry.logicalPath)
         guard !state.active.contains(key) else { throw ResourceError.rejected("include_cycle_outside_profile") }
         state.visits += 1; state.seen.insert(key); state.active.insert(key)
@@ -440,7 +723,7 @@ public struct ScriptRepository: Sendable {
         state.sources[Data(entry.sourceFile.utf8)] = document.source
         var output: [ScriptRecord] = []
         for record in document.records {
-            guard !Task.isCancelled, ContinuousClock.now < state.deadline else { throw ResourceError.rejected("include_expansion_time_or_cancel_limit") }
+            try state.checkBudget(providerWait: resourceProviderWait)
             state.records += 1
             guard state.records <= 200_000 else { throw ResourceError.rejected("include_expanded_record_limit") }
             output.append(record)
@@ -457,5 +740,28 @@ public struct ScriptRepository: Sendable {
             output += try expand(child,state: &state,depth: depth+1)
         }
         return output
+    }
+}
+
+// Opt-in timing of cache misses. Parsing, expansion and source revalidation
+// remain in their original order.
+private enum ScriptModuleWorkTrace {
+    static let enabled = ProcessInfo.processInfo.environment["MANGEKYOU_MODULE_WORK_TRACE"] == "1"
+
+    static func measure<T>(_ stage: String, source: String, _ action: () throws -> T) rethrows -> T {
+        guard enabled else { return try action() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        var succeeded = false
+        defer {
+            let end = DispatchTime.now().uptimeNanoseconds
+            let row: [String: Any] = ["stage": stage, "sourceSHA256": source,
+                "startNs": start, "endNs": end, "succeeded": succeeded]
+            if let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) {
+                FileHandle.standardError.write(Data("story_work_trace=".utf8) + data + Data([10]))
+            }
+        }
+        let result = try action()
+        succeeded = true
+        return result
     }
 }

@@ -8,6 +8,11 @@ public enum ScriptValue: Sendable, Equatable {
     public var integer: Int32? { if case .integer(let value) = self { return value }; return nil }
 }
 
+enum ScriptTextLimits {
+    // A fifth-title album index contains bounded 17,536-byte list lines.
+    static let maximumValueBytes = 32 * 1024
+}
+
 /// Experimental expression model with explicit indexed storage. No host eval, object coercions or update operators.
 public indirect enum ScriptExpression: Sendable {
     case literal(String)
@@ -50,6 +55,21 @@ public indirect enum ScriptExpression: Sendable {
                                          cost: 64 + size * 8)
         }
         return value
+    }
+
+    static func parseCallArgument(_ text: String) throws -> Self {
+        let expression = try parse(text)
+        guard case .literal(let raw) = expression, raw == text,
+              raw.utf8.contains(where: { !(48...57).contains($0) }),
+              raw.range(of: #"\A[0-9]+[A-Za-z_][A-Za-z0-9_]*\z"#,
+                        options: .regularExpression) != nil else { return expression }
+        do {
+            _ = try integerLiteral(raw)
+            return expression
+        } catch ResourceError.rejected("invalid_integer_digits_or_range") {
+            // The call dispatcher retains direct route tokens such as 04a in ParamStr.
+            return .string(raw)
+        }
     }
 
     private func validate(root: Bool, depth: Int) throws {
@@ -120,7 +140,7 @@ public indirect enum ScriptExpression: Sendable {
                 case .integer(let number): right = String(number)
                 case .object: throw ResourceError.rejected("unverified_string_or_object_operator")
                 }
-                guard left.utf8.count + right.utf8.count <= 8192 else {
+                guard left.utf8.count + right.utf8.count <= ScriptTextLimits.maximumValueBytes else {
                     throw ResourceError.rejected("string_value_limit")
                 }
                 return .string(left + right)

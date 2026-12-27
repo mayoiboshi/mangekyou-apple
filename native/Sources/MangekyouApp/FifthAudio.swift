@@ -1,0 +1,74 @@
+import Foundation
+import MangekyouCore
+
+struct PlayerButtonAudio: Sendable {
+    let source: ScriptLocation
+    let gain: Float
+}
+
+/// Effects on existing game recordings, using the same PCM representation
+/// and bounded implementations as the fifth-title command-line host.
+struct FifthAudioFilter: Sendable, Equatable {
+    var volume: StreamVolumeFilterCandidate?
+    var chain: String?
+
+    static let dry = Self()
+    var active: Bool { volume != nil || chain != nil }
+
+    static func current(in machine: ScriptMachine, channel: UInt64?) -> Self {
+        guard let channel else { return .dry }
+        return Self(volume: machine.researchActiveStreamVolumeFilters[channel],
+                    chain: machine.researchActiveStreamFilterChains[channel])
+    }
+
+    func apply(to raw: Data) throws -> Data {
+        guard active, volume == nil || chain == nil, raw.count > 0,
+              raw.count.isMultiple(of: 4), raw.count <= 44_100 * 4 * 600 else {
+            throw ResourceError.rejected("player_pcm_outside_profile")
+        }
+        let samples: Data
+        if let chain, let pitch = try? StreamTimeScaleCandidate.pitch(researchFilterText: chain) {
+            guard raw.count <= 4_000_000 else { throw ResourceError.rejected("player_pitch_input_limit") }
+            samples = try StreamTimeScaleCandidate.interpolateStream(raw, pitch: pitch,
+                maximumOutputBytes: 8_000_000).pcm
+        } else {
+            var filters = try chain.map { try StreamFilterChainCandidate(researchFilterText: $0) }
+            var data = Data(capacity: raw.count)
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(120))
+            for offset in stride(from: 0, to: raw.count, by: 262_144) {
+                try Task.checkCancellation()
+                guard clock.now < deadline else { throw ResourceError.rejected("player_audio_filter_timeout") }
+                var block = raw.subdata(in: offset..<min(raw.count, offset + 262_144))
+                if filters != nil {
+                    try filters?.applyPCM16LittleEndian(to: &block)
+                } else if let volume {
+                    try volume.applyPCM16LittleEndian(to: &block)
+                }
+                data.append(block)
+            }
+            samples = data
+        }
+        // A self-contained PCM header allows AVAudioPlayer to preserve
+        // the input sample boundaries when exchanging a filtered stream.
+        var wav = Data(capacity: samples.count + 44)
+        func append<T: FixedWidthInteger>(_ val: T) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        wav.append(Data("RIFF".utf8))
+        append(UInt32(samples.count + 36))
+        wav.append(Data("WAVEfmt ".utf8))
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(2))
+        append(UInt32(44_100))
+        append(UInt32(176_400))
+        append(UInt16(4))
+        append(UInt16(16))
+        wav.append(Data("data".utf8))
+        append(UInt32(samples.count))
+        wav.append(samples)
+        return wav
+    }
+}
