@@ -230,6 +230,23 @@ extension ScriptMachine {
         }
     }
 
+    /// A short clip can reach EOF before its fade completes. Retain the
+    /// observed level, not the unreached target, on this playback only.
+    @discardableResult
+    package mutating func recordFinishingStreamVolume(channel: UInt64, playbackStartStep: Int,
+                                                      control: SoundControlChange, level: Int32) -> Bool {
+        guard ScriptStorage.isStreamHandle(channel),
+              (0...Self.maximumNativeStreamVolume).contains(level),
+              var stream = storage.soundChannels[channel], stream.playing,
+              stream.playbackStartStep == playbackStartStep,
+              stream.volumeControlPlaybackStep == playbackStartStep,
+              stream.volumeControlToken == control.token, !stream.volumeChangePending,
+              control.duration > 0, control.delay == 0 else { return false }
+        stream.stoppedStreamVolumeBaseline = level
+        storage.soundChannels[channel] = stream
+        return true
+    }
+
     public mutating func acknowledgeSoundCompletion(channel: UInt64, playbackStartStep: Int) {
         guard storage.soundChannels[channel]?.playing == true,
               storage.soundChannels[channel]?.playbackStartStep == playbackStartStep else { return }

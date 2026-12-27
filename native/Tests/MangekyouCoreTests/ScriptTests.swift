@@ -1825,6 +1825,23 @@ final class ScriptTests: XCTestCase {
         XCTAssertThrowsError(try storage.soundCategoryGain(sound))
     }
 
+    func testShortStreamEOFRecordsOnlyTheLiveFade() throws {
+        var machine = try run("\\wait,1\n")
+        let channel = ScriptStorage.soundHandle
+        machine.storage.soundChannels[channel] = .init(playing: true, playbackStartStep: 7,
+            volumeDuration: 2000, volumeDelay: 0, volumeChangePending: true, volume: 256)
+        let change = try XCTUnwrap(machine.takeSoundVolumeChanges()[channel])
+        XCTAssertFalse(machine.recordFinishingStreamVolume(channel: channel, playbackStartStep: 6,
+                                                          control: change, level: 72))
+        XCTAssertNil(machine.storage.soundChannels[channel]?.stoppedStreamVolumeBaseline)
+        XCTAssertTrue(machine.recordFinishingStreamVolume(channel: channel, playbackStartStep: 7,
+                                                         control: change, level: 72))
+        machine.acknowledgeSoundCompletion(channel: channel, playbackStartStep: 7)
+        XCTAssertFalse(machine.recordFinishingStreamVolume(channel: channel, playbackStartStep: 7,
+                                                          control: change, level: 250))
+        XCTAssertEqual(machine.storage.soundChannels[channel]?.stoppedStreamVolumeBaseline, 72)
+    }
+
     func testFreshEmptyStreamRetainsBaselineUntilFirstLoad() throws {
         let machine = try run(#"""
         \scp,snd[6]
