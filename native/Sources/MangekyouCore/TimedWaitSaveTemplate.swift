@@ -7,7 +7,7 @@ import Foundation
 /// and engine system fields are assembled separately from the current machine.
 /// This is a candidate baseline, not a claim that every game path starts empty.
 package enum TimedWaitSaveTemplate {
-    package static func emptyState(thread: Data) throws -> Data {
+    package static func emptyState(thread: Data, v11Camera: Data? = nil) throws -> Data {
         let reader = try SaveReaderCursor(threadState: thread)
         guard reader.nextDecodedOffset == thread.count, !reader.routines.isEmpty else {
             throw ResourceError.rejected("save_template_thread_boundary")
@@ -38,21 +38,29 @@ package enum TimedWaitSaveTemplate {
 
         state.append(Data(repeating: 0, count: 419 + 14 + 69 + 69 + 4 + 68 + 4))
         state.append(Data("imotwt".utf8))
-        state.append(Data(repeating: 0, count: 258 + 53))
-        state.append(contentsOf: [1, 0, 0, 0])
-        state.append(Data(repeating: 0, count: 121))
-        for _ in 0..<4 { state.append(generator) }
-        state.append(Data(repeating: 0, count: 4))
-        state.append(contentsOf: [1, 0, 0, 0])
-        state.append(Data(repeating: 0, count: 24 + 16))
+        state.append(Data(repeating: 0, count: 258))
+        if let v11Camera {
+            state.append(v11Camera)
+        } else {
+            state.append(Data(repeating: 0, count: 53))
+            state.append(contentsOf: [1, 0, 0, 0])
+            state.append(Data(repeating: 0, count: 121))
+            for _ in 0..<4 { state.append(generator) }
+            state.append(Data(repeating: 0, count: 4))
+            state.append(contentsOf: [1, 0, 0, 0])
+            state.append(Data(repeating: 0, count: 24))
+        }
+        state.append(Data(repeating: 0, count: 16))
 
+        let headerVersion: Int32 = v11Camera == nil ? 10 : 11
         let rebuiltReader = try SaveReaderCursor(threadState: state)
         let prefix = try SaveStatePrefix(state: state, after: rebuiltReader)
         let calVal = try prefix.locateCalVal(in: state)
-        let arrays = try SaveVariableArrays.inspectCalVal(state: state, at: calVal)
+        let arrays = try SaveVariableArrays.inspectCalVal(state: state, at: calVal, slotHeaderVersion: headerVersion)
         guard rebuiltReader.nextDecodedOffset == thread.count,
               arrays.status == .verified,
-              try SaveEngineState(state: state, at: arrays.nextDecodedOffset).status == .verified else {
+              try SaveEngineState(state: state, at: arrays.nextDecodedOffset,
+                                  slotHeaderVersion: headerVersion).status == .verified else {
             throw ResourceError.rejected("save_template_section_boundary")
         }
         return state

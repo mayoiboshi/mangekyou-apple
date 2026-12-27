@@ -18,6 +18,17 @@ extension ScriptStorage {
         var currentTime: UInt32 = 1
     }
 
+    mutating func recordResearchCameraRequest(_ command: String, location: ScriptLocation,
+                                              step: Int, evaluatedOperands: [Int32]) {
+        guard captureResearchCameraRequests else { return }
+        guard researchCameraRequestSamples.count < 128 else {
+            researchCameraRequestSamplesOmitted += 1
+            return
+        }
+        researchCameraRequestSamples.append(.init(command: command, location: location,
+            step: step, visualTicks: visualTicks, evaluatedOperands: evaluatedOperands))
+    }
+
     struct PlacementTransition: Sendable {
         let destination: [Int32]
         let duration: Int32
@@ -86,8 +97,7 @@ extension ScriptStorage {
     struct ImageObject: Sendable {
         var generatorRequests: [Int32: GeneratorRequest] = [:]
         var generatorFilterRequests: [String] = []
-        // Only the statically decoded single `mode` descriptor is tracked;
-        // nil means the group is absent or outside this candidate profile.
+        // Enabled images advance this clock for a supported single-generator group.
         var generatorFilterModeClock: UInt32?
         mutating func advanceGeneratorFilterModeClock(_ ticks: UInt32) {
             if let clock = generatorFilterModeClock {
@@ -199,11 +209,18 @@ extension ScriptStorage {
         }
 
         mutating func selectNativeMotion(_ index: Int32, at tick: Int64, rowFlags: [UInt8]?) {
-            hasIndependentActionClock = hasExtendedContainerMetadata && !isTheoraResource &&
-                (hasIndependentActionClock || (playbackSpeed ?? 100) != 100)
+            if isTheoraResource {
+                hasIndependentActionClock = hasIndependentActionClock && standaloneVideoDuration != nil
+            } else {
+                hasIndependentActionClock = hasExtendedContainerMetadata &&
+                    (hasIndependentActionClock || (playbackSpeed ?? 100) != 100)
+            }
             selectedMember = index
             motionStartTick = tick
             motionElapsedBeforeSpeedChange = 0
+            // A new action begins on the live clock. A threshold recovered
+            // from the previously loaded action belongs to that old action.
+            restoredMotionThreshold = nil
             restoredMotionRemainder = 0
             layerClockRemainder = 0
             if let rowFlags, rowFlags.count <= 256 {
@@ -235,8 +252,9 @@ extension ScriptStorage {
         }
 
         var canUseStandaloneVideoClock: Bool {
-            isTheoraResource && standaloneVideoDuration != nil &&
-                StandaloneVideoClockCandidate.supportsDirectSurfaceFilters(filterOverrides)
+            guard isTheoraResource, let standaloneVideoDuration else { return false }
+            return StandaloneVideoClockCandidate.supportsDirectSurfaceFilters(
+                filterOverrides, source: resource, duration: standaloneVideoDuration)
         }
 
         func researchVideoProfile(in profiles: [String: ResearchVideoSaveProfile]) -> ResearchVideoSaveProfile? {
@@ -254,7 +272,8 @@ extension ScriptStorage {
             // The separate draw gate controls whether the validated frame is shown.
             guard canUseStandaloneVideoClock, boundImages.isEmpty,
                   !hasExtendedContainerMetadata, memberCount == 1, selectedMember == 0,
-                  (animationSpeed == 0 || (animationSpeed ?? 100) == 100), (playbackSpeed ?? 100) == 100,
+                  (animationSpeed == 0 || (animationSpeed ?? 100) == 100),
+                  hasIndependentActionClock || (playbackSpeed ?? 100) == 100,
                   let duration = standaloneVideoDuration, duration > 0,
                   layerClockRemainder == 0, restoredMotionThreshold == nil, restoredMotionRemainder == 0,
                   let snapshot = savedLayerTimeSnapshot, snapshot.visualTick == tick,

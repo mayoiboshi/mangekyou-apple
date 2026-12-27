@@ -65,7 +65,7 @@ extension ScriptRecord {
         return "zenc_empty_input_candidate"
     }
 
-    func replaceOrSplit(_ command: String, to candidate: inout ScriptStorage) throws -> String {
+    func replaceOrSplit(_ command: String, to candidate: inout ScriptStorage, saveWriteHeaderVersion: Int32) throws -> String {
         let action: String
         let numericDivide = command == "div" && self.fields.count == 5
         if !numericDivide, command != "rep" || self.fields.count != 3 { try arity(2) }
@@ -87,7 +87,9 @@ extension ScriptRecord {
                     throw ResourceError.rejected("divide_options_outside_profile")
                 }
             }
-            let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide)
+            // 0x6d7d05 uses the same quote-aware split mode in the fifth title.
+            let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide,
+                                                       honorQuotes: saveWriteHeaderVersion == 11)
             guard fields.count <= 16 else {
                 throw ResourceError.rejected("divide_field_limit")
             }

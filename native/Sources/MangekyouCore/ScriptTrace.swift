@@ -16,6 +16,14 @@ public struct ScriptTrace: Encodable, Sendable {
     public let resource: ScriptLocation?
 }
 
+package struct ResearchCameraRequestSample: Encodable, Sendable {
+    package let command: String
+    package let location: ScriptLocation
+    package let step: Int
+    package let visualTicks: Int64
+    package let evaluatedOperands: [Int32]
+}
+
 package struct StreamChannelTransition: Encodable, Sendable {
     package let step: Int
     package let location: ScriptLocation
@@ -78,6 +86,9 @@ package struct LabelHistoryProbe: Encodable, Sendable {
         let keyMatchWithoutMarker: Bool?
         let candidateReadStatus: Int32?
         let candidateStoredLine: Int32?
+        let candidateStoredLineWithoutMarker: Int32?
+        let keyWithMarkerSHA256: String?
+        let keyWithoutMarkerSHA256: String?
         let relativeLine: Int?
     }
     let status: EvidenceStatus = .inferred
@@ -106,6 +117,15 @@ package struct ResearchPlacementConflict: Encodable, Sendable {
     let savedMode: UInt8?
 }
 
+package struct ResearchEngineField98WriteSnapshot: Encodable, Sendable {
+    package let sequence: Int
+    package let location: ScriptLocation
+    package let previousValue: Int32?
+    package let zeroClockHistoryUncertainBefore: Bool
+    package let value: Int32
+    package let zeroClockHistoryUncertainAfter: Bool
+}
+
 public enum ScriptMachinePhase: String, Encodable, Sendable {
     case ready, waiting, waitingForEvent, waitingForFrame, waitingForMedia, waitingForSoundPosition, waitingForSoundSeek, waitingForSoundSwap, waitingForSoundFilter, waitingForSystemTask, waitingForScreenCapture, waitingForPrimarySave, waitingForTextInput, finished, stopped
 }
@@ -124,6 +144,8 @@ public struct ScriptMachineSummary: Encodable, Sendable {
     public let stopReason: String?
     public let saveWriteIssue: String?
     public let unboundScalarNameSHA256: String?
+    public let unboundScalarLookupKind: String?
+    public let unboundScalarLookupIndex: Int32?
     public let displayConfigurationHostStatus: EvidenceStatus
     public let displayRefreshRequested: Bool
     public let callDepth: Int
@@ -146,6 +168,7 @@ public struct ScriptMachineSummary: Encodable, Sendable {
     public let loadedSourceFiles: [ScriptSourceSnapshot]?
     public let loadedSourceFilesTruncated: Bool?
     public let sourceCoverage: ScriptSourceCoverage?
+    package var researchLabelLogLineageDiagnostics: ResearchLineLogLineageDiagnostics? = nil
 }
 
 public struct DisplayConfigurationHostRequest: Sendable, Equatable {
@@ -165,4 +188,34 @@ package struct ResearchButtonAvailabilitySnapshot: Encodable, Sendable {
     package let actionSelectionUnknown: Bool
     package let status: EvidenceStatus = .inferred
     package let scope = "candidate interpreter button state; original engine equivalence not_tested"
+}
+
+package struct ResearchDialogueSkipSnapshot: Encodable, Sendable {
+    package let status: EvidenceStatus = .inferred
+    package let originalEquivalence: EvidenceStatus = .notTested
+    package let scope = "SkipMode, observed dialogue history, label-log candidate and SysButton[3] availability at one CLI wait"
+    package let location: ScriptLocation?
+    package let callbackLocation: ScriptLocation?
+    package let phase: String
+    package let playMode: Int32
+    package let hasScopedStop: Bool
+    package let isAutoWait: Bool
+    package let isTextWait: Bool
+    package let isStoryChoiceWait: Bool
+    package let skipMode: Int32?
+    package let observedDialogueHistoryCount: Int
+    package let currentStoryDialogueWasRead: Bool
+    package let selectedLabelFrame: ScriptLocation?
+    package let selectedLabelKeySHA256: String?
+    package let selectedLabelRelativeLine: Int?
+    package let selectedLabelStoredValue: Int32?
+    package let selectedLabelCandidateReadStatus: Int32?
+    package let selectedLabelUnique: Bool?
+    package let selectedLabelLogicalPathAvailable: Bool?
+    package let skipAllowed: Bool
+    package let hidesUnreadSkipButton: Bool
+    package let skipButtonStorageEligible: Bool
+    package let skipButtonCallbackAvailable: Bool
+    package let skipUnavailableReason: String?
+    package let decisionSource: String
 }

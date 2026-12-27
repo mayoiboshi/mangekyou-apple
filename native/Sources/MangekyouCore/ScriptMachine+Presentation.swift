@@ -20,6 +20,7 @@ extension ScriptMachine {
         public let alignmentYPercent: Int32
         public let textureFilter: Int32?
         public let unappliedTransform: Bool
+        public let unappliedTransformReasons: [String]
         public let drawChannel: Int32?
         public var fractionalScalePercent: SIMD2<Float>? = nil
         public var isTheoraResource = false
@@ -29,13 +30,32 @@ extension ScriptMachine {
         package var researchButtonLocked: Bool? = nil
         package var boundTextureLocations: [Int32: ScriptLocation] = [:]
         package var clearedBoundTextureSlots: Set<Int32> = []
+        package var boundTextureNames: [Int32: String] = [:]
 
         public func boundTexture(at slot: Int32) -> ScriptLocation? { boundTextureLocations[slot] }
         package var savedLayerTimeCandidate: [Int32]? = nil
         package var savedLayerAuxiliaryCandidate: [Int32]? = nil
         package var filterOverrides: [Int32: String] = [:]
+        package var extendedMotionValues: [Int: Int32] = [:]
         package var imageColor: (multiply: Int32, add: Int32, duration: Int32)? = nil
         package var imageBlendMode: Int32? = nil
+        package var generatorPositionOffset: SIMD2<Float>? = nil
+        package var generatorDepthOffset: Float? = nil
+    }
+
+    var usesDefaultCameraRandomTable: Bool {
+        let path = "system/etc/randomtable.dat"
+        guard let catalog = repositoryForPreparation?.catalog, catalog.hasResourceIndex,
+              (try? catalog.variants(for: path).isEmpty) == true,
+              (try? catalog.isIndexed(path)) == false else { return false }
+        return true
+    }
+
+    package func sampleFifthTitleCameraForDrawing() throws -> V11CameraSaveState.RenderSample? {
+        guard saveWriteHeaderVersion == 11 else { return nil }
+        return try storage.v11Camera.renderSample(at: storage.visualTicks, priorities: storage.cameraPriorities,
+            textureFilter: storage.cameraTextureFilter, blend: storage.cameraBlendMode,
+            usesDefaultRandomTable: usesDefaultCameraRandomTable)
     }
 
     /// State for the audited window animation's effect on separately drawn controls.
@@ -214,6 +234,23 @@ extension ScriptMachine {
             guard let transform else { return false }
             return transform.depth != 0 || transform.scale[2] != 100 || transform.rotation.contains { $0 != 0 }
         }
+        func transformReasons(anchor: VisualAnchorOffset,
+                              transform: ScriptStorage.ImageTransform? = nil,
+                              unresolvedScaleTransition: Bool = false,
+                              configAlphaPending: Bool = false,
+                              configDisplayPending: Bool = false,
+                              buttonCheckUnknown: Bool = false,
+                              buttonLockUnknown: Bool = false) -> [String] {
+            var reasons: [String] = []
+            if anchor.unappliedTransform { reasons.append("visual_anchor_transform") }
+            if hasUnappliedTransform(transform) { reasons.append("depth_z_scale_or_rotation") }
+            if unresolvedScaleTransition { reasons.append("placement_scale_transition") }
+            if configAlphaPending { reasons.append("config_message_alpha_pending") }
+            if configDisplayPending { reasons.append("config_display_host_update") }
+            if buttonCheckUnknown { reasons.append("button_check_state_unknown") }
+            if buttonLockUnknown { reasons.append("button_lock_state_unknown") }
+            return reasons
+        }
         let images: [StaticImageLayer] = storage.images.compactMap { handle, image in
             guard image.isDrawable, let resource = image.resource,
                   let placement = image.placement, placement.count >= 3 else { return nil }
@@ -249,6 +286,42 @@ extension ScriptMachine {
                     unresolvedScaleTransition = true
                 }
             }
+            var unappliedReasons = transformReasons(anchor: anchor, transform: image.transform,
+                unresolvedScaleTransition: unresolvedScaleTransition,
+                configDisplayPending: storage.configDisplayNeedsHostUpdate)
+            var generatorPositionOffset: SIMD2<Float>?
+            var generatorDepthOffset: Float?
+            if image.generatorFilterRequests.contains(where: { !$0.isEmpty }) {
+                let descriptor = image.generatorFilterRequests.last ?? ""
+                let bindingOK = !K04RandomBezierProfile.supports(descriptor) ||
+                    K04RandomBezierProfile.matches(source: resource, member: image.selectedMember,
+                        bindings: image.boundImages, descriptors: image.generatorFilterRequests)
+                if image.generatorFilterRequests.count == 1, bindingOK,
+                   V11CameraSaveState.imageFilterInitialClock(descriptor) != nil,
+                   let clock = image.generatorFilterModeClock,
+                   let offset = try? V11CameraSaveState.imageFilterPosition(descriptor, clock: clock,
+                       usesDefaultRandomTable: usesDefaultCameraRandomTable) {
+                    if offset.z == 0 {
+                        generatorPositionOffset = SIMD2(offset.x, offset.y)
+                    } else if saveWriteHeaderVersion == 11, unappliedReasons.isEmpty,
+                              image.selectedMember == 0, image.boundImages.isEmpty, image.filterOverrides.isEmpty,
+                              resource.sourceSHA256 == "00e4dcd9f4caf998aebcaa4253621586629303b8325d58cb52b46c49e01289c3",
+                              resource.rangeSHA256 == resource.sourceSHA256, resource.byteOffset == 0,
+                              resource.byteLength == 150_767, placement == [640, 80, 10],
+                              offset.x == 0, offset.y == 0, (0...5).contains(offset.z),
+                              storage.v11Camera.depthPreservesImagePlane(at: storage.visualTicks,
+                                  usesDefaultRandomTable: usesDefaultCameraRandomTable) {
+                        // This K17 cut-in has no tilt or perspective. Keep its
+                        // Z translation separate from its authored draw priority.
+                        generatorPositionOffset = SIMD2(offset.x, offset.y)
+                        generatorDepthOffset = offset.z
+                    } else {
+                        unappliedReasons.append("image_generator_filter_unverified")
+                    }
+                } else {
+                    unappliedReasons.append("image_generator_filter_unverified")
+                }
+            }
             return StaticImageLayer(id: handle, resource: resource,
                                     x: Int32(clamping: Int64(x) + anchor.x),
                                     y: Int32(clamping: Int64(y) + anchor.y),
@@ -262,22 +335,26 @@ extension ScriptMachine {
                                     scaleYPercent: scale[1], hoverResource: nil,
                                     boundRasterPreview: image.boundImages[0],
                                     hasExplicitAlignment: image.alignment != nil, alignmentXPercent: image.alignment?.x ?? 0, alignmentYPercent: image.alignment?.y ?? 0, textureFilter: image.textureFilter,
-                                    unappliedTransform: anchor.unappliedTransform || hasUnappliedTransform(image.transform) ||
-                                        unresolvedScaleTransition || storage.configDisplayNeedsHostUpdate, drawChannel: image.drawChannel,
+                                    unappliedTransform: !unappliedReasons.isEmpty,
+                                    unappliedTransformReasons: unappliedReasons, drawChannel: image.drawChannel,
                                     fractionalScalePercent: fractionalScale,
                                     isTheoraResource: image.isTheoraResource, researchVideoLayerTicks: researchVideoLayerTicks,
                                     standaloneVideoLayerTicks: image.standaloneVideoLayerTick(at: storage.visualTicks),
                                     boundTextureLocations: image.boundImages,
                                     clearedBoundTextureSlots: image.clearedBoundImages,
-                                    savedLayerTimeCandidate: executedSteps == 0 && image.savedLayerTimeSnapshot?.visualTick == storage.visualTicks
+                                    boundTextureNames: image.boundImageNames,
+                                    savedLayerTimeCandidate: (executedSteps == 0 ||
+                                        (resource.sourceSHA256 == "89f5846d3ab5b70e012456b625a27ddd9ae3146376651881b2d01082276e57e9" &&
+                                         image.selectedMember == 1)) && image.savedLayerTimeSnapshot?.visualTick == storage.visualTicks
                                         ? image.savedLayerTimeSnapshot?.times : nil,
                                     savedLayerAuxiliaryCandidate: executedSteps == 0 && image.savedLayerTimeSnapshot?.visualTick == storage.visualTicks
                                         ? image.savedLayerTimeSnapshot?.auxiliary : nil,
-                                    filterOverrides: image.filterOverrides,
+                                    filterOverrides: image.filterOverrides, extendedMotionValues: image.extendedScalarValues,
                                     imageColor: (image.colorMultiply ?? 0x00ff_ffff, image.colorAdd ?? 0,
                                                  image.colorTransitionActive && image.colorTransitionChangesRGB != false
                                                     ? (image.colorRequest?.duration ?? -1) : 0),
-                                    imageBlendMode: image.blendMode)
+                                    imageBlendMode: image.blendMode, generatorPositionOffset: generatorPositionOffset,
+                                    generatorDepthOffset: generatorDepthOffset)
         }
         let buttons: [StaticImageLayer] = storage.enabledButtons.compactMap { handle in
             let container = storage.buttonResources[handle]
@@ -293,6 +370,10 @@ extension ScriptMachine {
             let anchor = visualAnchorOffset(handle, sampleTitlePlacement: sampleTitlePlacement)
             let scale = storage.savedButtonPlacementScale[handle] ?? SIMD2(100, 100)
             let motionSnapshot = storage.buttonSavedLayerTimeSnapshots[handle]
+            let unappliedReasons = transformReasons(anchor: anchor,
+                configDisplayPending: storage.configDisplayNeedsHostUpdate,
+                buttonCheckUnknown: storage.unknownSavedButtonChecks.contains(handle),
+                buttonLockUnknown: storage.unknownSavedButtonLocks.contains(handle))
             return StaticImageLayer(id: handle, resource: resource,
                                     x: Int32(clamping: Int64(x) + anchor.x), y: Int32(clamping: Int64(y) + anchor.y),
                                     priority: Int32(clamping: Int64(placement[2]) + anchor.priority), selectedMember: storage.buttonSelectedMembers[handle],
@@ -304,8 +385,8 @@ extension ScriptMachine {
                                     opacity: 255, scaleXPercent: scale.x, scaleYPercent: scale.y,
                                     hoverResource: !checkedPage && storage.buttonIsKnownUnlocked(handle) ? textures?[1] : nil,
                                     boundRasterPreview: nil, hasExplicitAlignment: false, alignmentXPercent: 0, alignmentYPercent: 0, textureFilter: nil,
-                                    unappliedTransform: anchor.unappliedTransform || storage.unknownSavedButtonChecks.contains(handle) ||
-                                        storage.unknownSavedButtonLocks.contains(handle) || storage.configDisplayNeedsHostUpdate, drawChannel: nil,
+                                    unappliedTransform: !unappliedReasons.isEmpty,
+                                    unappliedTransformReasons: unappliedReasons, drawChannel: nil,
                                     researchButtonChecked: storage.unknownSavedButtonChecks.contains(handle) ? nil : storage.buttonCheckVisual[handle, default: 0] != 0,
                                     researchButtonLocked: storage.unknownSavedButtonLocks.contains(handle) ? nil : storage.buttonLocks[handle, default: 0] != 0,
                                     boundTextureLocations: extendedContainer ? (textures ?? [:]) : [:],
@@ -320,6 +401,9 @@ extension ScriptMachine {
             let anchor = visualAnchorOffset(handle, sampleTitlePlacement: sampleTitlePlacement)
             let isConfigurationPreview = resource.sourceSHA256 == Self.configurationFontPreviewDigest ||
                 resource.sourceSHA256 == Self.configurationOpacityPreviewDigest
+            let alphaPending = storage.configMessageAlphaNeedsRendering && !isConfigurationPreview
+            let unappliedReasons = transformReasons(anchor: anchor, transform: message.transform,
+                configAlphaPending: alphaPending, configDisplayPending: storage.configDisplayNeedsHostUpdate)
             return StaticImageLayer(id: handle, resource: resource,
                                     x: Int32(clamping: Int64(placement[0]) + anchor.x),
                                     y: Int32(clamping: Int64(placement[1]) + anchor.y),
@@ -330,9 +414,8 @@ extension ScriptMachine {
                                     scaleYPercent: message.transform?.scale[1] ?? 100, hoverResource: nil,
                                     boundRasterPreview: message.backgroundBoundImages[0],
                                     hasExplicitAlignment: message.alignment != nil, alignmentXPercent: message.alignment?.0 ?? 0, alignmentYPercent: message.alignment?.1 ?? 0, textureFilter: nil,
-                                    unappliedTransform: anchor.unappliedTransform || hasUnappliedTransform(message.transform) ||
-                                        (storage.configMessageAlphaNeedsRendering && !isConfigurationPreview) ||
-                                        storage.configDisplayNeedsHostUpdate, drawChannel: message.drawChannel,
+                                    unappliedTransform: !unappliedReasons.isEmpty,
+                                    unappliedTransformReasons: unappliedReasons, drawChannel: message.drawChannel,
                                     boundTextureLocations: message.backgroundBoundImages)
         }
         let movies: [StaticImageLayer] = storage.movies.compactMap { handle, movie in
@@ -349,6 +432,11 @@ extension ScriptMachine {
             }
             let resized = movie.size != nil && movie.naturalSize != nil &&
                 (movie.size!.0 != movie.naturalSize!.0 || movie.size!.1 != movie.naturalSize!.1)
+            var reasons: [String] = []
+            if anchor.unappliedTransform { reasons.append("movie_anchor") }
+            if movie.blendMode != 0 { reasons.append("movie_blend") }
+            if resized { reasons.append("movie_resize") }
+            if storage.configDisplayNeedsHostUpdate { reasons.append("movie_display_configuration") }
             return StaticImageLayer(id: handle, resource: resource,
                                     x: Int32(clamping: Int64(placement[0]) + anchor.x),
                                     y: Int32(clamping: Int64(placement[1]) + anchor.y),
@@ -360,8 +448,7 @@ extension ScriptMachine {
                                     boundRasterPreview: nil,
                                     hasExplicitAlignment: false, alignmentXPercent: 0, alignmentYPercent: 0,
                                     textureFilter: movie.textureFilter.map(Int32.init),
-                                    unappliedTransform: anchor.unappliedTransform || movie.blendMode != 0 ||
-                                        resized || storage.configDisplayNeedsHostUpdate,
+                                    unappliedTransform: !reasons.isEmpty, unappliedTransformReasons: reasons,
                                     drawChannel: nil,
                                     isTheoraResource: true,
                                     standaloneVideoLayerTicks: clampedTicks)
@@ -410,6 +497,10 @@ extension ScriptMachine {
         public var text: String { runs.map(\.text).joined() }
         public let canvasBounds: [Int64]?
         public let surfaceMargins: [Int32]
+        public let backgroundResource: ScriptLocation?
+        public let backgroundBoundTextureLocations: [Int32: ScriptLocation]
+        public let backgroundMemberCount: Int
+        public let backgroundName: String?
         public let x: Int32
         public let y: Int32
         public let scaleXPercent: Int32
@@ -417,7 +508,7 @@ extension ScriptMachine {
         public let isVisible: Bool
         public let priority: Int32?
 
-        /// Project a bounded prefix using Swift extended grapheme clusters. This does not mutate stored output.
+        /// Project the first extended grapheme clusters without mutating message storage.
         public func prefixingCharacters(_ requestedCount: Int) -> Self {
             let count = min(max(0, requestedCount), text.count)
             var remaining = count
@@ -425,15 +516,15 @@ extension ScriptMachine {
             if count > 0 {
                 for run in runs {
                     if remaining == 0 { break }
-                    let characters = Array(run.text)
-                    if characters.isEmpty {
+                    let graphemes = Array(run.text)
+                    if graphemes.isEmpty {
                         if run.horizontalAdvance != nil { prefixRuns.append(run) }
                         continue
                     }
-                    let visibleCount = min(remaining, characters.count)
+                    let visibleCount = min(remaining, graphemes.count)
                     prefixRuns.append(.init(
-                        text: String(characters.prefix(visibleCount)), width: run.width, height: run.height,
-                        ruby: visibleCount == characters.count ? run.ruby : nil,
+                        text: String(graphemes.prefix(visibleCount)), width: run.width, height: run.height,
+                        ruby: visibleCount == graphemes.count ? run.ruby : nil,
                         colorARGB: run.colorARGB, fontName: run.fontName,
                         estimatedTracking: run.estimatedTracking, horizontalAdvance: run.horizontalAdvance,
                         speedOverride: run.speedOverride
@@ -443,16 +534,23 @@ extension ScriptMachine {
             }
             return Self(id: id, runs: prefixRuns, unhandledDirectives: unhandledDirectives,
                         lineBreakCandidate: lineBreakCandidate, returnSpacing: returnSpacing,
-                        canvasBounds: canvasBounds, surfaceMargins: surfaceMargins, x: x, y: y,
-                        scaleXPercent: scaleXPercent, scaleYPercent: scaleYPercent,
+                        canvasBounds: canvasBounds, surfaceMargins: surfaceMargins,
+                        backgroundResource: backgroundResource,
+                        backgroundBoundTextureLocations: backgroundBoundTextureLocations,
+                        backgroundMemberCount: backgroundMemberCount, backgroundName: backgroundName,
+                        x: x, y: y, scaleXPercent: scaleXPercent, scaleYPercent: scaleYPercent,
                         isVisible: isVisible, priority: priority)
         }
 
         package var unscaledSurface: Self {
             Self(id: id, runs: runs, unhandledDirectives: unhandledDirectives, lineBreakCandidate: lineBreakCandidate,
                  returnSpacing: returnSpacing,
-                 canvasBounds: canvasBounds, surfaceMargins: surfaceMargins, x: x, y: y,
-                 scaleXPercent: 100, scaleYPercent: 100, isVisible: isVisible, priority: priority)
+                 canvasBounds: canvasBounds, surfaceMargins: surfaceMargins,
+                 backgroundResource: backgroundResource,
+                 backgroundBoundTextureLocations: backgroundBoundTextureLocations,
+                 backgroundMemberCount: backgroundMemberCount, backgroundName: backgroundName,
+                 x: x, y: y, scaleXPercent: 100, scaleYPercent: 100,
+                 isVisible: isVisible, priority: priority)
         }
     }
 
@@ -516,11 +614,13 @@ extension ScriptMachine {
             var rubyHeight: Int32?
             var rubyColor: UInt32?
             var unhandledDirectives = Set<String>()
-            if storage.configMessageAlphaNeedsRendering { unhandledDirectives.insert("config_message_alpha") }
+            // MessageAlpha targets the message background texture. The glyph
+            // raster has no texture slot and is handled separately by its host.
             if storage.configDisplayNeedsHostUpdate { unhandledDirectives.insert("config_display_state") }
             // Both native classifiers (0x67bf08/0x67bf3c) return false
             // before consulting their tables when the reserve is zero.
-            if message.kinsokuWordLength != 0 {
+            let lineBreakReserve = message.effectiveKinsokuWordLength
+            if lineBreakReserve != 0 {
                 if !message.prohibitedLineStart.isEmpty { unhandledDirectives.insert("kwb") }
                 if !message.prohibitedLineEnd.isEmpty { unhandledDirectives.insert("kwe") }
             }
@@ -593,16 +693,29 @@ extension ScriptMachine {
                     Int64(endpoint) + origin[index % 2]
                 }
             }
-            let hasLineTable = !message.prohibitedLineStart.isEmpty || !message.prohibitedLineEnd.isEmpty
-            let effectiveKinsoku = message.kinsokuWordLength ??
-                (message.returnSpacing != nil ? (hasLineTable ? 1 : 0) : nil)
-            var lineBreakCandidate = effectiveKinsoku.map {
+            var lineBreakCandidate = lineBreakReserve.map {
                 MessageTextLayer.LineBreakCandidate(reserve: $0, prohibitedLineStart: message.prohibitedLineStart,
                                                     prohibitedLineEnd: message.prohibitedLineEnd)
             }
-            if message.returnSpacing == nil, unhandledDirectives.contains("kwe"),
+            // A zero spacing pair with no word table has the same placement
+            // as the unset value on a conservatively fitting single line.
+            // V11 stores both as zero, so normalize only this projection.
+            let zeroSpacingCanNormalize: Bool = {
+                guard let spacing = message.returnSpacing, spacing.0 == 0, spacing.1 == 0,
+                      message.ignoredReturnWords.isEmpty, let bounds = canvasBounds, bounds.count == 4 else { return false }
+                let margins = message.textMargins ?? [0, 0]
+                guard margins.count == 2, margins.allSatisfy({ $0 >= 0 }),
+                      runs.allSatisfy({ $0.width > 0 && $0.width <= 8192 && $0.estimatedTracking == 0 &&
+                          $0.ruby == nil && $0.horizontalAdvance == nil && $0.text.utf16.count <= 8192 }) else { return false }
+                let width = bounds[2] - bounds[0] - Int64(margins[0]) - Int64(margins[1])
+                let advance = runs.reduce(Int64(0)) { $0 + Int64($1.width) * Int64($1.text.utf16.count) }
+                let reserve = Int64(runs.map(\.width).max() ?? 0) * 2
+                return width >= advance + reserve
+            }()
+            var normalizedZeroSpacing = false
+            if (message.returnSpacing == nil || zeroSpacingCanNormalize), unhandledDirectives.contains("kwe"),
                unhandledDirectives.isSubset(of: ["kwe", "kwl"]),
-               (message.kinsokuWordLength ?? 1) == 1, message.prohibitedLineStart.isEmpty {
+               lineBreakReserve == 1, message.prohibitedLineStart.isEmpty {
                 let explicitEndUnits = Set(message.prohibitedLineEnd.utf16)
                 // The fixed executable's default end table contains opening punctuation
                 // and the two less-than signs. With neither table matching any text,
@@ -619,9 +732,10 @@ extension ScriptMachine {
                     unhandledDirectives.remove("kwe")
                     unhandledDirectives.remove("kwl")
                     lineBreakCandidate = nil
+                    normalizedZeroSpacing = zeroSpacingCanNormalize
                 }
             }
-            let returnSpacing = message.returnSpacing.map {
+            let returnSpacing = normalizedZeroSpacing ? nil : message.returnSpacing.map {
                 MessageTextLayer.ReturnSpacing(matching: $0.0, ordinary: $0.1, words: message.ignoredReturnWords)
             }
             if let returnSpacing {
@@ -635,6 +749,10 @@ extension ScriptMachine {
                                     lineBreakCandidate: lineBreakCandidate, returnSpacing: returnSpacing,
                                     canvasBounds: canvasBounds,
                                     surfaceMargins: message.textMargins ?? [0, 0],
+                                    backgroundResource: message.background,
+                                    backgroundBoundTextureLocations: message.backgroundBoundImages,
+                                    backgroundMemberCount: message.backgroundMemberCount,
+                                    backgroundName: message.backgroundName,
                                     x: Int32(clamping: Int64(message.placement?[0] ?? 0) + anchor.x),
                                     y: Int32(clamping: Int64(message.placement?[1] ?? 0) + anchor.y),
                                     scaleXPercent: message.transform?.scale[0] ?? 100,
@@ -690,4 +808,38 @@ extension ScriptMachine {
                 placement: movie.placement)
         }
     }
+}
+
+extension ScriptMachine {
+    package struct FilterObservation: Encodable {
+        package let id: UInt64
+        package let source: ScriptLocation?
+        package let descriptorSHA256: String?
+        package let drawable: Bool
+        package let placed: Bool
+    }
+
+    package var filterObservations: [FilterObservation] {
+        storage.images.compactMap { handle, image in
+            guard !image.filterOverrides.isEmpty else { return nil }
+            return FilterObservation(id: handle, source: image.resource,
+                descriptorSHA256: image.filterOverrides[0].map { Data($0.utf8).sha256Hex },
+                drawable: image.isDrawable, placed: image.placement != nil)
+        }.sorted { $0.id < $1.id }
+    }
+}
+
+extension ScriptMachine {
+    package var visualBindingReferences: [UInt64: [String]] {
+        var result: [UInt64: [String]] = [:]
+        for (name, binding) in storage.global {
+            for (i, value) in binding.elements.enumerated() {
+                guard case .object(let id) = value, storage.buttons.contains(id) || storage.images[id] != nil else { continue }
+                result[id, default: []].append(name.sha256Hex + "/" + String(i))
+            }
+        }
+        return result
+    }
+
+    package func isButtonLayer(_ id: UInt64) -> Bool { storage.buttons.contains(id) }
 }

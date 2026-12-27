@@ -1,0 +1,25 @@
+--- a/ScriptMachine+Navigation.swift
++++ b/ScriptMachine+Navigation.swift
+@@ -147,2 +147,3 @@
+     package enum DialogueLogNavigation: String, Sendable {
++        case voice
+         case up, down, pageUp = "page-up", pageDown = "page-down"
+@@ -155,2 +155,3 @@
+             case .pageDown: 0x22
++            case .voice: 0x2000D
+             }
+--- a/ScriptMachine+SystemTasks.swift
++++ b/ScriptMachine+SystemTasks.swift
+@@ -264,4 +264,6 @@
+         let startup = try taskRepository.load("sysstartup.s")
++        // The fifth desktop log appends 50 entries per request, up to the script limit of 200.
++        let log = asciiLower(request.entryLabel) == "@@!log"
+         var task = try ScriptMachine(program: startup, allowExperimental: true, entryLabel: request.entryLabel,
+-            maximumSteps: 15_000, maximumFrames: maximumFrames, repository: taskRepository,
++            maximumSteps: log ? 262_144 : 15_000, maximumFrames: maximumFrames, repository: taskRepository,
+             configuration: storage.configuration, imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
+@@ -409,3 +411,3 @@
+         }
+-        try task.run(stepQuota: 15_000)
++        try task.run(stepQuota: task.isLinkedLogTask ? 32_768 : 15_000)
+     }

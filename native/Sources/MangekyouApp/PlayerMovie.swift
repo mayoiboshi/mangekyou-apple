@@ -44,17 +44,26 @@ struct PlayerMovie: Sendable {
             resource.sourceSHA256 == "ba920c98e296e8f0d48ecd59141f81edc61f4eadad0509e69d63149d7e5fcb58"
         let inputOptions = preservesEndingTiming ? ["-copyts"] : []
         let audioFilter = preservesEndingTiming ? "asetpts=N/SR/TB" : "aresample=async=1"
-        let audio = embeddedRange == nil ? ["-af", audioFilter, "-c:a", "aac"] : []
+        // In these two V11 movies AAC output cut the end time short or
+        // altered samples. A MOV PCM track preserves the full Vorbis decode.
+        let fifthMovie = embeddedRange == nil && [
+            "625776718ddb6f924876016ca263485f4681036df38703fc5e8120ec2dab17e7",
+            "6bc0d049c59143713bdfb40a23f3b5057875f26b92e9e09318b7a29f237921cf"
+        ].contains(resource.sourceSHA256)
+        let name = fifthMovie ? "movie.mov" : "movie.mp4"
+        let audio = embeddedRange == nil ? ["-af", audioFilter, "-c:a", fifthMovie ? "pcm_f32le" : "aac"] : []
+        let hardwareOptions = fifthMovie ? ["-b:v", "14500000"] : []
+        let softwareOptions = fifthMovie ? ["-crf", "14", "-maxrate", "16M", "-bufsize", "24M"] : []
         let videoTiming = preservesEndingTiming ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
         let output = ["-pix_fmt", "yuv420p"] + videoTiming + audio
         let movie: Self
         do {
-            movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: "movie.mp4", embeddedRange: embeddedRange,
-                                inputOptions: inputOptions, options: mappings + ["-c:v", "h264_videotoolbox"] + output)
+            movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: name, embeddedRange: embeddedRange,
+                                inputOptions: inputOptions, options: mappings + ["-c:v", "h264_videotoolbox"] + hardwareOptions + output)
         } catch let hardware as ConversionExit {
             do {
-                movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: "movie.mp4", embeddedRange: embeddedRange,
-                                    inputOptions: inputOptions, options: mappings + ["-c:v", "libx264", "-preset", "veryfast"] + output)
+                movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: name, embeddedRange: embeddedRange,
+                                    inputOptions: inputOptions, options: mappings + ["-c:v", "libx264", "-preset", "veryfast"] + softwareOptions + output)
             } catch let software as ConversionExit {
                 throw ResourceError.rejected("player_video_conversion_failed: hardware \(hardware.status), software \(software.status)")
             }
@@ -70,16 +79,22 @@ struct PlayerMovie: Sendable {
         }
     }
 
-    static func prepareSceneVideo(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Self {
-        let timing = ["-map", "0:v:0", "-an", "-fps_mode", "passthrough",
-                      "-enc_time_base:v", "demux", "-pix_fmt", "yuv420p"]
+    static func prepareSceneVideo(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
+                                  fifthFrames: Int64? = nil) throws -> Self {
+        // A Theora stream may omit unchanged frames. Resolve each 30 Hz
+        // presentation time to its last frame before AVFoundation seeks.
+        let cadence = fifthFrames == nil
+            ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"]
+            : ["-vf", "fps=fps=30:start_time=0:round=near", "-fps_mode", "cfr"]
+        let timing = ["-map", "0:v:0", "-an"] + cadence + ["-pix_fmt", "yuv420p"]
+        let limit = fifthFrames.map { ceil(Double($0) / 30) } ?? maximumSceneDuration
         do {
             return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "scene.mp4",
-                               durationLimit: maximumSceneDuration, byteLimit: 64 * 1024 * 1024, timeout: 15,
+                               durationLimit: limit, byteLimit: 64 * 1024 * 1024, timeout: 30,
                                options: timing + ["-c:v", "h264_videotoolbox"])
         } catch is ConversionExit {
             return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "scene.mp4",
-                               durationLimit: maximumSceneDuration, byteLimit: 64 * 1024 * 1024, timeout: 15,
+                               durationLimit: limit, byteLimit: 64 * 1024 * 1024, timeout: 30,
                                options: timing + ["-c:v", "libx264", "-preset", "veryfast"])
         }
     }
@@ -93,9 +108,64 @@ struct PlayerMovie: Sendable {
         }
     }
 
-    static func prepareAudio(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Self {
-        try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a",
-                    options: ["-map", "0:a:0", "-c:a", "alac"])
+    /// The short symbol clip uses screen compositing over the scene. Decode
+    /// the original RGBA frames without an intermediate chroma conversion.
+    static func fifthSymbol(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
+                            range: (offset: Int, length: Int, sha256: String)) throws -> [CGImage] {
+        let stride = 356 * 356 * 4, frames = 12
+        let decoded = try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "frames.rgba",
+            embeddedRange: range, durationLimit: 1, byteLimit: 8 * 1024 * 1024, timeout: 12,
+            options: ["-map", "0:v:0", "-an", "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo"])
+        defer { decoded.remove() }
+        let data = try SafeDirectory(decoded.directory).read("frames.rgba", limit: stride * frames)
+        guard data.count == stride * frames, let space = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw ResourceError.rejected("fifth_symbol_frame_count")
+        }
+        return try (0..<frames).map { index in
+            let bytes = data.subdata(in: index * stride..<(index + 1) * stride)
+            guard let provider = CGDataProvider(data: bytes as CFData),
+                  let image = CGImage(width: 356, height: 356, bitsPerComponent: 8, bitsPerPixel: 32,
+                    bytesPerRow: 356 * 4, space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+                throw ResourceError.rejected("fifth_symbol_frame")
+            }
+            return image
+        }
+    }
+
+    static func filteredAudio(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
+                              filter: FifthAudioFilter) throws -> Data {
+        let limit = 44_100 * 4 * 600
+        let decoded = try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "stream.pcm",
+            byteLimit: limit + 1_000_000,
+            options: ["-map", "0:a:0", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", "-f", "s16le"])
+        defer { decoded.remove() }
+        return try SafeDirectory(decoded.directory).withFile("stream.pcm") { fd, count in
+            guard count > 0, count <= Int64(limit), count % 4 == 0 else {
+                throw ResourceError.rejected("player_filtered_pcm_size")
+            }
+            var pcm = Data(capacity: Int(count))
+            while pcm.count < count {
+                try Task.checkCancellation()
+                let offset = pcm.count
+                pcm.append(try SafeDirectory.read(fd: fd, offset: Int64(offset),
+                    count: min(1_048_576, Int(count) - offset)))
+            }
+            return try filter.apply(to: pcm)
+        }
+    }
+
+    static func prepareAudio(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
+                             preserveFloat: Bool = false) throws -> Self {
+        if preserveFloat {
+            // Preserve the decoded signal before gain is applied. A few
+            // Vorbis files have duplicate timestamps at the first block.
+            // Use the decoded sample count, without inserting or dropping PCM.
+            return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.caf",
+                options: ["-map", "0:a:0", "-af", "asetpts=N/SR/TB", "-c:a", "pcm_f32le"])
+        }
+        return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a",
+                           options: ["-map", "0:a:0", "-c:a", "alac"])
     }
 
     static func savedDirectBufferBytes(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Int {
@@ -152,6 +222,7 @@ struct PlayerMovie: Sendable {
                     }
                     let process = Process()
                     process.executableURL = ffmpeg
+                    FifthMediaTools.configure(process, decoder: ffmpeg)
                     process.arguments = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "fd",
                                          "-fd", "0"] + inputOptions + ["-i", "fd:"] + options +
                         ["-t", String(durationLimit + 1), "-fs", String(byteLimit), movie.url.path]

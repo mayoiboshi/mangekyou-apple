@@ -13,11 +13,13 @@ struct ScriptStep {
     var skip: ScriptSkippedSpan?
     var result: ScriptValue?
     var resourceLocation: ScriptLocation?
+    var researchResourceLogicalPath: String?
     var labelProgressReturnedLine: (program: ScriptProgram, index: Int)?
     var imageFileLogOutcome: ScriptStorage.ImageFileLogOutcome?
     var audioFileLogOutcome: ScriptStorage.ImageFileLogOutcome?
     var swappedStreamHandles: [UInt64]?
     var labelHistoryReadOutcome: Int32?
+    var researchLineLogLineageEvents: [ResearchLineLogLineageEvent] = []
     var unreadLabelProbe: LabelHistoryProbe?
     var imageFileLogSnapshot: FileLogPatternSnapshot?
     var pendingSaveWrite: (name: String, metadata: [String])?

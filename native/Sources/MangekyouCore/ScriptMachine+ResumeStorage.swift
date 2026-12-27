@@ -5,6 +5,7 @@ extension ScriptMachine {
                                     frames: ResumeFrames, media: ResumeMedia, display: SaveStatePrefix.DisplaySummary,
                                     step: ScriptStep) throws -> ScriptStorage? {
         let slot = input.slot
+        let defaultRandomTable = usesDefaultCameraRandomTable
         let state = input.state
         let arrays = frames.arrays
         let summary = frames.summary
@@ -32,7 +33,12 @@ extension ScriptMachine {
             }
             scalars.savedTextureData = savedTextureData
             scalars.configuration = step.storage.configuration
+            // These are live registrations, not paths from the save payload.
+            // Preserve the exact optional lock so unknown state still rejects.
+            scalars.fileLogPaths = step.storage.fileLogPaths
+            scalars.fileLogLocked = step.storage.fileLogLocked
             scalars.fileLogValues = step.storage.fileLogValues
+            recordFileLogLifecycle("save_stage", state: step.storage, location: step.record.location)
             scalars.lineLogValues = step.storage.lineLogValues
             scalars.importedLabelHistory = step.storage.importedLabelHistory
             scalars.readOnlySystemBank = step.storage.readOnlySystemBank
@@ -91,7 +97,8 @@ extension ScriptMachine {
         do {
             saveResumeBoundary?.stagedGlobalImageIdentityArrayCount =
                 try staged?.stageSavedGlobalImageIdentities(arrays, resources: savedVisualResources,
-                    savedState: state, researchVideoProfiles: researchVideoSaveProfiles)
+                    savedState: state, researchVideoProfiles: researchVideoSaveProfiles,
+                    usesDefaultRandomTable: defaultRandomTable, slotHeaderVersion: slot.headerVersion)
         } catch {
             saveResumeBoundary?.globalImageIdentityIssue = String(describing: error)
         }
@@ -206,6 +213,7 @@ extension ScriptMachine {
         let indexedFrameScalarsAvailable = frames.indexedFrameScalarsAvailable
         let resumeInstruction = positions.active
         let savedReturns = positions.callers
+        let retainCandidate = input.retainCandidate
         let stagedObjectCount = (saveResumeBoundary?.stagedGlobalListCount ?? 0)
             + (saveResumeBoundary?.stagedGlobalTableCount ?? 0)
         let builtinIdentityChecks = slot.headerVersion == 11
@@ -214,6 +222,13 @@ extension ScriptMachine {
         let verifiedBuiltinCount = builtinIdentityChecks.count { $0.status == .verified }
         let inferredBuiltinCount = builtinIdentityChecks.count { $0.status == .inferred }
         if slot.headerVersion == 11 {
+            var visualOrder: [String: Int] = [:]
+            for (index, item) in arrays.records.enumerated() where
+                SaveVariableArrays.visualPayloadTypes.contains(asciiLower(item.textFields[1])) {
+                let key = Data(asciiLower(item.textFields[0]).utf8).sha256Hex
+                visualOrder[key] = index
+            }
+            saveResumeBoundary?.savedVisualRecordOrder = visualOrder
             saveResumeBoundary?.savedBuiltinIdentityChecks = builtinIdentityChecks
             saveResumeBoundary?.verifiedBuiltinObjectIdentityCount = verifiedBuiltinCount
             saveResumeBoundary?.inferredBuiltinObjectIdentityCount = inferredBuiltinCount
@@ -247,10 +262,12 @@ extension ScriptMachine {
             storageIssue = issue
         } else if unstagedObjects != 0 {
             storageIssue = "save_global_object_arrays_unrestored"
+        } else if let issue = saveResumeBoundary?.globalImageIdentityIssue {
+            // An unresolved visual source must remain visible even when the
+            // slot also contains the separately inferred opaque builtins.
+            storageIssue = issue
         } else if inferredBuiltinCount != 0 {
             storageIssue = "save_global_builtin_identity_only_candidates"
-        } else if let issue = saveResumeBoundary?.globalImageIdentityIssue {
-            storageIssue = issue
         } else if summary.absentValueCount != 0 {
             storageIssue = "save_global_absent_bindings_unrestored"
         } else if !indexedFrameScalarsAvailable {
@@ -265,6 +282,20 @@ extension ScriptMachine {
                 let engine = try SaveEngineState(state: state, at: engineOffset,
                                                  slotHeaderVersion: slot.headerVersion)
                 saveResumeBoundary?.engineState = engine
+                if slot.headerVersion == 11, var savedStorage = staged {
+                    do {
+                        let camera = try V11CameraSaveState.restore(engine, in: state,
+                                                                   at: savedStorage.visualTicks)
+                        savedStorage.v11Camera = camera.camera
+                        savedStorage.cameraPriorities = camera.priorities
+                        savedStorage.cameraMotion = camera.movement
+                        savedStorage.cameraTextureFilter = camera.textureFilter
+                        savedStorage.cameraBlendMode = camera.blend
+                    } catch {
+                        savedStorage.v11Camera.invalidateRestoredClock(error)
+                    }
+                    staged = savedStorage
+                }
                 let names = try engine.systemNameSlots(in: state)
                 guard names.count == step.storage.systemNameSlots.count else {
                     throw ResourceError.rejected("save_system_name_slot_count")
@@ -322,31 +353,105 @@ extension ScriptMachine {
             let source = $0.program.document.source.relativePath
             return source.hasPrefix("data7.pack/") || source.hasPrefix("data8.pack/")
         }
-        let v11OpaqueIdentityOnlyCandidate = slot.headerVersion == 11 && retainExperimentalSaveCandidate &&
-            storageIssue == "save_global_builtin_identity_only_candidates" && unstagedObjects == 0 &&
-            inferredBuiltinCount == ScriptStorage.v11OpaqueBuiltinIdentityTypes.count &&
-            opaqueIdentityTypes == ScriptStorage.v11OpaqueBuiltinIdentityTypes &&
-            unsupportedBuiltinChecksAreEmptyPoolOnly && summary.absentValueCount == 0 &&
-            readerPrefixesSupported && readerRulesSupported && step.repository != nil &&
-            data8SavedSource && savedReturnSourcesMatch &&
-            saveResumeBoundary?.cursorIssue == nil && saveResumeBoundary?.globalTimerIdentityIssue == nil &&
-            saveResumeBoundary?.globalImageIdentityIssue == nil && saveResumeBoundary?.globalButtonIdentityIssue == nil &&
-            saveResumeBoundary?.globalMessageIdentityIssue == nil &&
-            saveResumeBoundary?.globalTheoraIdentityIssue == nil &&
-            saveResumeBoundary?.globalTextObjectIssue == nil &&
-            saveResumeBoundary?.globalObjectAliasIssue == nil && saveResumeBoundary?.globalSoundAliasIssue == nil
+        let opaqueChecks: [(String, Bool)] = [
+            ("version_11", slot.headerVersion == 11),
+            ("retain_experimental_candidate", retainExperimentalSaveCandidate),
+            ("only_opaque_storage_issue", storageIssue == "save_global_builtin_identity_only_candidates"),
+            ("all_object_arrays_staged", unstagedObjects == 0),
+            ("opaque_count_matches", inferredBuiltinCount == ScriptStorage.v11OpaqueBuiltinIdentityTypes.count),
+            ("opaque_types_match", opaqueIdentityTypes == ScriptStorage.v11OpaqueBuiltinIdentityTypes),
+            ("unsupported_builtins_empty_pool_only", unsupportedBuiltinChecksAreEmptyPoolOnly),
+            ("no_absent_globals", summary.absentValueCount == 0),
+            ("reader_prefixes_supported", readerPrefixesSupported),
+            ("reader_rules_supported", readerRulesSupported),
+            ("repository_available", step.repository != nil),
+            ("active_source_is_scenario", data8SavedSource),
+            ("return_sources_supported", savedReturnSourcesMatch),
+            ("cursor_verified", saveResumeBoundary?.cursorIssue == nil),
+            ("timer_identity_verified", saveResumeBoundary?.globalTimerIdentityIssue == nil),
+            ("image_identity_verified", saveResumeBoundary?.globalImageIdentityIssue == nil),
+            ("button_identity_verified", saveResumeBoundary?.globalButtonIdentityIssue == nil),
+            ("message_identity_verified", saveResumeBoundary?.globalMessageIdentityIssue == nil),
+            ("theora_identity_verified", saveResumeBoundary?.globalTheoraIdentityIssue == nil),
+            ("text_identity_verified", saveResumeBoundary?.globalTextObjectIssue == nil),
+            ("object_aliases_verified", saveResumeBoundary?.globalObjectAliasIssue == nil),
+            ("sound_aliases_verified", saveResumeBoundary?.globalSoundAliasIssue == nil)
+        ]
+        let v11OpaqueIdentityOnlyCandidate = opaqueChecks.allSatisfy { $0.1 }
         let storageReadyForCandidate = storageIssue == nil || v11OpaqueIdentityOnlyCandidate
+        let stagedChecks: [(String, Bool)] = [
+            ("version_11", slot.headerVersion == 11),
+            ("retain_candidate", retainCandidate),
+            ("header_verified", saveResumeBoundary?.slotHeaderVerification == .verified),
+            ("storage_ready", storageIssue == nil),
+            ("engine_verified", saveResumeBoundary?.engineState?.status == .verified),
+            ("reader_prefixes_supported", readerPrefixesSupported),
+            ("reader_rules_supported", readerRulesSupported),
+            ("repository_available", step.repository != nil),
+            ("active_instruction_resolved", resumeInstruction != nil),
+            ("return_count_matches", savedReturns.count == cursor.routines.count - 1)
+        ]
+        let fullyStagedV11Candidate = stagedChecks.allSatisfy { $0.1 }
+        if slot.headerVersion == 11 {
+            var checks = Dictionary(uniqueKeysWithValues: opaqueChecks.map { ("opaque_" + $0.0, $0.1) })
+            for (name, passed) in stagedChecks { checks["staged_" + name] = passed }
+            saveResumeBoundary?.v11AdmissionChecks = checks
+        }
         if v11OpaqueIdentityOnlyCandidate {
             saveResumeBoundary?.experimentalV11OpaqueIdentityCandidate = .inferred
         }
-        // An explicit experimental adoption may proceed with only the
-        // pinned v11 opaque identity candidates; unknown object methods
-        // still stop at their source location and original equivalence
-        // remains untested.
-        guard slot.headerVersion <= 10 || v11OpaqueIdentityOnlyCandidate else {
-            throw ResourceError.rejected("save_restore_slot_version_unsupported")
+        // V11 uses an experimental adoption path for fully staged
+        // slots and for the separately pinned opaque-identity profile.
+        guard slot.headerVersion <= 10 || fullyStagedV11Candidate ||
+                v11OpaqueIdentityOnlyCandidate else {
+            throw ResourceError.rejected(slot.headerVersion == 11
+                ? "save_restore_v11_admission_unverified" : "save_restore_slot_version_unsupported")
         }
         return ResumeReadiness(storageReady: storageReadyForCandidate,
                                prefixes: readerPrefixesSupported, rules: readerRulesSupported)
+    }
+}
+
+// Diagnostic only. A command executed in a scope is not necessarily a method
+// on that object. Keep its actual action and first site for independent review.
+extension ScriptMachine {
+    package struct RestoredScopeProbe: Encodable, Sendable {
+        struct Hit: Encodable, Sendable {
+            var count: Int
+            let first: ScriptLocation
+        }
+        private static let handles: [UInt64: String] = {
+            var names = [ScriptStorage.systemHandle: "sys", ScriptStorage.inputHandle: "inp",
+                         ScriptStorage.cameraHandle: "camex", ScriptStorage.lineLogHandle: "llog",
+                         ScriptStorage.dialogueLogHandle: "log", ScriptStorage.mathHandle: "math",
+                         ScriptStorage.temporaryDataHandle: "tdat", ScriptStorage.saveDataHandle: "dat"]
+            for name in ScriptStorage.v11OpaqueBuiltinIdentityTypes {
+                if let handle = ScriptStorage.v11OpaqueBuiltinHandle(for: Data(name.utf8)) {
+                    names[handle] = name
+                }
+            }
+            return names
+        }()
+        private var hits: [String: Hit] = [:]
+        private var omitted = 0
+        private let opaqueBindings: [String: Bool]
+
+        init(storage: ScriptStorage) {
+            opaqueBindings = Dictionary(uniqueKeysWithValues: ScriptStorage.v11OpaqueBuiltinIdentityTypes.map { name in
+                guard case .object(let handle)? = try? storage.read(name) else { return (name, false) }
+                return (name, handle == ScriptStorage.v11OpaqueBuiltinHandle(for: Data(name.utf8)))
+            })
+        }
+
+        mutating func record(_ handle: UInt64, command: String, action: String, location: ScriptLocation) {
+            guard let name = Self.handles[handle] else { return }
+            let key = name + "/" + command + "/" + action
+            guard hits[key] != nil || hits.count < 256 else { omitted += 1; return }
+            hits[key, default: Hit(count: 0, first: location)].count += 1
+        }
+    }
+
+    package mutating func beginRestoredScopeProbe() {
+        restoredScopeProbe = RestoredScopeProbe(storage: storage)
     }
 }

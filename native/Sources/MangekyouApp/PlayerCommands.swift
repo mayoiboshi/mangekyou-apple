@@ -73,7 +73,23 @@ struct PlayerCommands: Commands {
         }
     }
 
+    @ViewBuilder
     private func menuButton(_ item: PlayerMenuItem) -> some View {
+        switch FifthLocalLaunch.isBundled ? item.id : "" {
+        case "player.windowSaveButton":
+            menuAction(item).keyboardShortcut("s", modifiers: .command)
+        case "player.windowLoadButton":
+            menuAction(item).keyboardShortcut("l", modifiers: .command)
+        case "player.quickSave":
+            menuAction(item).keyboardShortcut("s", modifiers: [.command, .shift])
+        case "player.quickLoad":
+            menuAction(item).keyboardShortcut("l", modifiers: [.command, .shift])
+        default:
+            menuAction(item)
+        }
+    }
+
+    private func menuAction(_ item: PlayerMenuItem) -> some View {
         Button(action: item.perform) {
             if item.isSelected { Label(item.title, systemImage: "checkmark") }
             else { Text(item.title) }

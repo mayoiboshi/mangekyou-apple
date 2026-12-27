@@ -25,10 +25,132 @@ extension ScriptStorage {
         }
     }
 
+    // The filter is applied to the bound bitmap before the motion key
+    // transforms it. Validate the container, binding and descriptor together.
+    static func k05GradientBinding(_ image: ImageObject) -> (ScriptLocation, ScriptLocation, String)? {
+        guard image.hasExtendedContainerMetadata, !image.isTheoraResource, image.selectedMember == 0,
+              image.filterOverrides.count == 1, let descriptor = image.filterOverrides[0],
+              let source = image.resource, image.boundImages.count == 1,
+              let bound = image.boundImages[0], image.boundImageNames.count == 1,
+              ImageGradientOverlayCandidate.matches(container: source, descriptor: descriptor, slot: 0,
+                  bound: bound, name: image.boundImageNames[0]) else { return nil }
+        return (source, bound, descriptor)
+    }
+
+    /// A disabled container may retain its filter while its texture slot is
+    /// empty. Preserve that descriptor in V11. A later draw still requires
+    /// the complete, independently validated texture binding.
+    static func k05InactiveUnboundGradient(_ image: ImageObject) -> ScriptLocation? {
+        guard !image.enabled, !image.isDrawable, image.hasExtendedContainerMetadata, !image.isTheoraResource,
+              image.selectedMember == 0, image.boundImages.isEmpty, image.boundImageNames.isEmpty,
+              image.filterOverrides.count == 1, let descriptor = image.filterOverrides[0],
+              let source = image.resource,
+              ImageGradientOverlayCandidate.matchesContainer(source, descriptor: descriptor) else { return nil }
+        return source
+    }
+
+    /// An inactive image with no payload can retain a filter name in V11.
+    /// No raster is available to filter. Re-enabling or loading it still
+    /// requires the ordinary resource and descriptor validation.
+    static func k07InactiveUnboundChroma(_ image: ImageObject) -> Bool {
+        !image.enabled && !image.isDrawable && image.resource == nil && image.resourceName == nil &&
+            image.memberCount == 0 && image.selectedMember == nil && image.motionStartTick == nil &&
+            image.savedLayerTimeSnapshot == nil && !image.hasExtendedContainerMetadata && !image.isTheoraResource &&
+            image.boundImages.isEmpty && image.boundImageNames.isEmpty &&
+            image.generatorRequests.isEmpty && image.generatorFilterRequests.isEmpty &&
+            image.filterOverrides == [0: "chroma,-100"]
+    }
+
+    // An empty K06 or K17 layer may retain its descriptor between bindings.
+    // A subsequent raster still requires the complete source and filter check.
+    static func unboundFilterPlaceholder(_ image: ImageObject) -> Bool {
+        guard image.enabled, image.isDrawable, image.resource == nil, image.resourceName == nil,
+              image.memberCount == 0, image.selectedMember == nil, image.motionStartTick == nil,
+              image.savedLayerTimeSnapshot == nil, !image.hasExtendedContainerMetadata, !image.isTheoraResource,
+              image.boundImages.isEmpty, image.boundImageNames.isEmpty,
+              image.generatorFilterRequests.isEmpty else { return false }
+        if image.placement == [620, 336, 0], image.filterOverrides == [0: "blur,10,10"] {
+            return image.generatorRequests.isEmpty
+        }
+        return image.placement == [640, 360, 10] && image.filterOverrides == [0: K18SepiaFilterProfile.descriptor] &&
+            K07SepiaFilterProfile.supportsGenerators(image)
+    }
+
     func validateSavedImageFilters(_ validator: @Sendable (ScriptLocation, String) throws -> Void,
-                                      videoProfiles: [String: ResearchVideoSaveProfile] = [:]) throws -> Int {
+                                      videoProfiles: [String: ResearchVideoSaveProfile] = [:],
+                                      resourceIdentity: (@Sendable (ScriptLocation) throws -> Void)? = nil) throws -> Int {
         var count = 0
-        for image in images.values where !image.filterOverrides.isEmpty {
+        for (handle, image) in images where !image.filterOverrides.isEmpty {
+            if Self.unboundFilterPlaceholder(image) {
+                count += 1
+                continue
+            }
+            if Self.k07InactiveUnboundChroma(image) {
+                if ProcessInfo.processInfo.environment["MANGEKYOU_INACTIVE_CHROMA_AUDIT"] == "1", count < 16 {
+                    let receipt: [String: Any] = ["handle": handle, "enabled": image.enabled,
+                        "drawable": image.isDrawable, "hasResource": image.resource != nil,
+                        "hasMember": image.selectedMember != nil, "slot": 0,
+                        "descriptorSHA256": Data("chroma,-100".utf8).sha256Hex]
+                    if let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) {
+                        FileHandle.standardError.write(Data("k07_inactive_chroma_validated=".utf8) + data + Data([10]))
+                    }
+                }
+                // The descriptor is serialized verbatim. There is no bitmap
+                // to decode or render while the object is inactive.
+                count += 1
+                continue
+            }
+            if !image.isTheoraResource, K07SepiaFilterProfile.supportsGenerators(image),
+               let bound = K07SepiaFilterProfile.binding(container: image.resource, member: image.selectedMember,
+                   bindings: image.boundImages, names: image.boundImageNames, filters: image.filterOverrides),
+               let source = image.resource, let resourceIdentity {
+                try resourceIdentity(source)
+                try resourceIdentity(bound)
+                try validator(bound, K07SepiaFilterProfile.descriptor)
+                count += 1
+                continue
+            }
+            if !image.hasExtendedContainerMetadata, !image.isTheoraResource, image.memberCount == 1,
+               K07SepiaFilterProfile.supportsGenerators(image),
+               K07SepiaFilterProfile.matchesBackground(source: image.resource, member: image.selectedMember,
+                   bindings: image.boundImages, filters: image.filterOverrides),
+               let source = image.resource, let resourceIdentity {
+                try resourceIdentity(source)
+                try validator(source, K07SepiaFilterProfile.descriptor)
+                count += 1
+                continue
+            }
+            if !image.hasExtendedContainerMetadata, !image.isTheoraResource, image.memberCount == 1,
+               image.generatorRequests.isEmpty, image.generatorFilterRequests.isEmpty,
+               K18SepiaFilterProfile.matches(source: image.resource, member: image.selectedMember,
+                   bindings: image.boundImages, filters: image.filterOverrides),
+               let source = image.resource, let resourceIdentity {
+                try resourceIdentity(source)
+                try validator(source, K18SepiaFilterProfile.descriptor)
+                count += 1
+                continue
+            }
+            if !image.hasExtendedContainerMetadata, !image.isTheoraResource, image.memberCount == 1,
+               K07ChromaFilterProfile.matches(source: image.resource, member: image.selectedMember,
+                   bindings: image.boundImages, filters: image.filterOverrides),
+               let source = image.resource, let resourceIdentity {
+                try resourceIdentity(source)
+                try validator(source, K07ChromaFilterProfile.descriptor)
+                count += 1
+                continue
+            }
+            if let source = Self.k05InactiveUnboundGradient(image), let resourceIdentity {
+                try resourceIdentity(source)
+                count += 1
+                continue
+            }
+            if let (source, bound, descriptor) = Self.k05GradientBinding(image), let resourceIdentity {
+                try resourceIdentity(source)
+                try resourceIdentity(bound)
+                try validator(bound, descriptor)
+                count += 1
+                continue
+            }
             if (image.canUseStandaloneVideoClock || image.researchVideoProfile(in: videoProfiles) != nil),
                image.boundImages.isEmpty, !image.hasExtendedContainerMetadata {
                 count += 1
@@ -57,6 +179,7 @@ extension ScriptStorage {
     struct SavedButtonTextOpaque: Sendable {
         let fixedRecord: Data
         let strings: [String]
+        let v12Tail: Data?
     }
 
     struct SavedButtonTextCandidateCheck: Encodable, Sendable {
@@ -160,6 +283,8 @@ extension ScriptStorage {
                 } else {
                     staged.buttonImageNames.removeValue(forKey: handle)
                 }
+                // The button shares the image record's volume-type word at +0x8b0.
+                staged.buttonVolumeType[handle] = payload.rawVolumeType
                 staged.buttonSounds[handle] = sounds[payload.decodedOffset]
                 guard payload.soundNames.count == 32 else {
                     throw ResourceError.rejected("saved_button_sound_name_count")
@@ -290,9 +415,21 @@ extension ScriptStorage {
                         }) else {
                             throw ResourceError.rejected("saved_button_text_roundtrip_identity")
                         }
+                        let v12Tail = try payload.v12TextTail.map { reference in
+                            guard reference.decodedOffset >= 0, reference.decodedOffset <= savedState.count,
+                                  reference.length <= savedState.count - reference.decodedOffset else {
+                                throw ResourceError.rejected("saved_button_v12_text_tail_bounds")
+                            }
+                            let start = savedState.startIndex + reference.decodedOffset
+                            let tail = Data(savedState[start..<(start + reference.length)])
+                            guard tail.sha256Hex == reference.sha256 else {
+                                throw ResourceError.rejected("saved_button_v12_text_tail_identity")
+                            }
+                            return tail
+                        }
                         staged.savedButtonTextOpaque[handle] = .init(
                             fixedRecord: savedState.subdata(in: payload.fixedRecordOffset..<(payload.fixedRecordOffset + 189)),
-                            strings: values)
+                            strings: values, v12Tail: v12Tail)
                     }
                 }
                 if hasSavedOutput {
@@ -603,7 +740,9 @@ extension ScriptStorage {
     mutating func stageSavedGlobalImageIdentities(_ arrays: SaveVariableArrays,
                                                   resources: [Int: SavedImageResource] = [:],
                                                   savedState: Data? = nil,
-                                                  researchVideoProfiles: [String: ResearchVideoSaveProfile] = [:]) throws -> Int {
+                                                  researchVideoProfiles: [String: ResearchVideoSaveProfile] = [:],
+                                                  usesDefaultRandomTable: Bool = false,
+                                                  slotHeaderVersion: Int32 = 10) throws -> Int {
         var staged = self
         var count = 0
         for record in arrays.records {
@@ -637,51 +776,79 @@ extension ScriptStorage {
                     throw ResourceError.rejected("saved_image_filter_names_state_required")
                 }
                 if let group = payload.generatorGroup {
-                    guard let savedState, try group.utf16Text(in: savedState) == "mode",
+                    guard let savedState,
                           payload.generatorGroupRecords.count == 1 else {
                         throw ResourceError.rejected("saved_image_generator_group_unmapped")
                     }
                     let generator = payload.generatorGroupRecords[0]
-                    guard generator.version == 3, generator.rawFlagsAt1C == [0, 0, 0],
-                          generator.rawWordsAt04.count == 6,
-                          generator.rawWordsAt04[0] <= 0x0fff_ffff,
-                          Array(generator.rawWordsAt04.dropFirst()) == [1, 100, 0, 0, 0],
-                          generator.rawWordsAt24 == [0, 0, 0], generator.rawByteAt1F == 0,
-                          generator.rawWordAt20 == 0 else {
+                    let descriptor = try group.utf16Text(in: savedState)
+                    guard generator.version == 3, let clock = generator.rawWordsAt04.first,
+                          generator.decodedOffset >= 0, generator.decodedOffset <= savedState.count - 56,
+                          let expected = try? V11CameraSaveState.imageFilterRecord(descriptor, clock: clock,
+                              usesDefaultRandomTable: usesDefaultRandomTable),
+                          savedState.dropFirst(generator.decodedOffset).prefix(56).elementsEqual(expected) else {
                         throw ResourceError.rejected("saved_image_generator_group_state_unmapped")
                     }
-                    staged.images[handle]?.generatorFilterRequests = ["mode"]
+                    staged.images[handle]?.generatorFilterRequests = [descriptor]
                     staged.images[handle]?.generatorFilterModeClock = generator.rawWordsAt04[0]
                 }
                 let resource = resources[payload.decodedOffset]
+                if let descriptors = staged.images[handle]?.generatorFilterRequests,
+                   descriptors.contains(where: K04RandomBezierProfile.supports) {
+                    guard K04RandomBezierProfile.matches(source: resource?.location, member: 0,
+                        bindings: resource?.boundTextures ?? [:], descriptors: descriptors) else {
+                        throw ResourceError.rejected("saved_k04_random_image_binding")
+                    }
+                }
                 let filters = staged.images[handle]?.filterOverrides ?? [:]
                 let usesResearchClock = resource.map { source in
                     researchVideoProfiles[source.location.sourceSHA256]?.matches(source.location, filters: filters) == true
                 } ?? false
                 let nativeVideo = resource?.isTheoraResource == true && !usesResearchClock
+                let hasMotionResource = resource?.hasExtendedContainerMetadata == true && resource?.isTheoraResource == false
+                let v11SpeedBits = hasMotionResource || nativeVideo ? payload.nativeV11AnimationSpeedBits : nil
+                let usesV11Clock = v11SpeedBits != nil
                 // Older local ABMP slots wrote elapsed time at +0x894 and
                 // animation speed at +0x814. The native clock leaves +0x894
                 // clear and uses +0x898, +0x810 and +0x814 for its three values.
-                let nativeMotion = resource?.hasExtendedContainerMetadata == true &&
-                    resource?.isTheoraResource == false && payload.rawActionElapsed == 0 &&
+                let nativeMotion = hasMotionResource && (usesV11Clock || (payload.rawActionElapsed == 0 &&
                     payload.nativeLayerRemainder >= 0 && Float(exactly: payload.nativeLayerRemainder) != nil &&
                     (0...3000).contains(payload.nativeAnimationSpeed) &&
                     (payload.nativeActionElapsed > 0 ||
                      (payload.nativeActionElapsed == 0 && payload.nativeAnimationSpeed == 100 &&
-                      payload.nativeLayerRemainder == 0))
+                      payload.nativeLayerRemainder == 0))))
                 let nativeClock = nativeVideo || nativeMotion
+                let actionIndex = usesV11Clock ? payload.nativeActionIndex : payload.rawActionIndex
                 let actionElapsed = nativeClock ? payload.nativeActionElapsed : payload.rawActionElapsed
                 let layerRemainder = nativeClock ? payload.nativeLayerRemainder : payload.rawActionClockRemainder
-                let animationSpeed = nativeClock ? payload.nativeAnimationSpeed : payload.rawAnimationSpeed
-                let legacyMotionAtOrigin = !nativeClock && resource?.hasExtendedContainerMetadata == true &&
-                    resource?.isTheoraResource == false && payload.rawActionElapsed == 0 &&
+                let animationSpeed: Int32
+                if let v11SpeedBits {
+                    guard layerRemainder == 0, let speed = Int32(exactly: Float(bitPattern: v11SpeedBits)),
+                          (0...3000).contains(speed) else {
+                        throw ResourceError.rejected("saved_image_v11_action_clock_outside_profile:\(payload.decodedOffset)")
+                    }
+                    animationSpeed = speed
+                } else {
+                    animationSpeed = nativeClock ? payload.nativeAnimationSpeed : payload.rawAnimationSpeed
+                }
+                let legacyMotionAtOrigin = !nativeClock && hasMotionResource && payload.rawActionElapsed == 0 &&
                     payload.rawActionClockRemainder == 0 && (1...3000).contains(payload.rawAnimationSpeed) &&
                     payload.rawAnimationSpeed != 100
-                staged.images[handle]?.hasIndependentActionClock = nativeMotion || legacyMotionAtOrigin
+                staged.images[handle]?.hasIndependentActionClock = nativeMotion || legacyMotionAtOrigin ||
+                    (nativeVideo && usesV11Clock)
                 if nativeMotion {
                     staged.images[handle]?.layerClockRemainder = Float(layerRemainder)
                 }
-                staged.images[handle]?.animationSpeed = min(3000, max(0, animationSpeed))
+                // The local fixed-record v10 writer stores zero at +0x814 for
+                // an unset animation speed. A v11 native motion record carries
+                // its explicit speed separately, including an actual zero.
+                // Restore the legacy default before a later ps command makes
+                // the animation clock independent of the wave multiplier.
+                let legacyImplicitAnimationSpeed = slotHeaderVersion == 11 && hasMotionResource && !nativeClock &&
+                    payload.drawSettings.recordVersion == 10 && payload.rawAnimationSpeed == 0 &&
+                    payload.rawActionClockRemainder == 0 && payload.rawActionSpeed == 100 &&
+                    payload.nativeActionIndex == 0 && payload.nativeActionElapsed == 0
+                staged.images[handle]?.animationSpeed = legacyImplicitAnimationSpeed ? nil : min(3000, max(0, animationSpeed))
                 staged.images[handle]?.playbackSpeed = min(3000, max(0, payload.rawActionSpeed))
                 guard payload.userIntegerWords.count == 8 else {
                     throw ResourceError.rejected("saved_image_user_integer_count")
@@ -720,9 +887,11 @@ extension ScriptStorage {
                 }
                 if let resource {
                     if resource.isTheoraResource {
-                        guard payload.rawActionIndex == -1 ||
-                            (payload.rawActionIndex == 0 && actionElapsed >= 0 &&
-                             layerRemainder == 0 && payload.rawActionSpeed == 100 &&
+                        let supportedPlaybackSpeed = nativeVideo && usesV11Clock
+                            ? (0...3000).contains(payload.rawActionSpeed) : payload.rawActionSpeed == 100
+                        guard actionIndex == -1 ||
+                            (actionIndex == 0 && actionElapsed >= 0 &&
+                             layerRemainder == 0 && supportedPlaybackSpeed &&
                              (!nativeVideo || animationSpeed == 0 || animationSpeed == 100)) else {
                             throw ResourceError.rejected("saved_video_image_clock_outside_profile:\(payload.decodedOffset)")
                         }
@@ -738,9 +907,8 @@ extension ScriptStorage {
                     staged.images[handle]?.hasExtendedContainerMetadata = resource.hasExtendedContainerMetadata
                     staged.images[handle]?.isTheoraResource = resource.isTheoraResource
                     if nativeVideo { staged.images[handle]?.standaloneVideoDuration = resource.standaloneVideoDuration }
-                    if let count = resource.motionCount, payload.rawActionIndex >= 0,
-                       Int(payload.rawActionIndex) < count {
-                        staged.images[handle]?.selectedMember = payload.rawActionIndex
+                    if let count = resource.motionCount, actionIndex >= 0, Int(actionIndex) < count {
+                        staged.images[handle]?.selectedMember = actionIndex
                         staged.images[handle]?.savedLayerTimeSnapshot = .init(
                             times: SaveLayerClockWords.runtimeFloatBitPatterns(fromSavedWords: payload.layerTiming.timeWords),
                             auxiliary: SaveLayerClockWords.runtimeFloatBitPatterns(fromSavedWords: payload.layerTiming.auxiliaryWords),
@@ -758,6 +926,58 @@ extension ScriptStorage {
                         }
                     }
                 }
+                let descriptors = staged.images[handle]?.generatorFilterRequests ?? []
+                let standaloneK04 = K04RandomBezierProfile.matchesStandaloneSource(resource?.location,
+                    member: actionIndex, bindings: resource?.boundTextures ?? [:])
+                let standaloneElapsed = resource.map {
+                    $0.memberCount == 1 && !$0.hasExtendedContainerMetadata && !$0.isTheoraResource &&
+                        $0.boundTextures.isEmpty
+                } == true && actionIndex == 0 && payload.rawActionElapsed > 0
+                // The disabled K18 background retains a legacy +0x814
+                // speed mirror of 100 alongside the ordinary +0x894 clock.
+                // Its native clock fields and layer clocks remain zero.
+                let inactiveK18Clock = slotHeaderVersion == 11 && resource.map {
+                    K18SepiaFilterProfile.matchesInactiveClockBackground($0.location) &&
+                        $0.memberCount == 1 && !$0.hasExtendedContainerMetadata &&
+                        !$0.isTheoraResource && $0.boundTextures.isEmpty
+                } == true && payload.enableFlag == 0 && payload.drawGate == 0 &&
+                    payload.nativeActionIndex == 0 && payload.nativeActionElapsed == 0 &&
+                    payload.rawAnimationSpeed == 100 &&
+                    filters.isEmpty && descriptors.isEmpty
+                // The active white K18 overlay uses the same legacy clock
+                // mirror. Require the pinned source and observed fixed state.
+                let activeK18WhiteClock = slotHeaderVersion == 11 && resource.map {
+                    K18SepiaFilterProfile.matchesActiveWhiteClockSource($0.location) &&
+                        $0.memberCount == 1 && !$0.hasExtendedContainerMetadata &&
+                        !$0.isTheoraResource && $0.boundTextures.isEmpty
+                } == true && payload.enableFlag == 1 && payload.drawGate == 1 &&
+                    payload.nativeActionIndex == 0 && payload.nativeActionElapsed == 0 &&
+                    payload.rawAnimationSpeed == 100 && payload.staticOpacity == 255 &&
+                    payload.staticPlacement == SIMD3<Int32>(640, 360, 0) &&
+                    filters.isEmpty && descriptors.isEmpty
+                if descriptors.contains(where: K04RandomBezierProfile.supports) ||
+                    (standaloneK04 && descriptors.isEmpty) || standaloneElapsed {
+                    // A standalone image with a positive legacy action clock
+                    // retains member 0 without an ABMP motion table. The K04
+                    // image also needs this path at the action origin.
+                    guard let resource, resource.memberCount == 1, !resource.hasExtendedContainerMetadata,
+                          !resource.isTheoraResource, actionIndex == 0, payload.rawActionElapsed >= 0,
+                          payload.rawActionSpeed == 100, payload.rawActionClockRemainder == 0,
+                          (payload.rawAnimationSpeed == 0 || inactiveK18Clock || activeK18WhiteClock),
+                          payload.layerTiming.timeWords.allSatisfy({ $0 == 0 }) else {
+                        let source = resource?.location.sourceSHA256 ?? "none"
+                        throw ResourceError.rejected(
+                            "saved_k04_random_action_clock:source=\(source):version=\(slotHeaderVersion):members=\(resource?.memberCount ?? -1):extended=\(resource?.hasExtendedContainerMetadata ?? false):theora=\(resource?.isTheoraResource ?? false):action=\(actionIndex):elapsed=\(payload.rawActionElapsed):speed=\(payload.rawActionSpeed):remainder=\(payload.rawActionClockRemainder):animation=\(payload.rawAnimationSpeed):inactive_k18=\(inactiveK18Clock):enabled=\(payload.enableFlag):draw=\(payload.drawGate):filters=\(filters.count):generators=\(descriptors.count):times_nonzero=\(payload.layerTiming.timeWords.filter { $0 != 0 }.count)")
+                    }
+                    staged.images[handle]?.selectedMember = 0
+                    staged.images[handle]?.motionStartTick = staged.visualTicks
+                    staged.images[handle]?.motionElapsedBeforeSpeedChange = Int64(payload.rawActionElapsed) * 100
+                    staged.images[handle]?.playbackSpeed = payload.rawActionSpeed
+                    staged.images[handle]?.savedLayerTimeSnapshot = .init(
+                        times: SaveLayerClockWords.runtimeFloatBitPatterns(fromSavedWords: payload.layerTiming.timeWords),
+                        auxiliary: SaveLayerClockWords.runtimeFloatBitPatterns(fromSavedWords: payload.layerTiming.auxiliaryWords),
+                        visualTick: staged.visualTicks)
+                }
                 staged.images[handle]?.savedDrawGate = payload.drawGate != 0
                 staged.images[handle]?.enabled = payload.enableFlag != 0
                 let settings = payload.drawSettings
@@ -765,6 +985,8 @@ extension ScriptStorage {
                 staged.images[handle]?.inputMask = settings.inputMask
                 staged.images[handle]?.outputMask = settings.outputMask
                 staged.images[handle]?.tabOrder = settings.tabOrder
+                // V11 stores the host blend separately from the motion key.
+                staged.images[handle]?.blendMode = settings.blendMode
                 // The writer stores zero for an unset filter. Keep the renderer's
                 // motion sampling fallback for slots with this default.
                 if settings.textureFilter != 0 {

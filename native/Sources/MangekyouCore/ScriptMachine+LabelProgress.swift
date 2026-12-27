@@ -54,6 +54,7 @@ extension ScriptMachine {
                               position > 0 {
                         let name = asciiLower(ref.logicalPath.replacingOccurrences(of: "/", with: "\\") + "@@" + label)
                         let key = Data(name.utf8)
+                        let previousValue = step.storage.lineLogValues[key]
                         if step.storage.lineLogLockTag == nil {
                             labelProgressOutcome = "lockUnknown"
                         } else if step.storage.lineLogLockTag != 0 {
@@ -66,8 +67,28 @@ extension ScriptMachine {
                                 ? "unchanged" : "includeUnchanged"
                         } else {
                             step.storage.lineLogValues[key] = position
+                            recordResearchLabelWrite(key: key, previous: previousValue, value: position,
+                                location: trackedRecord.location, kind: "completed_line")
                             labelProgressOutcome = trackedProgram.labelHistorySimpleSpans[progress.index]
                                 ? "advanced" : "includeAdvanced"
+                        }
+                        if researchLabelLogLineageEnabled, let labelProgressOutcome {
+                            let keySHA256 = key.sha256Hex
+                            let valueAfter = step.storage.lineLogValues[key]
+                            let applied = valueAfter != previousValue
+                            let origin = researchLineLogValueOrigin(keySHA256: keySHA256, value: previousValue)
+                            let frame = ResearchLineLogCallFrame(
+                                depth: max(0, storage.frames.count - 1),
+                                programSource: trackedProgram.document.source.location(0..<0, line: 1),
+                                position: trackedRecord.location, nearestLabel: anchorLocation)
+                            step.researchLineLogLineageEvents.append(.init(step: executedSteps + 1,
+                                kind: "label_progress_candidate_evaluation", outcome: labelProgressOutcome,
+                                location: trackedRecord.location, callDepth: storage.frames.count, frames: [frame],
+                                normalizedKeySHA256: keySHA256, previousValue: previousValue,
+                                valueAfterWrite: valueAfter, relativeLine: relative,
+                                valueSourceBefore: origin.source,
+                                valueSource: applied ? "label_progress_candidate" : origin.source,
+                                sourceWriteStep: origin.step, sourceWriteEpoch: origin.epoch, applied: applied))
                         }
                     } else {
                         labelProgressOutcome = "unresolvedContext"

@@ -6,7 +6,34 @@ extension ScriptStorage {
         var resourceName: String?
         var volume: Int32 = 256
         var volumeType: Int32 = 0
-        var lastStartTick: UInt32 = 0
+        var lastStartTick: UInt32? = nil
+    }
+
+    // The observed K05 list entry specifies wet, dry, delay, decay and
+    // room frequency in one stage. Its PCM is processed from the beginning
+    // before the restored player seeks; no filter history is synthesized.
+    static func isObservedLogReverb(_ text: String) -> Bool {
+        text.utf8.count == 51 &&
+            Data(text.utf8).sha256Hex == "1c386afb3789a0a28753713f1d1aa6c9b667b9a9c76b5a01280d64689567866e" &&
+            (try? StreamFilterChainCandidate(researchFilterText: text))?.stageCount == 1
+    }
+
+    /// K05's non-looping effect has a complete single-stage preset. A disk
+    /// replay must match both the requested spelling and the resolved asset.
+    static func matchesMenuReverb(index: Int, name: String?, source: ScriptLocation?, filter: String) -> Bool {
+        guard index == 4, let name, let source, source.byteOffset == 0,
+              source.rangeSHA256 == source.sourceSHA256, isObservedLogReverb(filter) else { return false }
+        return source.sourceSHA256 == "7a7dbeb58b37c578cae1344f8d5dfb663d62bfbd165e9af6844f286ffc97bb0c" &&
+            Data(name.utf8).sha256Hex == "d9d4cc0736d6d4a4f97ad92b8df92b09f3c29345180632d07515b3d0f5a231c3"
+    }
+
+    // K05's looped voice uses the same single-stage preset as the earlier
+    // effect. Its request spelling and full resource identify a separate slot.
+    static func matchesMenuLoopReverb(index: Int, name: String?, source: ScriptLocation?, filter: String) -> Bool {
+        guard index == 4, let name, let source, source.byteOffset == 0,
+              source.rangeSHA256 == source.sourceSHA256, isObservedLogReverb(filter) else { return false }
+        return source.sourceSHA256 == "6c9c848ae2cc365ef80ed76b779028a661e4ff8b24f991996cb8211e1a84ad21" &&
+            Data(name.utf8).sha256Hex == "87e38a802ecae55e632fbc855c2f28ac6fad1934679efffbd09a977698b24185"
     }
 
     struct SoundChannel: Sendable {
@@ -70,6 +97,7 @@ extension ScriptStorage {
             (oldPan?.duration ?? 0) == 0 && (oldPan?.delay ?? 0) == 0
         let previousIsInvariant = sound.panControlIsInvariant && oldPan != nil &&
             sound.panInvariantPlaybackStep == sound.playbackStartStep && sound.playbackStartStep != nil
+        let stationaryImmediate = duration == 0 && delay == 0 && (oldPan?.position ?? 0) == position
         let stoppedDelayFrames = (!sound.playing && sound.resource != nil && duration == 0 && delay > 0)
             ? Int32(exactly: Double(delay) * 44.1) : nil
         // An immediate setter on a loaded, stopped stream does not need a
@@ -80,7 +108,7 @@ extension ScriptStorage {
         let diagnostic = "previous_position=\(oldPan?.position ?? 0):previous_duration=\(oldPan?.duration ?? 0):previous_delay=\(oldPan?.delay ?? 0):previous_pending=\(sound.panChangePending):previous_token=\(sound.panControlToken != nil):previous_invariant=\(sound.panControlIsInvariant):previous_step_matches=\(previousIsInvariant):playing=\(sound.playing):has_playback_step=\(sound.playbackStartStep != nil):has_resource=\(sound.resource != nil)"
         sound.panControlIsInvariant = sound.playing && sound.playbackStartStep != nil &&
             (previousIsStable || previousIsInvariant) && (oldPan?.position ?? 0) == position &&
-            (-256...256).contains(position) && duration > 0 && delay == 0
+            (-256...256).contains(position) && ((duration > 0 && delay == 0) || stationaryImmediate)
         sound.panInvariantPlaybackStep = sound.panControlIsInvariant ? sound.playbackStartStep : nil
         sound.panInvariantDiagnostic = sound.panControlIsInvariant ? nil : diagnostic
         sound.panRequest = (position, duration, delay)
@@ -88,6 +116,13 @@ extension ScriptStorage {
             sound.savedPanBaseline = stoppedBaseline
             sound.savedPanDelayOperands = (Int32(bitPattern: (Float(position) / 256).bitPattern), 0)
             sound.stoppedStreamPanDelayFrames = stoppedDelayFrames
+        } else if !sound.playing, sound.resource != nil, duration > 0,
+                  let stoppedBaseline, (-256...256).contains(stoppedBaseline), (-256...256).contains(position) {
+            // The first player starts at the last stationary pan, then owns
+            // the pending ramp. Saved delayed-control fields stay separate.
+            sound.savedPanBaseline = stoppedBaseline
+            sound.savedPanDelayOperands = nil
+            sound.stoppedStreamPanDelayFrames = nil
         } else {
             sound.savedPanBaseline = nil
             sound.savedPanDelayOperands = nil
@@ -143,7 +178,8 @@ extension ScriptStorage {
     }
 
     @discardableResult
-    mutating func stageSavedStreamFilters(_ filters: [Int32: String]) -> Int {
+    mutating func stageSavedStreamFilters(_ filters: [Int32: String],
+                                          observedLogChains: [Int32: String] = [:]) -> Int {
         var restored = 0
         for (index, filter) in filters {
             guard case .object(let handle) = try? readIndexed("snd", index),
@@ -156,7 +192,10 @@ extension ScriptStorage {
             // The saved text alone does not reveal parameters retained by
             // earlier same-type updates.
             soundChannels[handle]?.volumeFilterCandidate = nil
-            soundChannels[handle]?.filterChainCandidateText = nil
+            // Only a local log entry or a digest-bound, validated V11 menu
+            // publication supplies a chain. Filter text alone is insufficient.
+            let chain = observedLogChains[index]
+            soundChannels[handle]?.filterChainCandidateText = chain?.utf8.elementsEqual(filter.utf8) == true ? chain : nil
             restored += 1
         }
         return restored

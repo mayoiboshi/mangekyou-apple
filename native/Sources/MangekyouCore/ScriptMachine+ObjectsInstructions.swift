@@ -24,6 +24,16 @@ extension ScriptMachine {
         }
         if scope == [ScriptStorage.lineLogHandle] {
             // 0x6be7c5 → 0x5b1698 clears the separate label-log backend.
+            if researchLabelLogLineageEnabled {
+                step.researchLineLogLineageEvents.append(.init(step: executedSteps + 1,
+                    kind: "clear_line_log", outcome: "cleared", location: step.record.location,
+                    callDepth: step.storage.frames.count,
+                    frames: researchLineLogFrames(from: labelHistoryProbe.frames),
+                    previousValue: Int32(exactly: step.storage.lineLogValues.count),
+                    valueAfterWrite: 0,
+                    valueSourceBefore: step.storage.importedLabelHistory ? "system_data_import" : "runtime_state",
+                    applied: true))
+            }
             step.storage.lineLogValues.removeAll()
             step.action = "line_log_clear_candidate"
             return
@@ -184,6 +194,8 @@ extension ScriptMachine {
               !strings[1].contains("\r"), !strings[1].contains("\n") else {
             throw ResourceError.rejected("list_split_separator_outside_profile")
         }
+        // The fifth-title dispatch at 0x6fecfd enables quote tracking.
+        let honorQuotes = saveWriteHeaderVersion == 11
         var minimumParts = 0
         if record.fields.count == 5 {
             let options = try (2..<5).map { slot -> Int32 in
@@ -195,12 +207,12 @@ extension ScriptMachine {
             // split helper; the last operand pads the temporary
             // result to a minimum count at 0x4e2aa4–0x4e2ac2.
             guard options[0] == 0, options[1] == 0,
-                  (0...10_000).contains(options[2]), !strings[1].contains("\"") else {
+                  (0...10_000).contains(options[2]), honorQuotes || !strings[1].contains("\"") else {
                 throw ResourceError.rejected("list_split_options_outside_profile")
             }
             minimumParts = Int(options[2])
         }
-        var parts = ScriptStringList.splitUnquoted(strings[1], separator: separator)
+        var parts = ScriptStringList.splitUnquoted(strings[1], separator: separator, honorQuotes: honorQuotes)
         guard max(parts.count, minimumParts) <= 10_000 - list.lineCount else {
             throw ResourceError.rejected("list_append_line_outside_profile")
         }
@@ -331,9 +343,7 @@ extension ScriptMachine {
             try record.arity(0)
             // 0x6b9443 resets the camera component via two helpers.
             step.storage.cameraGeneratorFilterRequests.removeAll()
-            step.storage.cameraGeneratorRequests.removeAll()
-            step.storage.cameraPlacementRequest = nil
-            step.storage.cameraColorRequest = nil
+            step.storage.v11Camera.reset(at: step.storage.visualTicks)
             step.storage.cameraBlendMode = nil
             step.storage.cameraMotion = nil
             step.storage.cameraTextureFilter = 0

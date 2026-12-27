@@ -19,7 +19,8 @@ extension ScriptRecord {
         }
         if camera {
             // 0x6b9975 forwards four integers to the camera color component.
-            candidate.cameraColorRequest = (values[0],values[1],values[2],values.count == 4 ? values[3] : 0)
+            candidate.v11Camera.color(alpha: values[0], rgb: values[1], duration: values[2],
+                                      loop: values.count == 4 ? values[3] : 0, at: candidate.visualTicks)
             action = "camera_color_request_candidate"
         } else {
             // 0x6c6d98 forwards the five image operands to 0x5acb8c.
@@ -482,10 +483,18 @@ extension ScriptRecord {
             throw ResourceError.rejected("generator_requires_initialized_scope")
         }
         if reset == 1 { filters.removeAll() }
+        // An empty reset removes the image generator group. It has no V11
+        // group record and must not remain as a synthetic empty descriptor.
+        if reset == 1, filter.isEmpty, candidate.images[handle] != nil {
+            candidate.images[handle]?.generatorFilterRequests = []
+            candidate.images[handle]?.generatorFilterModeClock = nil
+            return "image_generator_filter_reset"
+        }
         guard filters.count < 64 else { throw ResourceError.rejected("generator_filter_request_limit") }
         filters.append(filter)
         if camera {
             candidate.cameraGeneratorFilterRequests = filters
+            candidate.v11Camera.setFilter(filter, reset: reset == 1, at: candidate.visualTicks)
             action = "camera_generator_filter_request_candidate"
         } else if candidate.messages[handle] != nil {
             // 0x6b9394 selects the message receiver before the shared g2 dispatch.
@@ -493,9 +502,13 @@ extension ScriptRecord {
             action = "message_generator_filter_request_candidate"
         } else {
             let previous = candidate.images[handle]?.generatorFilterRequests.last
-            if filter == "mode" {
+            let randomBindingOK = !K04RandomBezierProfile.supports(filter) ||
+                K04RandomBezierProfile.matches(source: candidate.images[handle]?.resource,
+                    member: candidate.images[handle]?.selectedMember,
+                    bindings: candidate.images[handle]?.boundImages ?? [:], descriptors: [filter])
+            if randomBindingOK, let initialClock = V11CameraSaveState.imageFilterInitialClock(filter) {
                 if reset == 1 || previous != filter {
-                    candidate.images[handle]?.generatorFilterModeClock = 1
+                    candidate.images[handle]?.generatorFilterModeClock = initialClock
                 }
             } else {
                 candidate.images[handle]?.generatorFilterModeClock = nil

@@ -11,7 +11,7 @@ package func messageTextFont(name: String?, width: Int32, height: Int32) -> CTFo
     switch normalized {
     case "": family = "Hiragino Sans"
     case "MS 明朝", "ＭＳ 明朝": family = "HiraMinProN-W3"
-    case "MS ゴシック", "MS ｺﾞｼｯｸ", "ＭＳ ゴシック": family = "HiraKakuProN-W3"
+    case "MS ゴシック", "MS ｺﾞｼｯｸ", "ＭＳ ゴシック", "MS Gothic": family = "HiraKakuProN-W3"
     default: family = requested
     }
     return CTFontCreateWithName(family as CFString, size, &matrix)
@@ -387,6 +387,11 @@ extension ScriptStorage {
         var kinsokuWordLength: Int32?
         var prohibitedLineStart = ""
         var prohibitedLineEnd = ""
+        var effectiveKinsokuWordLength: Int32? {
+            // 0x67be57 initializes the reserve to one. Keep the implicit
+            // reserve when an explicit table relies on it.
+            kinsokuWordLength ?? (prohibitedLineStart.isEmpty && prohibitedLineEnd.isEmpty ? nil : 1)
+        }
         var textBounds: [Int32]?
         var textMargins: [Int32]?
         var returnSpacing: (Int32, Int32)?

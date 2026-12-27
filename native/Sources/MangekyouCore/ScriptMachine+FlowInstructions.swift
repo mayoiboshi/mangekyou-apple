@@ -359,9 +359,10 @@ extension ScriptMachine {
             pendingButton = nil
             pendingClick = false
             pendingLoadEscape = false
+            pendingAlbumViewerKey = nil
             pendingDialogueLogNavigation = nil
             pendingDialogueLogWheel = nil
-            syntheticBarCallbackActive = false
+            barInputCallbackActive = false
             callbackElapsedTicks = nil
             pointerPosition = nil
             if stopCallback != nil { phase = .waitingForEvent }

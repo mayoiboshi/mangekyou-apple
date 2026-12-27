@@ -16,6 +16,10 @@ final class PlayerApplicationExit: NSObject, NSApplicationDelegate {
         return windows.allObjects.contains { $0 !== view && $0.managedSaveRoot == root }
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        FifthLocalLaunch.isBundled
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if awaitingCleanup { return .terminateLater }
         let tasks = windows.allObjects.compactMap { view -> Task<Void, Never>? in
@@ -111,6 +115,14 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
                 previousDelegate = window.delegate
                 attachedWindow = window
                 window.delegate = self
+                if let run = FifthRoute.selected, let screen = window.screen ?? NSScreen.main {
+                    let frame = screen.visibleFrame
+                    let x = run.slot % 2 == 0 ? frame.minX : frame.maxX - window.frame.width
+                    let y = run.slot < 2 ? frame.maxY : frame.minY + window.frame.height
+                    window.setFrameTopLeftPoint(CGPoint(x: x, y: y))
+                    FifthRoute.record("window", ["width": window.frame.width,"height":window.frame.height,
+                        "slot":run.slot,"screen":true])
+                }
             }
             applyDisplayConfigurationRequest()
             if (probeClose || probeApplicationQuit), !didProbe {

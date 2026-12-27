@@ -120,15 +120,19 @@ extension ScriptStorage {
     // The caller supplies an index observed during the same direct expression
     // evaluation; do not re-evaluate the original index expression.
     mutating func recordSoundAliasReference(target: String, index: Int32, soundIndex: Int32, handle: UInt64) throws {
+        guard try readIndexed("snd", soundIndex) == .object(handle) else { return }
+        try recordAliasReference(target: target, index: index, text: "snd[\(soundIndex)]", handle: handle)
+    }
+
+    mutating func recordAliasReference(target: String, index: Int32, text: String, handle: UInt64) throws {
         let key = Data(asciiLower(target).utf8), frameIndex = frames.count - 1
-        guard index >= 0, try readIndexed("snd", soundIndex) == .object(handle) else { return }
+        guard index >= 0 else { return }
         let local = frames[frameIndex].locals[key] != nil
         let binding = local ? frames[frameIndex].locals[key] : global[key]
         let references = local ? frames[frameIndex].objectAliasReferences[key] : globalAliasReferences[key]
         guard local ? frames[frameIndex].objectAliases.contains(key) : globalObjectAliases.contains(key),
               let binding, binding.elements.indices.contains(Int(index)), binding.elements[Int(index)] == .object(handle),
               let references, references.indices.contains(Int(index)) else { return }
-        let text = "snd[\(soundIndex)]"
         guard aliasReferenceBytes() - (references[Int(index)]?.utf8.count ?? 0) + text.utf8.count <= 8 * 1024 * 1024 else {
             throw ResourceError.rejected("object_alias_reference_storage_limit")
         }

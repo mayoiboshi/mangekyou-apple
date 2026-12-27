@@ -70,10 +70,33 @@ extension ScriptMachine {
             throw ResourceError.rejected("button_target_inside_control_block")
         }
         self.repository = repository
+        usesLiveDialogueSkipClock = true
+        allowResearchSkipFrameCandidate = true
+        allowResearchSkipTimeCandidate = true
+        if let restoredSkip = storage.restoredSystemSkip, storage.researchSystemSkip == nil {
+            // The verified slot reader resets the engine flag before the first frame.
+            storage.researchSystemSkip = restoredSkip
+        }
         storage.frames.append(ScriptFrame(returnIndex: pc, returnProgram: program))
         stopCallbackFrameDepth = storage.frames.count
         transferControl(to: callback, at: destination)
         phase = .ready
+    }
+
+    package mutating func stopResearchWindowSkip() throws {
+        guard phase == .waitingForFrame || phase == .waitingForEvent,
+              stopCallbackFrameDepth == nil, !isWaitingForStoryChoice,
+              storage.linkedPrimaryPlayMode == nil, storage.researchSkipTime == 0,
+              allowResearchSkipFrameCandidate, storage.systemPlayMode == 3 else {
+            throw ResourceError.rejected("window_skip_stop_outside_playback_boundary")
+        }
+        // The original window callback selects mode 0 when toggling mode 3 off.
+        // Use the same reset as the interactive host while preserving the pending draw.
+        let skipHandoffBefore = researchSkipHandoffHostSnapshot()
+        resetDialogueSkip()
+        if let skipHandoffBefore {
+            recordResearchSkipHandoff("host_forced_skip_stop", before: skipHandoffBefore)
+        }
     }
 
     public var windowLoadButton: UInt64? {
@@ -239,11 +262,41 @@ extension ScriptMachine {
     }
 
     /// Dispatch one event cycle while the script is suspended at stop.
-    public mutating func dispatchStopCallback(pointer: (x: Int32, y: Int32)? = nil, buttonIndex: Int32? = nil, buttonArray: String = "Button", click: Bool = false, elapsedTicks: Int32 = 0) throws {
+    public mutating func dispatchStopCallback(pointer: (x: Int32, y: Int32)? = nil, buttonIndex: Int32? = nil, buttonArray: String = "Button", click: Bool = false, elapsedTicks: Int32 = 0,
+                                              dispatchOwner: String = #function, dispatchFile: String = #fileID,
+                                              dispatchLine: Int = #line) throws {
         guard phase == .waitingForEvent, let callback = stopCallback,
               stopCallbackFrameDepth == nil, storage.frames.count < maximumFrames, elapsedTicks >= 0 else {
             throw ResourceError.rejected("pending_stop_callback_required")
         }
+        let callbackLocation = callback < program.document.records.count
+            ? program.document.records[callback].location : nil
+        recordDrawSchedulerAudit("stop_callback_dispatch", location: playbackStatus.currentLocation,
+            owner: dispatchOwner, details: ["file": dispatchFile, "line": dispatchLine, "click": click,
+                                            "elapsedTicks": elapsedTicks])
+        let skipHandoffBefore = researchSkipHandoffHostSnapshot()
+        if researchUnboundDiagnosticEnabled {
+            var event: [String: Any] = [
+                "event": "input_dispatch",
+                "sourceFile": playbackStatus.currentLocation?.sourceFile ?? "",
+                "sourceSHA256": playbackStatus.currentLocation?.sourceSHA256 ?? "",
+                "lineNumber": playbackStatus.currentLocation?.lineNumber ?? -1,
+                "byteOffset": playbackStatus.currentLocation?.byteOffset ?? -1,
+                "callbackSourceFile": callbackLocation?.sourceFile ?? "",
+                "callbackSourceSHA256": callbackLocation?.sourceSHA256 ?? "",
+                "callbackLineNumber": callbackLocation?.lineNumber ?? -1,
+                "buttonArraySHA256": Data(asciiLower(buttonArray).utf8).sha256Hex,
+                "click": click,
+                "elapsedTicks": elapsedTicks,
+                "phase": phase.rawValue,
+                "callDepth": storage.frames.count,
+                "scopeHandles": (storage.frames.last?.tableScope ?? []).map(String.init),
+                "bindingState": researchUnboundBindingPresence(for: buttonArray, in: storage)
+            ]
+            event["buttonIndex"] = buttonIndex.map { $0 as Any } ?? NSNull()
+            recordResearchUnboundDiagnosticEvent(event)
+        }
+        var soundmodeBarInput = false
         if click, buttonIndex == nil, let pointer {
             // Soundmode's fixed SeekBar/VolumeBar are type-9 objects whose
             // data8 `l2` layout supplies an empty thumb plus a resource-backed
@@ -258,18 +311,67 @@ extension ScriptMachine {
                       let value = SoundmodeBarPointerCandidate.value(callback: callbackName,
                           trackSHA256: track.sourceSHA256, trackSize: size,
                           origin: SIMD2(bar.placement[0], bar.placement[1]), maximum: bar.maximum,
-                          pointer: SIMD2(pointer.x, pointer.y)),
-                    value != bar.value else { continue }
-                bar.movePointer(to: value, changeCycles: 4)
-                storage.bars[handle] = bar
+                          pointer: SIMD2(pointer.x, pointer.y)) else { continue }
+                if value != bar.value {
+                    bar.movePointer(to: value, changeCycles: 4)
+                    storage.bars[handle] = bar
+                }
+                soundmodeBarInput = true
                 break
             }
         }
         if let buttonIndex {
             guard !buttonArray.isEmpty, buttonArray.utf8.count <= 64,
-                  buttonArray.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }),
-                  case .object(let handle) = try storage.readIndexed(buttonArray,buttonIndex) else {
+                  buttonArray.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 }) else {
                 throw ResourceError.rejected("stop_button_not_selectable")
+            }
+            let selectedValue: ScriptValue
+            do {
+                selectedValue = try storage.readIndexed(buttonArray,buttonIndex)
+            } catch let error as ResourceError {
+                if let lookup = error.unboundNameLookup {
+                    var event: [String: Any] = [
+                        "event": "input_lookup_failure",
+                        "lookupKind": lookup.kind,
+                        "nameSHA256": lookup.nameSHA256,
+                        "buttonArraySHA256": Data(asciiLower(buttonArray).utf8).sha256Hex,
+                        "buttonIndex": Int(buttonIndex),
+                        "sourceFile": playbackStatus.currentLocation?.sourceFile ?? "",
+                        "sourceSHA256": playbackStatus.currentLocation?.sourceSHA256 ?? "",
+                        "lineNumber": playbackStatus.currentLocation?.lineNumber ?? -1,
+                        "callbackSourceFile": callbackLocation?.sourceFile ?? "",
+                        "callbackSourceSHA256": callbackLocation?.sourceSHA256 ?? "",
+                        "callbackLineNumber": callbackLocation?.lineNumber ?? -1,
+                        "callDepth": storage.frames.count,
+                        "scopeHandles": (storage.frames.last?.tableScope ?? []).map(String.init),
+                        "bindingState": researchUnboundBindingPresence(for: buttonArray, in: storage)
+                    ]
+                    event["lookupIndex"] = lookup.index.map { $0 as Any } ?? NSNull()
+                    recordResearchUnboundDiagnosticEvent(event)
+                }
+                throw error
+            }
+            guard case .object(let handle) = selectedValue else {
+                throw ResourceError.rejected("stop_button_not_selectable")
+            }
+            if researchUnboundDiagnosticEnabled {
+                recordResearchUnboundDiagnosticEvent([
+                    "event": "input_lookup_success",
+                    "lookupKind": "indexed",
+                    "index": Int(buttonIndex),
+                    "buttonArraySHA256": Data(asciiLower(buttonArray).utf8).sha256Hex,
+                    "selectedHandle": handle,
+                    "selectedHandleIsButton": storage.buttons.contains(handle),
+                    "selectedHandleEnabled": storage.enabledButtons.contains(handle),
+                    "sourceFile": playbackStatus.currentLocation?.sourceFile ?? "",
+                    "sourceSHA256": playbackStatus.currentLocation?.sourceSHA256 ?? "",
+                    "lineNumber": playbackStatus.currentLocation?.lineNumber ?? -1,
+                    "callbackSourceFile": callbackLocation?.sourceFile ?? "",
+                    "callbackSourceSHA256": callbackLocation?.sourceSHA256 ?? "",
+                    "callbackLineNumber": callbackLocation?.lineNumber ?? -1,
+                    "callDepth": storage.frames.count,
+                    "scopeHandles": storage.frames.last?.tableScope ?? []
+                ])
             }
             let target = stopCallbackTarget(handle)
             let imageInput = storage.images[handle].map { $0.enabled && ($0.inputMask ?? 0) != 0 } ?? false
@@ -306,12 +408,19 @@ extension ScriptMachine {
         }
         storage.frames.append(ScriptFrame(returnIndex: pc,returnProgram: program))
         callbackElapsedTicks = elapsedTicks
-        pendingClick = click
+        // The bar consumes a validated pointer release before ordinary button handling.
+        pendingClick = click && !soundmodeBarInput
+        barInputCallbackActive = soundmodeBarInput
         pointerPosition = pointer
         if let pointer { lastPointerPosition = pointer }
         stopCallbackFrameDepth = storage.frames.count
         transferControl(to: program, at: callback)
         phase = .ready
+        if let skipHandoffBefore {
+            recordResearchSkipHandoff("callback_dispatch_return", before: skipHandoffBefore,
+                details: ["click": click, "buttonIndex": buttonIndex.map { $0 as Any } ?? NSNull(),
+                          "elapsedTicks": elapsedTicks])
+        }
     }
 
     public mutating func dispatchSoundmodeBarValueChange(handle: UInt64, value: Int32) throws {
@@ -325,6 +434,9 @@ extension ScriptMachine {
         try dispatchStopCallback()
         storage.bars[handle]?.movePointer(to: value, changeCycles: 4)
     }
+
+    /// The most recent explicit host sample survives a stop-callback handoff.
+    package var currentPointerSample: (x: Int32, y: Int32)? { pointerPosition ?? lastPointerPosition }
 
     /// Supply the host's current pointer position before the first script step.
     /// This is an input sample only; it does not dispatch a mouse event.
@@ -349,7 +461,7 @@ extension ScriptMachine {
             throw ResourceError.rejected("synthetic_bar_change_outside_profile")
         }
         try dispatchStopCallback(pointer: pointer)
-        syntheticBarCallbackActive = true
+        barInputCallbackActive = true
         // 0x67e424 sets the native change marker to four after a value change.
         // Explicit synthetic updates only; generic elapsed ticks do not establish
         // how many times the native host scheduled this object.

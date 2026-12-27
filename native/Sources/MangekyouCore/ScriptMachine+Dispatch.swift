@@ -214,7 +214,7 @@ extension ScriptMachine {
         case "zenc":
             step.action = try record.convertCharacters(to: &step.storage)
         case "rep", "div":
-            step.action = try record.replaceOrSplit(command, to: &step.storage)
+            step.action = try record.replaceOrSplit(command, to: &step.storage, saveWriteHeaderVersion: saveWriteHeaderVersion)
         case "efn", "efe", "cfe":
             step.action = try record.transformFileName(command, to: &step.storage)
         case "brep":

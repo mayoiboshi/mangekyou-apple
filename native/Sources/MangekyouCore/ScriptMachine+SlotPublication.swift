@@ -3,6 +3,7 @@ import Foundation
 extension ScriptMachine {
     mutating func publishSaveSlot(_ name: String, metadata: [String], taskStorage: ScriptStorage,
                                           expectedSystemSHA256: String?, streamPositions: [Int32: Int32],
+                                          streamSeeks: [Int32: SavedStreamSeekSample] = [:],
                                           streamPans: [Int32: SavedStreamPanSample],
                                           streamVolumes: [Int32: SavedDelayedVolumeSample],
                                           streamRepeats: [Int32: SavedFiniteRepeatSample],
@@ -10,6 +11,7 @@ extension ScriptMachine {
         guard let directory = saveDirectory else {
             throw ResourceError.rejected("save_write_directory_unavailable")
         }
+        recordResearchLabelPublication(taskStorage)
         return try SaveTransaction.withRecoveredDirectory(directory) { transaction in
             let systemTarget = systemDataSaveTarget
             let originalSystem = try systemTarget.flatMap {
@@ -20,7 +22,7 @@ extension ScriptMachine {
             }
             let destination = try Self.resolveSaveSlotName(name, entries: directory.entries())
             let slot = try prepareTimedWaitSlotCandidate(destination, metadata: metadata,
-                streamPositions: streamPositions, streamPans: streamPans,
+                streamPositions: streamPositions, streamSeeks: streamSeeks, streamPans: streamPans,
                 streamVolumes: streamVolumes, streamRepeats: streamRepeats,
                 displaySurfaces: displaySurfaces, thumbnail: thumbnail)
             if let systemTarget {
@@ -85,17 +87,25 @@ extension ScriptMachine {
         }
     }
 
-    // Both primary save commands in the fixed fourth-title misc.s return
-    // immediately after the slot write.
-    private static let primarySaveSources = [
-        "data7.pack/misc/misc.s": "2bab8e247a68c514c82533bf4aee67f22009a0827efe7b7f841f82a3fb300c5c",
-        "data8.pack/misc/misc.s": "4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305",
-        "local-cn.pack/script/misc/misc.s": "567caa42ce08c020373dc9e0d647ede683748598c1949aa709f8bb08be469428",
+    // Both primary save commands in these pinned misc.s files return
+    // immediately after the slot write. The fifth title stores the same
+    // bytes as the second fourth-title profile under a different package.
+    private static let primarySaveSources: [String: Set<String>] = [
+        "data7.pack/misc/misc.s": [
+            "2bab8e247a68c514c82533bf4aee67f22009a0827efe7b7f841f82a3fb300c5c",
+            "4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305",
+        ],
+        "data8.pack/misc/misc.s": ["4d500449080cb39b3399d757ba1208496ff4d3fad6dac226dec69b9fcd532305"],
+        "local-cn.pack/script/misc/misc.s": ["567caa42ce08c020373dc9e0d647ede683748598c1949aa709f8bb08be469428"],
     ]
 
-    private static let temporarySaveSources = [
-        "data7.pack/avg/avgsystem_logjump.s": "202d77c8eb8147897c836c3f2ec43061a9e3ccad008fae405a3541117d6c2e8b",
-        "data8.pack/avg/avgsystem_logjump.s": "e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf",
+    private static let temporarySaveSources: [String: Set<String>] = [
+        "data7.pack/avg/avgsystem_logjump.s": [
+            "202d77c8eb8147897c836c3f2ec43061a9e3ccad008fae405a3541117d6c2e8b",
+            "e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf",
+        ],
+        "data7.pack/avg2/avgsystem_logjump.s": ["e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf"],
+        "data8.pack/avg/avgsystem_logjump.s": ["e9b23c788e8c27e8bbafa8a93ec17446fd3309060b69f16cc349f605ecf28aaf"],
     ]
 
     enum CheckpointScope: String, Sendable {
@@ -117,7 +127,7 @@ extension ScriptMachine {
         if isPrimaryMemorySaveResume(resume) { return .memory }
         if resume.kind == .command && resume.command.map(asciiLower) == "ret" && resume.fields.isEmpty &&
             resume.location.lineNumber == 107 &&
-            temporarySaveSources[resume.location.sourceFile] == resume.location.sourceSHA256 {
+            temporarySaveSources[resume.location.sourceFile]?.contains(resume.location.sourceSHA256) == true {
             return .temporary
         }
         return nil
@@ -130,14 +140,21 @@ extension ScriptMachine {
               options == 14, (1...2).contains(mode), logJumpLimit > 0,
               candidate.frames.last?.entryLabel.map(asciiLower) == "@@!avg_logjumpgamesave",
               record.location.lineNumber == 106,
-              Self.temporarySaveSources[record.location.sourceFile] == record.location.sourceSHA256,
+              Self.temporarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true,
               let resume = program.document.records.indices.dropFirst(next).first(where: { index in
                   let kind = program.document.records[index].kind
                   return kind != .layout && kind != .empty
               }), Self.checkpointScope(at: program.document.records[resume]) == .temporary,
               program.document.records[resume].location.sourceFile == record.location.sourceFile else { return nil }
         return .init(priority: 0, name: name, memoryOptions: options, temporaryMode: mode,
-                     metadata: candidate.systemNameSlots + [""], resumeIndex: resume)
+                     metadata: candidate.systemNameSlots + [""], resumeIndex: resume, origin: record.location)
+    }
+
+    // A research export can inspect the exact encoded checkpoint after publication.
+    // The stream remains owned by the bounded temporary checkpoint bank.
+    package func temporaryCheckpointStream(named name: String) -> Data? {
+        let key = Data(asciiLower(name).utf8)
+        return logJumpCheckpoints.last(where: { $0.key == key })?.stream
     }
 
     mutating func storeTemporaryCheckpoint(_ checkpoint: TemporaryCheckpoint) {
@@ -150,14 +167,14 @@ extension ScriptMachine {
     private static func isPrimarySaveReturn(_ record: ScriptRecord) -> Bool {
         record.kind == .command && record.command.map(asciiLower) == "ret" && record.fields.isEmpty &&
             [388, 441].contains(record.location.lineNumber) &&
-            primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256
+            primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true
     }
 
     private static func isPrimaryMemorySaveResume(_ record: ScriptRecord) -> Bool {
         record.kind == .command && record.command.map(asciiLower) == "scp" &&
             record.fields.count == 1 && asciiLower(record.fields[0].value) == "mdat" &&
             record.location.lineNumber == 424 &&
-            primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256
+            primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true
     }
 
     func makePrimaryMemorySaveRequest(record: ScriptRecord, next: Int, name: String,
@@ -168,7 +185,7 @@ extension ScriptMachine {
               (key == "selectsavedata.svd" && options == 0x0b) || (key == "scenesavedata.svd" && options == 0x0a),
               candidate.frames.last?.entryLabel.map(asciiLower) == "@@!misc_memorysave",
               record.location.lineNumber == 422,
-              Self.primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256,
+              Self.primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true,
               let resume = program.document.records.indices.dropFirst(next).first(where: { index in
                   let kind = program.document.records[index].kind
                   return kind != .layout && kind != .empty
@@ -195,7 +212,7 @@ extension ScriptMachine {
         let auto = line == 387 && label == "@@!misc_autosave" && Self.isPrimaryAutosaveSlotName(name)
         let backup = line == 440 && label == "@@!misc_exceptionerrorsave" && asciiLower(name) == "exceptionbackup.svd"
         guard auto || backup,
-              Self.primarySaveSources[record.location.sourceFile] == record.location.sourceSHA256,
+              Self.primarySaveSources[record.location.sourceFile]?.contains(record.location.sourceSHA256) == true,
               let priority = candidate.thumbnailPriorities?.0,
               systemDataSaveTarget != nil, saveDirectory != nil,
               let resumeIndex = program.document.records.indices.dropFirst(next).first(where: { index in
@@ -211,16 +228,56 @@ extension ScriptMachine {
 
     /// Commit only the in-memory jump checkpoint requested by the verified log script.
     public mutating func capturePendingLogCheckpoint(streamPositions: [Int32: Int32]) throws {
+        try capturePendingLogCheckpoint(streamPositions: streamPositions, streamSeeks: [:], streamRepeats: [:])
+    }
+
+    package mutating func capturePendingLogCheckpoint(streamPositions: [Int32: Int32],
+                                                     streamSeeks: [Int32: SavedStreamSeekSample],
+                                                     streamRepeats: [Int32: SavedFiniteRepeatSample]) throws {
         guard primarySaveRequest?.temporary == true else {
             throw ResourceError.rejected("temporary_checkpoint_not_pending")
         }
-        try publishPrimarySave(streamPositions: streamPositions, streamPans: [:], streamVolumes: [:],
-                               streamRepeats: [:], thumbnail: Data())
+        try publishPrimarySave(streamPositions: streamPositions, streamSeeks: streamSeeks, streamPans: [:], streamVolumes: [:],
+                               streamRepeats: streamRepeats, thumbnail: Data())
     }
 
     public mutating func declinePendingLogCheckpoint(_ error: Error) throws {
         guard primarySaveRequest?.temporary == true else {
             throw ResourceError.rejected("temporary_checkpoint_not_pending")
+        }
+        try failPrimarySave(error)
+    }
+
+    /// Enable host-published saves only after the verified save context is configured.
+    public mutating func setFourthTitlePrimarySaveEnabled(_ enabled: Bool) {
+        allowPrimarySave = enabled && saveDirectory != nil && saveHeaderTemplate != nil && systemDataSaveTarget != nil
+    }
+
+    /// Complete the suspended save with live audio positions and a host-rendered thumbnail.
+    /// Unsupported audio state or publication failures are returned to the script as a failed save.
+    public mutating func finishFourthTitlePrimarySave(
+        streamPositions: [Int32: Int32],
+        streamPans: [Int32: SavedStreamPanSample], streamVolumes: [Int32: SavedDelayedVolumeSample],
+        streamRepeats: [Int32: SavedFiniteRepeatSample], thumbnail: Data
+    ) throws -> String? {
+        guard let request = primarySaveRequest, !request.temporary else {
+            throw ResourceError.rejected("disk_save_not_pending")
+        }
+        do {
+            if request.needsThumbnail && thumbnail.isEmpty {
+                throw ResourceError.rejected("save_thumbnail_unavailable")
+            }
+            try publishPrimarySave(streamPositions: streamPositions, streamPans: streamPans, streamVolumes: streamVolumes,
+                                   streamRepeats: streamRepeats, thumbnail: thumbnail)
+        } catch {
+            try failPrimarySave(error)
+        }
+        return lastSaveWriteIssue
+    }
+
+    public mutating func declineFourthTitlePrimarySave(_ error: Error) throws {
+        guard let request = primarySaveRequest, !request.temporary else {
+            throw ResourceError.rejected("disk_save_not_pending")
         }
         try failPrimarySave(error)
     }
@@ -233,6 +290,7 @@ extension ScriptMachine {
     }
 
     package mutating func publishPrimarySave(streamPositions: [Int32: Int32],
+                                             streamSeeks: [Int32: SavedStreamSeekSample] = [:],
                                              streamPans: [Int32: SavedStreamPanSample],
                                              streamVolumes: [Int32: SavedDelayedVolumeSample],
                                              streamRepeats: [Int32: SavedFiniteRepeatSample],
@@ -244,17 +302,31 @@ extension ScriptMachine {
         candidate.clearResultBindings()
         try candidate.resultInteger(1)
         if request.memoryOptions != nil {
+            let usesV11Checkpoint = saveWriteHeaderVersion == 11
+            guard saveWriteHeaderVersion == 10 || usesV11Checkpoint else {
+                throw ResourceError.rejected("save_memory_checkpoint_write_version_unsupported")
+            }
             guard let header = saveHeaderTemplate, let name = request.name.data(using: .utf16LittleEndian) else {
                 throw ResourceError.rejected("memory_checkpoint_capture_configuration")
             }
-            let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64), allowsIndexedLocals: true)
-            let template = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            let template: Data
+            if usesV11Checkpoint {
+                template = try SaveWorkTrace.measure("save_v11_template") { try makeV11TimedWaitSaveTemplate() }
+            } else {
+                let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64), allowsIndexedLocals: true)
+                template = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            }
             let timing = try Self.currentSaveTiming()
-            let stream = try encodeTimedWaitResearchSlot(template: template, positions: streamPositions, streamPans: streamPans,
-                streamVolumes: streamVolumes, streamRepeats: streamRepeats, metadata: request.metadata,
-                thumbnail: Data(), savedDays: timing.days, seed: timing.seed, packedCodec: request.temporaryMode == 1 ? 0 : 1,
-                clearHeaderTemplate: header, headerSeed: timing.seed, channelCount: Self.streamSaveChannelCount)
-            _ = try SaveEnvelope.decodeSlotState(stream, seed: SaveEnvelope.validatedSlotSeed(stream, clearTemplate: header))
+            let stream = try SaveWorkTrace.measure("save_encode_slot") {
+                try encodeTimedWaitResearchSlot(template: template, positions: streamPositions, streamSeeks: streamSeeks, streamPans: streamPans,
+                    streamVolumes: streamVolumes, streamRepeats: streamRepeats, metadata: request.metadata,
+                    thumbnail: Data(), savedDays: timing.days, seed: timing.seed, packedCodec: request.temporaryMode == 1 ? 0 : 1,
+                    clearHeaderTemplate: header, headerSeed: timing.seed, channelCount: Self.streamSaveChannelCount,
+                    slotHeaderVersion: saveWriteHeaderVersion)
+            }
+            _ = try SaveWorkTrace.measure("save_verify_slot") {
+                try SaveEnvelope.decodeSlotState(stream, seed: SaveEnvelope.validatedSlotSeed(stream, clearTemplate: header))
+            }
             let key = Data(asciiLower(request.name).utf8)
             if request.temporary {
                 storeTemporaryCheckpoint(.init(key: key, stream: stream))
@@ -273,7 +345,7 @@ extension ScriptMachine {
         } else {
             var writer = self
             let publication = try writer.publishSaveSlot(request.name, metadata: request.metadata, taskStorage: candidate,
-                expectedSystemSHA256: systemDataSaveTarget?.sha256, streamPositions: streamPositions, streamPans: streamPans,
+                expectedSystemSHA256: systemDataSaveTarget?.sha256, streamPositions: streamPositions, streamSeeks: streamSeeks, streamPans: streamPans,
                 streamVolumes: streamVolumes, streamRepeats: streamRepeats, displaySurfaces: [:], thumbnail: thumbnail)
             recordSlotPublication(publication, into: &candidate)
             if macExceptionBackupContinuation != nil, asciiLower(request.name) == "exceptionbackup.svd" {
@@ -299,7 +371,7 @@ extension ScriptMachine {
             // Preserve the bounded runtime snapshot used by the script's retry loop.
             // It remains distinct from an encoded checkpoint that can be adopted.
             memoryCheckpoints[Data(asciiLower(request.name).utf8)] = .init(name: request.name, options: options,
-                mode: 2, storage: storage, program: program, resumeIndex: request.resumeIndex)
+                mode: 2, storage: storage, program: program, resumeIndex: request.resumeIndex, failedPublication: true)
         }
         storage.clearResultBindings()
         try storage.resultInteger(0)
@@ -438,16 +510,26 @@ extension ScriptMachine {
         let sha256: String
         var systemDataSHA256: String? = nil
     }
-    package struct PrimarySaveRequest: Sendable {
-        package let priority: Int32
+    public struct PrimarySaveRequest: Sendable {
+        public enum Kind: Sendable, Equatable {
+            case diskSlot, temporaryLogCheckpoint, persistentMemoryCheckpoint
+        }
+
+        public let priority: Int32
         package let name: String
         var memoryOptions: Int32? = nil
-        var temporaryMode: Int32? = nil
+        package var temporaryMode: Int32? = nil
         var macSafetyBackupWithoutThumbnail = false
-        var temporary: Bool { temporaryMode != nil }
-        package var needsThumbnail: Bool { memoryOptions == nil && !macSafetyBackupWithoutThumbnail }
+        package var temporary: Bool { temporaryMode != nil }
+        public var needsThumbnail: Bool { memoryOptions == nil && !macSafetyBackupWithoutThumbnail }
+        public var kind: Kind {
+            if temporary { return .temporaryLogCheckpoint }
+            return memoryOptions == nil ? .diskSlot : .persistentMemoryCheckpoint
+        }
         package var isMacExceptionBackup: Bool { macSafetyBackupWithoutThumbnail }
         let metadata: [String]
         let resumeIndex: Int
+        // The validated script instruction owns a temporary request until publication.
+        package var origin: ScriptLocation? = nil
     }
 }

@@ -157,21 +157,31 @@ extension ScriptMachine {
               case .string(let filter) = try filterOperand(1), filter.utf8.count <= 8192 else {
             throw ResourceError.rejected("image_filter_operand_outside_profile")
         }
-        // 0x5aeb58 assigns a filter string to one of 32 slots.
+        // The script's fo operand selects one of the recorded filter slots.
+        // Native 0x5aeb55 calls the image1 handler and 0x5aeb5a stores at
+        // +0x24. That branch does not establish the fo handler address.
+        let priorFilters = image.filterOverrides
         image.filterOverrides[index] = filter.isEmpty ? nil : filter
+        recordK07ChromaFilterWrite(location: record.location, handle: handle, index: index,
+            descriptor: filter, prior: priorFilters, image: image)
         step.storage.images[handle] = image
         step.action = "image_filter_override_candidate"
     }
 
     mutating func queryVolumeType(_ step: inout ScriptStep) throws {
-        let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        guard entryScope.count == 1,
-              let handle = entryScope.first,
+        try record.arity(0)
+        let scope = try step.storage.requireTableScope()
+        if scope.count == 1, let stream = scope.first, ScriptStorage.isStreamHandle(stream) {
+            step.storage.clearResultBindings()
+            try step.storage.resultInteger(step.storage.soundChannels[stream]?.volumeType ?? 0)
+            step.action = "sound_volume_type_query_candidate"
+            return
+        }
+        guard scope.count == 1, let handle = scope.first,
               ScriptStorage.isDirectSoundHandle(handle) else {
             throw ResourceError.rejected("direct_sound_type_query_requires_scope")
         }
-        try record.arity(0)
         step.storage.clearResultBindings()
         try step.storage.resultInteger(step.storage.directSoundChannels[handle]?.volumeType ?? 0)
         step.action = "direct_sound_type_query_candidate"

@@ -181,7 +181,7 @@ extension ScriptMachine {
                 try Self.stageSavedFrameControls(program: restoredTarget.program, index: restoredTarget.index,
                     anchor: restoredTarget.anchor, blocks: Array(lastRoutine.controlBlocks.dropFirst()),
                     state: state, repository: &step.repository, storage: &staged,
-                    frameIndex: cursor.routines.count - 1)
+                    frameIndex: cursor.routines.count - 1, slotHeaderVersion: slot.headerVersion)
                 for (index, name) in restoredScopeNames.enumerated() {
                     let isActive = index == cursor.routines.count - 1 && activeRoutine?.rawState == 0
                     let resume = restoredTarget.program.document.records[restoredTarget.index]

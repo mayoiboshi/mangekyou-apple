@@ -143,10 +143,12 @@ extension SaveStatePrefix {
 
     private func replacingLiveStreamBank(in state: Data, storage: ScriptStorage,
                                          catalog: ScriptModuleCatalog, positions: [Int32: Int32],
+                                         streamSeeks: [Int32: ScriptMachine.SavedStreamSeekSample],
                                          streamPans: [Int32: ScriptMachine.SavedStreamPanSample],
                                          streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample],
                                          streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample],
-                                         channelCount: Int) throws -> Data {
+                                         channelCount: Int, allowLogReverb: Bool,
+                                         allowMenuReverb: Bool) throws -> Data {
         guard channelCount == Int(ScriptStorage.streamChannelCount),
               channelCount > 0, channelCount <= 32,
               ssndBankOffset >= 0, nextDecodedOffset >= ssndBankOffset,
@@ -190,9 +192,20 @@ extension SaveStatePrefix {
             data.append(encoded)
         }
         func sourceName(for channel: ScriptStorage.SoundChannel, index: Int) throws -> String {
+            let filter = channel.filterRequest ?? ""
+            let empty = filter.isEmpty && channel.filterChainCandidateText == nil
+            let nonLoopMenu = (channel.loopRequest ?? 0) == 0 &&
+                ScriptStorage.matchesMenuReverb(index: index, name: channel.requestedSourceName,
+                                                source: channel.resource, filter: filter)
+            let loopMenu = channel.loopRequest == -1 &&
+                ScriptStorage.matchesMenuLoopReverb(index: index, name: channel.requestedSourceName,
+                                                    source: channel.resource, filter: filter)
+            let menuReverb = allowMenuReverb && (nonLoopMenu || loopMenu)
+            let observedReverb = (allowLogReverb || menuReverb) && channel.resource != nil &&
+                channel.filterChainCandidateText?.utf8.elementsEqual(filter.utf8) == true &&
+                ScriptStorage.isObservedLogReverb(filter)
             guard channel.requestedSourceNameKnown, channel.filterRequestKnown,
-                  channel.volumeFilterCandidate == nil, channel.filterChainCandidateText == nil,
-                  (channel.filterRequest ?? "").isEmpty else {
+                  channel.volumeFilterCandidate == nil, empty || observedReverb else {
                 throw ResourceError.rejected("saved_stream_write_name_or_filter_unobserved")
             }
             guard let resource = channel.resource else {
@@ -212,15 +225,14 @@ extension SaveStatePrefix {
             return name
         }
         func liveControlIssue(_ channel: ScriptStorage.SoundChannel, acceptsActivePan: Bool, acceptsDelayedPan: Bool,
-                              acceptsDelayedVolume: Bool, preservesStoppedVolume: Bool,
+                              acceptsDelayedVolume: Bool, acceptsNativeRestartVolume: Bool, preservesStoppedVolume: Bool,
                               preservesStoppedPan: Bool) -> String? {
             var fields: [String] = []
-            // Native 0x573798 clears player +0x518 when the volume delay is
-            // zero, even while a volume transition is in progress. The saved
-            // +0x33 gate then prevents 0x5a0390 from restarting that delayed
-            // control. The native volume getter reads the target at +0x4d8,
-            // so a handed-off, zero-delay transition can retain that target
-            // while it is active, provided the playback identity still matches.
+            // Fifth-title 0x583b24 clears +0x518 for a zero-delay ramp.
+            // 0x5c3b7f -> 0x5bf9e8 -> 0x583d08 saves the target at +0x4d8.
+            // 0x5c39c4..0x5c39e4 starts a new 0 -> target 2000 ms ramp
+            // on load. The active ramp's elapsed time is not in the record.
+            // Values above unity require the matching measured host sample.
             let activeZeroDelayVolume = channel.playing && channel.resource != nil &&
                 channel.playbackStartStep != nil &&
                 channel.volumeControlPlaybackStep == channel.playbackStartStep &&
@@ -236,7 +248,7 @@ extension SaveStatePrefix {
                 channel.volumeControlToken != nil && !channel.volumeChangePending &&
                 (channel.volumeDelay ?? 0) == 0 && (channel.volumeDuration ?? 0) > 0 &&
                 channel.volume.map { (0...256).contains($0) } == true
-            // 0x5a0848 forwards the volume setter to a loaded player without
+            // 0x5c3ce4 forwards the volume setter to a loaded player without
             // checking the play flag. A zero-delay setter clears +0x518, so
             // the saved delayed-control gate is zero even if our host has not
             // consumed the request on an already inactive channel.
@@ -252,7 +264,8 @@ extension SaveStatePrefix {
                     (-256...256).contains($0.position) } == true
             if channel.volumeChangePending && !pendingIdleZeroDelayVolume && !preservesStoppedVolume { fields.append("volume_pending") }
             if channel.panChangePending && !pendingIdleImmediatePan && !preservesStoppedPan { fields.append("pan_pending") }
-            let acceptsVolume = completedZeroDelayVolume || activeZeroDelayVolume || acceptsDelayedVolume
+            let acceptsVolume = completedZeroDelayVolume || activeZeroDelayVolume ||
+                acceptsDelayedVolume || acceptsNativeRestartVolume
             if channel.volumeControlToken != nil && !acceptsVolume { fields.append("volume_token") }
             if channel.panControlToken != nil && !acceptsActivePan { fields.append("pan_token") }
             if let duration = channel.volumeDuration, duration != 0 && !pendingIdleZeroDelayVolume && !acceptsVolume { fields.append("volume_duration=\(duration)") }
@@ -268,6 +281,7 @@ extension SaveStatePrefix {
         appendInt32(Int32(channelCount), to: &bank)
         var expectedModes: [Int: UInt8] = [:]
         var expectedNames: [Int: String] = [:]
+        var expectedFilters: [Int: String] = [:]
         for index in 0..<channelCount {
             guard case .object(let handle) = try storage.readIndexed("snd", Int32(index)) else {
                 throw ResourceError.rejected("saved_stream_channel_handle_unavailable")
@@ -277,6 +291,7 @@ extension SaveStatePrefix {
             var filter = ""
             var mode: UInt8 = 0
             var milliseconds: Int32 = 0
+            var preciseSeek: Float?
             var repeats: Int32?
             var volume: Int32 = 256
             var volumeControlArgument: Int32 = 0
@@ -294,7 +309,7 @@ extension SaveStatePrefix {
                         $0.duration == channel.panLastDuration && (-256...256).contains($0.position) } == true
                 let invariantPan = activeZeroDelayPan && channel.panControlIsInvariant &&
                     channel.panInvariantPlaybackStep == channel.playbackStartStep
-                // 0x5744c8 samples the current pan independently of its delay gate.
+                // Sample the current pan independently of its delay gate.
                 let observedPan = streamPans[Int32(index)].flatMap { sample -> ScriptMachine.SavedStreamPanSample? in
                     guard sample.playbackStep == channel.playbackStartStep,
                           sample.controlToken == channel.panControlToken else { return nil }
@@ -311,6 +326,19 @@ extension SaveStatePrefix {
                           channel.volume.map({ (0...256).contains($0) }) == true else { return nil }
                     return sample
                 }
+                let nativeRestartVolume = streamVolumes[Int32(index)].map { sample -> Bool in
+                    guard let ramp = sample.zeroDelayRestart, channel.playing, channel.resource != nil,
+                          let step = channel.playbackStartStep, sample.playbackStep == step,
+                          channel.volumeControlPlaybackStep == step, channel.volumeControlToken == sample.controlToken,
+                          !channel.volumeChangePending, (channel.volumeDelay ?? 0) == 0,
+                          channel.volumeDuration == ramp.duration, channel.volumeLastDuration == ramp.duration,
+                          channel.volume == ramp.target,
+                          ScriptMachine.SavedDelayedVolumeSample.ZeroDelayRestart.supports(
+                              target: ramp.target, duration: ramp.duration),
+                          ramp.initialGain == 0, ramp.currentGain.isFinite,
+                          (0..<Double(ramp.duration)).contains(ramp.elapsedMilliseconds) else { return false }
+                    return true
+                } ?? false
                 let stoppedVolumeFrames = channel.stoppedStreamVolumeDelayFrames.flatMap { frames -> Int32? in
                     guard !channel.playing, channel.resource != nil, channel.volumeChangePending,
                           channel.volumeControlToken == nil, channel.stoppedStreamVolumeBaseline != nil,
@@ -323,12 +351,31 @@ extension SaveStatePrefix {
                           (channel.panRequest?.delay ?? 0) > 0, frames > 0 else { return nil }
                     return frames
                 }
+                // A fade can issue a pan setter after the same stream has
+                // naturally completed. The writer reads current pan at
+                // 0x584878, not the target at +0x4f0. They agree for a
+                // stationary zero-delay request. Keep its duration at +0x21.
+                let stationaryAfterEnd = !channel.playing && channel.resource != nil &&
+                    channel.playbackStartStep != nil && channel.naturalCompletionStep == channel.playbackStartStep &&
+                    channel.panChangePending && channel.panControlToken == nil &&
+                    channel.stoppedStreamPanDelayFrames == nil && channel.savedPanDelayOperands == nil &&
+                    channel.panRequest.map {
+                        $0.duration > 0 && $0.delay == 0 && $0.duration == channel.panLastDuration &&
+                        (-256...256).contains($0.position) && channel.savedPanBaseline == $0.position
+                    } == true
+                if !channel.playing, channel.panChangePending, let request = channel.panRequest,
+                   request.duration > 0, ProcessInfo.processInfo.environment["MANGEKYOU_STOPPED_PAN_AUDIT"] == "1" {
+                    let observation = "stopped_pan_sample=\(index) playing=0 start=\(channel.playbackStartStep ?? -1) end=\(channel.naturalCompletionStep ?? -1) source=\(channel.resource?.sourceSHA256 ?? "-") baseline=\(channel.savedPanBaseline ?? -999) target=\(request.position) duration=\(request.duration) delay=\(request.delay) stable=\(stationaryAfterEnd)\n"
+                    FileHandle.standardError.write(Data(observation.utf8))
+                }
                 if (channel.playing || channel.resource != nil),
-                   let issue = liveControlIssue(channel, acceptsActivePan: invariantPan || observedPan != nil || stoppedPanFrames != nil,
+                   let issue = liveControlIssue(channel,
+                                               acceptsActivePan: invariantPan || observedPan != nil || stoppedPanFrames != nil || stationaryAfterEnd,
                                                acceptsDelayedPan: observedPan?.remainingFrames != nil || stoppedPanFrames != nil,
                                                acceptsDelayedVolume: observedVolume != nil || stoppedVolumeFrames != nil,
+                                               acceptsNativeRestartVolume: nativeRestartVolume,
                                                preservesStoppedVolume: stoppedVolumeFrames != nil,
-                                               preservesStoppedPan: stoppedPanFrames != nil) {
+                                               preservesStoppedPan: stoppedPanFrames != nil || stationaryAfterEnd) {
                     throw ResourceError.rejected(
                         "saved_stream_live_control_outside_profile: channel=\(index) playing=\(channel.playing) resource=\(channel.resource != nil) \(issue)")
                 }
@@ -377,8 +424,17 @@ extension SaveStatePrefix {
                     }
                     let checkpoint = try Self.streamPlaybackCheckpoint(requested: loop,
                         playbackStep: channel.playbackStartStep, position: position, sample: streamRepeats[Int32(index)])
+                    if let sample = streamSeeks[Int32(index)] {
+                        guard sample.source == channel.resource, sample.playbackStep == channel.playbackStartStep,
+                              sample.milliseconds == position,
+                              loop <= 0 || streamRepeats[Int32(index)]?.positionMilliseconds ==
+                                Int32((Double(sample.seconds) * 1000).rounded(.down)) else {
+                            throw ResourceError.rejected("saved_stream_seek_sample_identity_mismatch")
+                        }
+                        preciseSeek = sample.seconds
+                    }
                     repeats = checkpoint.repeats
-                    milliseconds = checkpoint.position
+                    milliseconds = preciseSeek == nil ? checkpoint.position : position
                     mode = loop == -1 ? 3 : 2
                 } else if channel.resource != nil {
                     let loop = channel.loopRequest ?? 0
@@ -404,7 +460,7 @@ extension SaveStatePrefix {
             record[0x26] = 1
             if mode != 0 {
                 record = try StreamChannel.replacingPlayback(
-                    in: record, milliseconds: milliseconds,
+                    in: record, milliseconds: milliseconds, seekSeconds: preciseSeek,
                     repeats: mode >= 2 ? repeats : nil, volume: volume, pan: pan,
                     clearDelayedControls: true)
                 if mode == 1, let repeats {
@@ -426,6 +482,7 @@ extension SaveStatePrefix {
             try appendText(filter, to: &bank)
             expectedModes[index] = mode
             expectedNames[index] = name
+            expectedFilters[index] = filter
         }
 
         let oldBankLength = nextDecodedOffset - ssndBankOffset
@@ -444,9 +501,11 @@ extension SaveStatePrefix {
         }
         for (index, mode) in expectedModes {
             let entry = rebuilt.ssndReferences[index]
-            guard entry.streamChannel?.rawMode == mode,
+            guard entry.streamChannel?.rawMode == mode, entry.strings.count == 2,
                   try entry.strings[0].utf16Text(in: result)
-                    .utf16.elementsEqual(expectedNames[index, default: ""].utf16) else {
+                    .utf16.elementsEqual(expectedNames[index, default: ""].utf16),
+                  try entry.strings[1].utf16Text(in: result)
+                    .utf16.elementsEqual(expectedFilters[index, default: ""].utf16) else {
                 throw ResourceError.rejected("saved_stream_bank_roundtrip_mismatch")
             }
         }
@@ -458,15 +517,18 @@ extension SaveStatePrefix {
     /// count; isolated fixtures can omit it to preserve their short banks.
     func replacingLiveStreams(in state: Data, storage: ScriptStorage, catalog: ScriptModuleCatalog,
                               positions: [Int32: Int32],
+                              streamSeeks: [Int32: ScriptMachine.SavedStreamSeekSample] = [:],
                               streamPans: [Int32: ScriptMachine.SavedStreamPanSample] = [:],
                               streamVolumes: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:],
                               streamRepeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:],
-                              channelCount: Int? = nil) throws -> Data {
+                              channelCount: Int? = nil, allowLogReverb: Bool = false,
+                              allowMenuReverb: Bool = false) throws -> Data {
         if let channelCount {
             return try replacingLiveStreamBank(in: state, storage: storage, catalog: catalog,
-                                               positions: positions, streamPans: streamPans, streamVolumes: streamVolumes,
+                                               positions: positions, streamSeeks: streamSeeks, streamPans: streamPans, streamVolumes: streamVolumes,
                                                streamRepeats: streamRepeats,
-                                               channelCount: channelCount)
+                                               channelCount: channelCount, allowLogReverb: allowLogReverb,
+                                               allowMenuReverb: allowMenuReverb)
         }
         try Self.validateNoLiveDirectSounds(storage)
         guard ssndReferences.allSatisfy({ ($0.streamChannel?.rawMode ?? UInt8.max) <= 3 }) else {
@@ -538,7 +600,8 @@ extension SaveStatePrefix {
                 throw ResourceError.rejected("saved_stream_write_position_coverage")
             }
             result = try replacingLiveStreamPlayback(in: result, channel: channel, storage: storage,
-                catalog: catalog, milliseconds: milliseconds, normalizeMode: true, repeatSample: streamRepeats[channel])
+                catalog: catalog, milliseconds: milliseconds, normalizeMode: true, repeatSample: streamRepeats[channel],
+                seekSample: streamSeeks[channel])
         }
         // The script can compare ?l verbatim. The donor's spelling is not a
         // substitute for the current channel name, even when both resolve to
@@ -612,7 +675,8 @@ extension SaveStatePrefix {
 
     func replacingLiveStreamPlayback(in state: Data, channel: Int32, storage: ScriptStorage,
                                      catalog: ScriptModuleCatalog, milliseconds: Int32, normalizeMode: Bool = false,
-                                     repeatSample: ScriptMachine.SavedFiniteRepeatSample? = nil) throws -> Data {
+                                     repeatSample: ScriptMachine.SavedFiniteRepeatSample? = nil,
+                                     seekSample: ScriptMachine.SavedStreamSeekSample? = nil) throws -> Data {
         guard channel >= 0, case .object(let handle) = try storage.readIndexed("snd", channel),
               let live = storage.soundChannels[handle], live.playing,
               let source = live.resource, let repeats = live.loopRequest,
@@ -627,14 +691,22 @@ extension SaveStatePrefix {
         }
         let checkpoint = try Self.streamPlaybackCheckpoint(requested: repeats,
             playbackStep: live.playbackStartStep, position: milliseconds, sample: repeatSample)
+        if let seekSample {
+            guard seekSample.source == source, seekSample.playbackStep == live.playbackStartStep,
+                  seekSample.milliseconds == milliseconds,
+                  repeats <= 0 || repeatSample?.positionMilliseconds == Int32((Double(seekSample.seconds) * 1000).rounded(.down)) else {
+                throw ResourceError.rejected("saved_stream_seek_sample_identity_mismatch")
+            }
+        }
         return try replacingStreamPlayback(in: state, channel: Int(channel), source: source,
-            catalog: catalog, milliseconds: checkpoint.position, repeats: checkpoint.repeats,
+            catalog: catalog, milliseconds: seekSample?.milliseconds ?? checkpoint.position,
+            seekSeconds: seekSample?.seconds, repeats: checkpoint.repeats,
             volume: live.volume ?? 256, pan: live.panRequest?.position ?? 0,
             normalizedMode: normalizeMode ? (repeats == -1 ? 3 : 2) : nil, clearDelayedControls: true)
     }
 
     func replacingStreamPlayback(in state: Data, channel: Int, source: ScriptLocation,
-                                 catalog: ScriptModuleCatalog, milliseconds: Int32, repeats: Int32,
+                                 catalog: ScriptModuleCatalog, milliseconds: Int32, seekSeconds: Float? = nil, repeats: Int32,
                                  volume: Int32, pan: Int32, normalizedMode: UInt8? = nil,
                                  clearDelayedControls: Bool = false) throws -> Data {
         guard ssndReferences.indices.contains(channel) else {
@@ -665,7 +737,7 @@ extension SaveStatePrefix {
             record[record.startIndex + 0x10] = normalizedMode
         }
         let encoded = try StreamChannel.replacingPlayback(in: record, milliseconds: milliseconds,
-            repeats: repeats, volume: volume, pan: pan, clearDelayedControls: clearDelayedControls)
+            seekSeconds: seekSeconds, repeats: repeats, volume: volume, pan: pan, clearDelayedControls: clearDelayedControls)
         var result = state
         result.replaceSubrange(range, with: encoded)
         return result

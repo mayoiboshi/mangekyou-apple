@@ -36,8 +36,9 @@ extension SaveVariableArrays {
 
     static func encodeCalValValues(template: Data, storage: ScriptStorage,
                                    newBindingKeys: Set<Data> = [],
-                                   objectPayloads: [UInt64: Data] = [:]) throws -> Data {
-        let arrays = try readCalVal(state: template, at: 0)
+                                   objectPayloads: [UInt64: Data] = [:],
+                                   slotHeaderVersion: Int32 = 10) throws -> Data {
+        let arrays = try readCalVal(state: template, at: 0, slotHeaderVersion: slotHeaderVersion)
         guard arrays.nextDecodedOffset == template.count, template.count <= SaveEnvelope.maxFileBytes else {
             throw ResourceError.rejected("save_scalar_template_boundary")
         }
@@ -399,7 +400,7 @@ extension SaveVariableArrays {
             let count = UInt32(arrays.records.count + newBindingKeys.count - removedBindingCount)
             withUnsafeBytes(of: count.littleEndian) { output.replaceSubrange(16..<20, with: $0) }
         }
-        let decoded = try readCalVal(state: output, at: 0)
+        let decoded = try readCalVal(state: output, at: 0, slotHeaderVersion: slotHeaderVersion)
         guard decoded.nextDecodedOffset == output.count else {
             throw ResourceError.rejected("save_scalar_encoding_boundary")
         }

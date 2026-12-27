@@ -225,4 +225,12 @@ extension ScriptMachine {
         let source = asciiLower(program.document.records[pc - 1].location.sourceFile)
         return source.hasSuffix("/script/dialog/main.s") || source.hasSuffix("/library/dialog/main.s")
     }
+
+    static let startupBackupSources: [String: Set<String>] = [
+        "data7.pack/script/exceptionbackup/main.s": [
+            "49ed941ece01f3c525dcefa8d99a79d7c5b9e2c9b6f9b9c2248afd820ce99929",
+            "8ead4af5fbbe939b499f99ef6facf64ada0502d586f4f9c43f1e7229dc1bd9d0",
+        ],
+        "data9.pack/script/exceptionbackup/main.s": ["df5bcc09163ade55df4892cbfafd8dfd39ee9232e9b2640a898485b87553128f"],
+    ]
 }

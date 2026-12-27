@@ -8,8 +8,16 @@ extension ScriptMachine {
         guard let count = value.integer else { throw ResourceError.rejected("draw_requires_integer") }
         // 0x6bc98c stores the request, clamped to at least one.
         step.storage.drawRequestCount = max(1,count)
+        if scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive {
+            let (total, overflow) = windowSkipRequestedDrawFrames.addingReportingOverflow(Int64(max(1, count)))
+            guard !overflow else { throw ResourceError.rejected("window_skip_draw_count_overflow") }
+            windowSkipRequestedDrawFrames = total
+        }
         step.action = "draw_request_candidate"
-        if researchStopAtDrawBoundary || (allowResearchSkipTimeCandidate && step.storage.researchSkipTime > 0) {
+        if researchStopAtDrawBoundary || (scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive) ||
+            (allowResearchSkipTimeCandidate && step.storage.researchSkipTime > 0) {
+            recordDrawSchedulerAudit("draw_request", location: record.location, owner: "requestDraw",
+                details: ["requestedCount": max(1, count), "pendingSkipTicks": step.storage.researchSkipTime])
             // 0x6ac45f stops the native dispatch loop when +0x94 is positive.
             // The next frame and its audio effects remain unmodelled.
             phase = .waitingForFrame
@@ -276,7 +284,8 @@ extension ScriptMachine {
         }
         defer { step.repository = activeRepository }
         if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil,
-           asciiLower(record.location.sourceFile) == "data8.pack/script/sequence/onreset.s",
+           ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
+              .contains(asciiLower(record.location.sourceFile)),
            record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true

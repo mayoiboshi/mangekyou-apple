@@ -43,14 +43,16 @@ struct ScriptStorage: Sendable {
     static let cameraHandle = UInt64.max-8
     private static let cameraName = Data("camex".utf8)
     var cameraGeneratorFilterRequests: [String] = []
-    var cameraGeneratorRequests: [Int32: GeneratorRequest] = [:]
-    var cameraPlacementRequest: CameraPlacementRequest?
-    var cameraColorRequest: (alpha: Int32, color: Int32, duration: Int32, loop: Int32)?
+    var v11Camera = V11CameraSaveState()
     var cameraMotion: (mode: Int32, strength: Int32)?
     var cameraBlendMode: Int32?
     var cameraTextureFilter: UInt8 = 0
     var cameraPriorities: (lower: Int32, upper: Int32)?
     var cameraInitialized = false
+    var captureResearchCameraRequests = false
+    var researchCameraRequestSamples: [ResearchCameraRequestSample] = []
+    var researchCameraRequestSamplesOmitted = 0
+
     static let replacementHandle = UInt64.max-7
     private static let replacementName = Data("rep".utf8)
     var exceptTextPrefix: String?
@@ -82,7 +84,18 @@ struct ScriptStorage: Sendable {
     static func directSoundHandle(_ index: Int) -> UInt64 {
         directSoundBase - UInt64(index)
     }
-    var soundChannels: [UInt64: SoundChannel] = [:]
+    // Keep the same active-stream projection used by the instruction
+    // transition audit. Sound-channel mutations update it at their source.
+    private(set) var activeStreamMask: UInt32 = 0
+    var soundChannels: [UInt64: SoundChannel] = [:] {
+        didSet {
+            var mask: UInt32 = 0
+            for (handle, channel) in soundChannels where channel.playing {
+                if let index = Self.streamChannelIndex(handle) { mask |= UInt32(1) << UInt32(index) }
+            }
+            activeStreamMask = mask
+        }
+    }
     // Keep transient changes visible even when a later instruction clears the
     // filter before the host gets control back.
     var activeStreamFilterApplicationUnverified = false
@@ -399,7 +412,7 @@ struct ScriptStorage: Sendable {
             // Fifth title 0x6c4894 zeroes the existing integer result slots.
             // Our sparse representation drops an empty result bank instead.
             if name == Data("resultint".utf8), (0..<16).contains(index) { return .integer(0) }
-            throw ResourceError.unboundScalarNameSHA256(name.sha256Hex)
+            throw ResourceError.unboundIndexedNameSHA256(name.sha256Hex, index)
         }
         if case .object(let handle) = binding.first, !globalObjectAliases.contains(name), !((frames.last?.objectAliases.contains(name)) ?? false), name != Data("resultobj".utf8), !buttons.contains(handle), messages[handle] == nil, tables[handle] == nil, images[handle] == nil, bars[handle] == nil,
            lists[handle] == nil || (binding.elements.count == 1 && !binding.explicitArray) {

@@ -256,6 +256,20 @@ extension ScriptMachine {
         phase = .ready
     }
 
+    /// Research-only candidate for a headless decoder that has already decoded the full movie.
+    package mutating func acknowledgeResearchMovieDecodedToEnd(durationTicks: Int32) throws {
+        guard phase == .waitingForMedia, let request = moviePlaybackRequest,
+              var movie = storage.movies[request.handle], movie.resource?.sourceSHA256 == request.resource.sourceSHA256,
+              durationTicks > 0 else {
+            throw ResourceError.rejected("research_movie_decode_to_end_identity_required")
+        }
+        movie.durationTicks = durationTicks
+        movie.remainingTicks = 0
+        storage.movies[request.handle] = movie
+        moviePlaybackRequest = nil
+        phase = .ready
+    }
+
     /// Advance the finite countdown using host-supplied engine ticks.
     public mutating func advanceClickWait(ticks: Int32) throws {
         guard phase == .waiting, let remaining = clickWaitRemaining, remaining >= 0, ticks >= 0 else {
@@ -316,10 +330,11 @@ extension ScriptMachine {
         }
     }
 
-    /// Observed-stream callers must independently verify playback identities and controls;
-    /// this validates only the machine-side clock and subsystem restrictions.
+    /// Stream callers must independently verify playback identities and controls;
+    /// headless callers may only assert stream identities, not positions or audio timing.
     package func validateResearchTimedStopFrame(allowZeroClock: Bool = false, allowObservedStreams: Bool = false,
                                                allowRealtimeObservedStreams: Bool = false,
+                                               allowHeadlessStreamIdentity: Bool = false,
                                                allowFreshTimedWait: Bool = false) throws {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, timedStopRequest != nil,
               storage.linkedPrimaryPlayMode == nil else {
@@ -337,8 +352,9 @@ extension ScriptMachine {
         }
         let activeAudio = storage.soundChannels.filter { $0.value.playing }
         guard !storage.timers.values.contains(where: { $0.enabled }),
-              (activeAudio.isEmpty || ((allowZeroClock || allowRealtimeObservedStreams) && allowObservedStreams &&
-                  activeAudio.keys.allSatisfy(ScriptStorage.isStreamHandle))),
+              (activeAudio.isEmpty ||
+                (((allowZeroClock || allowRealtimeObservedStreams) && allowObservedStreams) || allowHeadlessStreamIdentity) &&
+                    activeAudio.keys.allSatisfy(ScriptStorage.isStreamHandle)),
               !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
             throw ResourceError.rejected("timed_stop_frame_active_subsystem_unsupported")
         }

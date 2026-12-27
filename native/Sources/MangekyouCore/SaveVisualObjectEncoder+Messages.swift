@@ -5,7 +5,8 @@ import ImageIO
 extension SaveVisualObjectEncoder {
     static func encodeMessageObjectPayload(handle: UInt64, storage: ScriptStorage,
                                            repository: ScriptRepository?,
-                                           jpegEncoder: (@Sendable (Data) throws -> Data)? = nil) throws -> Data {
+                                           jpegEncoder: (@Sendable (Data) throws -> Data)? = nil, jpegCache: SaveVisualJPEGCache? = nil,
+                                          identityChecks: SaveVisualResourceChecks? = nil) throws -> Data {
         guard let message = storage.messages[handle],
               let baseWord = storage.savedObjectBaseWords[handle] else {
             throw ResourceError.rejected("save_message_object_identity_unavailable")
@@ -65,10 +66,7 @@ extension SaveVisualObjectEncoder {
         }
         let margins = message.textMargins ?? [0, 0]
         guard margins.count == 2 else { throw ResourceError.rejected("save_message_text_margins_shape") }
-        // 0x67be57 initializes the reserve to one. An explicit table can
-        // become active with later text, so preserve that reserve in its slot.
-        let hasLineTable = !message.prohibitedLineStart.isEmpty || !message.prohibitedLineEnd.isEmpty
-        let kinsoku = message.kinsokuWordLength ?? (hasLineTable ? 1 : 0)
+        let kinsoku = message.effectiveKinsokuWordLength ?? 0
 
         var imageFixed = defaultImageFixedRecord()
         func storeImage(_ value: Int32, at offsets: [Int]) {
@@ -127,7 +125,7 @@ extension SaveVisualObjectEncoder {
                 throw ResourceError.rejected("save_message_texture_payload_unavailable")
             }
             let source = try Self.readTexture(location, storage: storage, repository: repository)
-            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder))
+            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder, cache: jpegCache))
         }
         let userStrings = storage.buttonUserStrings[handle] ?? [:]
         guard userStrings.keys.allSatisfy({ (0..<8).contains($0) }) else {
@@ -136,7 +134,7 @@ extension SaveVisualObjectEncoder {
         let soundNames = Array(repeating: "", count: 32)
         let library = try encodeImageLibrary(fixedRecord: imageFixed,
             sourceName: try serializedResourceName(message.backgroundName, location: message.background,
-                repository: repository), textureSlots: textureSlots,
+                repository: repository, checks: identityChecks), textureSlots: textureSlots,
             soundNames: soundNames, auxiliaryNames: Array(repeating: "", count: 32),
             auxiliaryBytes: Data(message.backgroundLayerAuxiliaryFlags ?? Array(repeating: 1, count: 256)),
             generatorRecords: Array(repeating: defaultGeneratorRecord(), count: 4), generatorGroup: "",
@@ -158,6 +156,7 @@ extension SaveVisualObjectEncoder {
         }
         messageRecord[0x9a] = message.asEnabled ? 1 : 0
         messageRecord[0x9b] = message.apEnabled ? 1 : 0
+        // The UTF-16 cursor separates drawn and queued text in the primary buffer.
         let strings = [text.displayed + text.pending, "", message.prohibitedLineStart,
                        message.prohibitedLineEnd, message.ignoredReturnWords]
         return try encodeMessageObjectPayload(baseRecordWord: baseWord, imageLibrary: library,

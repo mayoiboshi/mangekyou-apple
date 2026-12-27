@@ -207,8 +207,11 @@ extension ScriptMachine {
         var unstagedGlobalObjectArrayCount: Int? = nil
         var verifiedBuiltinObjectIdentityCount: Int? = nil
         var inferredBuiltinObjectIdentityCount: Int? = nil
+        package var savedVisualRecordOrder: [String: Int]? = nil
         var savedBuiltinIdentityChecks: [ScriptStorage.SavedBuiltinIdentityCheck]? = nil
         var experimentalV11OpaqueIdentityCandidate: EvidenceStatus? = nil
+        // Individual V11 admission predicates, captured before a rejection.
+        var v11AdmissionChecks: [String: Bool]? = nil
         struct CandidateReadiness: Encodable, Sendable {
             let eligible: Bool
             let blockers: [String]

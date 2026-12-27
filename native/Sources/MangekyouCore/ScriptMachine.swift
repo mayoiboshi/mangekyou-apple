@@ -46,6 +46,11 @@ public struct ScriptMachine: Sendable {
     public internal(set) var phase: ScriptMachinePhase = .ready
     let retainFullTrace: Bool
     public var allowLabelHistoryCandidate = false
+    package var researchLabelLogLineageEnabled = false
+    package var researchLabelLogLineageEpoch = 0
+    package var researchLabelLogLineageEvents: [ResearchLineLogLineageEvent] = []
+    package var researchLabelLogLineageEventsOmitted = 0
+    package var researchLabelLogLineageLastWrites: [String: ResearchLineLogWriteOrigin] = [:]
     package var allowResearchVideoImageDimensions = false
     package private(set) var labelHistoryReadOutcomes: [String: Int] = [:]
     package private(set) var researchUnreadLabelQueries: [ResearchUnreadLabelQuery] = []
@@ -53,15 +58,40 @@ public struct ScriptMachine: Sendable {
     package var allowLabelProgressCandidate = false
     package var allowResearchSkipFrameCandidate = false
     package var useFifthTitlePlacementSampling = false
+    package var captureResearchCameraRequests: Bool {
+        get { storage.captureResearchCameraRequests }
+        set { storage.captureResearchCameraRequests = newValue }
+    }
+    package var researchCameraRequestSamples: [ResearchCameraRequestSample] { storage.researchCameraRequestSamples }
+    package var researchCameraRequestSamplesOmitted: Int { storage.researchCameraRequestSamplesOmitted }
     package internal(set) var researchSkipFrameSamples = 0
     package internal(set) var researchPlacementConflict: ResearchPlacementConflict?
     // Title 01 EXE 0x52cbe4..0x52cc14 + 0x52a035..0x52a045: \skip accumulates into engine+0x88
     // and adds to elapsed frame ticks before clearing.
     package var allowResearchSkipTimeCandidate = true
     var usesLiveDialogueSkipClock = false
+    package internal(set) var researchZeroClockUncertainLocation: ScriptLocation?
+    package internal(set) var researchZeroClockUncertainStep: Int?
+    package internal(set) var researchZeroClockUncertainEngineField98: Int32?
+    package internal(set) var researchZeroClockUncertainPlayMode: Int32?
+    package internal(set) var researchZeroClockUncertainHostTicks: Int32?
+    package internal(set) var researchEngineField98WriteCount = 0
+    package internal(set) var researchLastEngineField98Write: ResearchEngineField98WriteSnapshot?
+    // Local to this machine's step numbering. Unlike the diagnostic write
+    // snapshot these records must not be inherited from a previous reader.
+    package private(set) var lastClockResetTrace: ScriptTrace?
+    package private(set) var lastDrawRequestSequence: Int?
 
     package var researchStopAtDrawBoundary = false
+    package var scheduleObservedWindowSkipDraws = false
+    package internal(set) var windowSkipRequestedDrawFrames: Int64 = 0
+    package internal(set) var windowSkipRequestedTicks: Int64 = 0
+    package internal(set) var windowSkipFirstTimeRequest: ScriptLocation?
+    package internal(set) var windowSkipLastTimeRequest: ScriptLocation?
     package var researchPendingDrawCount: Int32? { storage.drawRequestCount }
+    var researchDrawSchedulerAuditCount = 0
+    var k07ChromaAuditWrites = 0
+    var k07ChromaAuditHandle: UInt64?
     package internal(set) var researchDrawZeroClockFrames = 0
     package internal(set) var researchWaitZeroClockFrames = 0
     package var researchZeroWaitClockPending: Bool {
@@ -73,6 +103,25 @@ public struct ScriptMachine: Sendable {
     package internal(set) var labelProgressReturnOutcomes: [String: Int] = [:]
     package internal(set) var labelProgressFirstContexts: [String: LabelProgressContext] = [:]
     package var allowImageFileLogCandidate = false
+    let researchFileLogAuditSites: [String: Set<Int>] = {
+        guard let raw = ProcessInfo.processInfo.environment["MANGEKYOU_FILE_LOG_AUDIT_SITES"] else { return [:] }
+        var sites: [String: Set<Int>] = [:]
+        for entry in raw.split(separator: ",").prefix(16) {
+            let parts = entry.split(separator: "@")
+            guard parts.count == 2, parts[0].utf8.count == 64,
+                  parts[0].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  let line = Int(parts[1]), line > 0, line <= 100_000 else { continue }
+            sites[String(parts[0]), default: []].insert(line)
+        }
+        return sites
+    }()
+    let researchFileLogAuditKeys: Set<String> = {
+        let raw = ProcessInfo.processInfo.environment["MANGEKYOU_FILE_LOG_AUDIT_KEYS"] ?? ""
+        return Set(raw.split(separator: ",").prefix(16).filter {
+            $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }.map(String.init))
+    }()
+    var researchFileLogAuditCount = 0
     package var allowAudioFileLogCandidate = false
     package private(set) var audioFileLogCandidateAttempts = 0
     package private(set) var audioFileLogCandidateOutcomes: [String: Int] = [:]
@@ -82,6 +131,7 @@ public struct ScriptMachine: Sendable {
     package private(set) var firstImageFileLogNoMatchSnapshot: FileLogPatternSnapshot?
     package private(set) var executedSteps = 0
     var callDepthProbeMinimum: Int?
+    package var restoredScopeProbe: RestoredScopeProbe?
     package internal(set) var streamChannelTransitions: [StreamChannelTransition] = []
     package internal(set) var streamChannelTransitionsOmitted = 0
     public private(set) var traces: [ScriptTrace] = []
@@ -97,6 +147,60 @@ public struct ScriptMachine: Sendable {
     public internal(set) var regexMatchPatternDiagnostic: RegexMatchPatternDiagnostic?
     public private(set) var retryableResourceIssue: ResourceError?
     package private(set) var unboundScalarNameSHA256: String?
+    package private(set) var unboundScalarLookupKind: String?
+    package private(set) var unboundScalarLookupIndex: Int32?
+    let researchStopDispatchSite: (source: String, lower: Int, upper: Int)? = {
+        let env = ProcessInfo.processInfo.environment
+        guard let source = env["MANGEKYOU_STOP_DISPATCH_SOURCE_SHA256"], source.utf8.count == 64,
+              source.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let lower = Int(env["MANGEKYOU_STOP_DISPATCH_OFFSET_MIN"] ?? ""),
+              let upper = Int(env["MANGEKYOU_STOP_DISPATCH_OFFSET_MAX"] ?? ""),
+              lower >= 0, upper >= lower, upper - lower <= 4096 else { return nil }
+        return (source, lower, upper)
+    }()
+    let researchStopDispatchScalarName: String? = {
+        guard let name = ProcessInfo.processInfo.environment["MANGEKYOU_STOP_DISPATCH_SCALAR_NAME"],
+              (1...64).contains(name.utf8.count),
+              name.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) ||
+                  (48...57).contains($0) || $0 == 95 }) else { return nil }
+        return name
+    }()
+    var researchStopDispatchLastStep: Int?
+    var researchStopDispatchEpisode = 0
+    var researchStopDispatchRemaining = 0
+    var researchSkipHandoffAuditCount = 0
+    var researchSkipHandoffArmed = false
+    var researchUnboundDiagnosticEnabled =
+        ProcessInfo.processInfo.environment["MANGEKYOU_UNBOUND_SCALAR_DIAGNOSTIC"] == "1"
+    let researchGeneratorTraceTarget: String? = {
+        if ProcessInfo.processInfo.environment["MANGEKYOU_GENERATOR_TRACE_ALL"] == "1" { return "*" }
+        guard let value = ProcessInfo.processInfo.environment["MANGEKYOU_GENERATOR_TRACE_SHA256"],
+              value.utf8.count == 64, value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { return nil }
+        return value
+    }()
+    var researchGeneratorTracked: [UInt64: Int64] = [:]
+    var researchGeneratorFingerprints: [UInt64: String] = [:]
+    var researchGeneratorEventCount = 0
+    let researchGradientTraceEnabled = ProcessInfo.processInfo.environment["MANGEKYOU_GRADIENT_TRACE"] == "1"
+    var researchGradientFingerprints: [UInt64: String] = [:]
+    var researchGradientEventCount = 0
+    var researchVisualDiscoveryFingerprint: String?
+    var researchVisualDiscoveryFilterChecks: Set<String> = []
+    var researchVisualDiscoveryEvents = 0
+    let researchLabelReadTraceEnabled = ProcessInfo.processInfo.environment["MANGEKYOU_LABEL_READ_TRACE"] == "1"
+    var researchLabelReadTraceCount = 0
+    let researchLabelWriteTarget: String? = {
+        guard let value = ProcessInfo.processInfo.environment["MANGEKYOU_LABEL_WRITE_TRACE_SHA256"],
+              value.utf8.count == 64, value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+        else { return nil }
+        return value
+    }()
+    var researchLabelWriteTraceCount = 0
+    var researchUnboundDiagnosticSequence = 0
+    var researchUnboundDiagnosticEmitted = 0
+    var researchUnboundDiagnosticOmitted = 0
+    var researchUnboundDiagnosticSummaryWritten = false
     public private(set) var pc: Int
     package private(set) var scriptStepFailure: ScriptStepFailure?
     private var macExceptionBackupTestFailure: (programSourceSHA256: String, programCounter: Int, reason: String)?
@@ -135,13 +239,16 @@ public struct ScriptMachine: Sendable {
     var macExceptionBackupLiveWaitOverride: (remaining: Int32, initial: Int32, mode: UInt8, command: String, stopLabel: String?, commandIndex: Int)?
     var inferSaveStateSeed = false
     var saveHeaderTemplate: Data?
+    var saveWriteHeaderVersion: Int32 = 10
+    var verifiedDiskV11SHA256: String?
     var saveSources: [Data: (name: String, sha256: String, verifyHeader: Bool)] = [:]
     package var saveImageFilterValidator: (@Sendable (ScriptLocation, String) throws -> Void)?
+    package var saveImageResourceIdentityValidator: (@Sendable (ScriptLocation) throws -> Void)?
     package var researchVideoSaveProfiles: [String: ResearchVideoSaveProfile] = [:]
     // Internal so the publication/refresh failure boundary can be fault-injected in tests.
     package var allowPrimarySave = false
     public var allowTemporaryLogCheckpoints = false
-    package internal(set) var primarySaveRequest: PrimarySaveRequest?
+    public internal(set) var primarySaveRequest: PrimarySaveRequest?
     var saveWriteHandler: (@Sendable (String, [String], ScriptStorage, String?) throws -> SlotPublication)?
     struct SystemDataSaveTarget: Sendable {
         let name: String
@@ -208,6 +315,12 @@ public struct ScriptMachine: Sendable {
     package static let maximumFullSavedReplaySteps = 262_144
     package static let maximumCompactSavedReplaySteps = 524_288
     public static let maximumSupportedSteps = 128_000_000
+
+    /// Bound one host script slice on the strict natural route while retaining
+    /// the cumulative maximumSteps hard limit.
+    package static func boundedNaturalHostStepQuota(maximumSteps: Int, boundedNatural: Bool) -> Int {
+        boundedNatural ? min(maximumSteps, 65_536) : maximumSteps
+    }
     let maximumSteps: Int
     let maximumFrames: Int
     public internal(set) var clickWaitRemaining: Int32?
@@ -219,6 +332,7 @@ public struct ScriptMachine: Sendable {
         let storage: ScriptStorage
         let program: ScriptProgram
         let resumeIndex: Int
+        var failedPublication = false
     }
     var memoryCheckpoints: [Data: LogJumpCheckpoint] = [:]
     var logJumpLimit = 16
@@ -232,9 +346,10 @@ public struct ScriptMachine: Sendable {
     var callbackElapsedTicks: Int32?
     var pendingClick = false
     var pendingLoadEscape = false
+    var pendingAlbumViewerKey: Int32?
     var pendingDialogueLogNavigation: DialogueLogNavigation?
     var pendingDialogueLogWheel: Int32?
-    var syntheticBarCallbackActive = false
+    var barInputCallbackActive = false
     var pendingButton: UInt64?
     var pointerPosition: (x: Int32, y: Int32)?
     // Last explicitly supplied host sample; it can outlive an event callback.
@@ -249,6 +364,14 @@ public struct ScriptMachine: Sendable {
         guard timerReturn == nil else { return nil }
         return storage.timers.values.filter { $0.enabled && $0.callback != nil }
             .map { $0.interval - $0.elapsed }.min()
+    }
+
+    package var researchHasOnlyDispatchableActiveTimers: Bool {
+        let active = storage.timers.values.filter(\.enabled)
+        return !active.isEmpty && active.allSatisfy { timer in
+            timer.callback != nil && timer.argument.isEmpty && timer.interval > 0 &&
+                timer.elapsed >= 0 && timer.elapsed < timer.interval
+        }
     }
 
     // Mac playback tracks acknowledged dialogue separately from the original
@@ -311,6 +434,12 @@ public struct ScriptMachine: Sendable {
         -> (times: [Int32], auxiliary: [Int32])?)?
     let imageLoader: (@Sendable (Data) throws -> (Int, Int, Int))?
     let saveTextureJPEGEncoder: (@Sendable (Data) throws -> Data)?
+    var saveVisualJPEGCache: SaveVisualJPEGCache? = nil
+
+    // The host opts in only when its fallback encoder is deterministic for identical bytes.
+    package mutating func enableDeterministicSaveTextureCache() {
+        saveVisualJPEGCache = SaveVisualJPEGCache()
+    }
 
     public init(program: ScriptProgram, allowExperimental: Bool, entryLabel: String? = nil,
                 entryArguments: [ScriptValue] = [], maximumSteps: Int = 10_000, maximumFrames: Int = 64, repository: ScriptRepository? = nil, configuration: ScriptTable? = nil,
@@ -405,6 +534,15 @@ public struct ScriptMachine: Sendable {
         }
     }
 
+    /// Research-only continuation for a verified non-interactive helper that
+    /// reaches a host wait without installing a stop callback.
+    package mutating func resumeResearchSystemScriptWithoutInput() throws {
+        guard phase == .waitingForEvent, stopCallback == nil else {
+            throw ResourceError.rejected("research_system_script_resume_requires_callbackless_wait")
+        }
+        phase = .ready
+    }
+
     /// Mac-only safety extension: publish the last stable stop wait through
     /// the ordinary slot writer. This deliberately does not model the original
     /// engine's debug-refresh callback.
@@ -485,6 +623,9 @@ public struct ScriptMachine: Sendable {
                 target: target,callDepth: storage.frames.count,skipped: skipped,resultType: resultType,resource: resource)
         }
         guard executedSteps < maximumSteps else { stopReason = "machine_total_step_limit"; phase = .stopped; return nil }
+        let bindingTraceOperation = researchUnboundBindingOperation(for: record)
+        let bindingTraceBefore = bindingTraceOperation == nil
+            ? nil : researchUnboundBindingState(in: storage)
         // These records only advance the reader when the progress candidate
         // cannot observe a completed source line. Keep the regular path for
         // every record which could update that candidate.
@@ -510,10 +651,9 @@ public struct ScriptMachine: Sendable {
                 return item
             }
         }
-        let activeStreamsBefore = Set(storage.soundChannels.compactMap { handle, channel -> Int32? in
-            guard channel.playing else { return nil }
-            return ScriptStorage.streamChannelIndex(handle)
-        })
+        let skipHandoffBefore = researchSkipHandoffShouldTraceRecord(record)
+            ? researchSkipHandoffRecordSnapshot() : nil
+        let activeStreamsBefore = storage.activeStreamMask
         pendingModuleCandidates = []
         var step = ScriptStep(record: record, storage: storage, repository: repository,
                               nextProgram: program, next: pc + 1)
@@ -521,14 +661,40 @@ public struct ScriptMachine: Sendable {
             try executeRecord(&step, safeCommand: safeCommand)
             try updateLabelProgress(&step)
             try publishSaveOperations(&step)
+            recordResearchGeneratorTransition(record: record, candidate: step.storage)
+            recordResearchGradientTransition(record: record, candidate: step.storage)
+            recordResearchFileLogAudit(step)
+            if step.action == "file_log_initialize_candidate" || step.action == "file_log_path_candidate" ||
+                step.action == "file_log_lock_candidate" || step.action == "file_log_path_remove_candidate" {
+                recordFileLogLifecycle(step.action, state: step.storage, location: record.location)
+            }
             commit(step, activeStreamsBefore: activeStreamsBefore)
+            if let skipHandoffBefore {
+                recordResearchSkipHandoff("script_step_committed", before: skipHandoffBefore,
+                    details: ["action": step.action, "location": researchSkipHandoffLocation(record.location)])
+            }
+            commitResearchLineLogEvents(step.researchLineLogLineageEvents, committed: true)
             let item = trace(.inferred,step.action,target: step.target,skipped: step.skip,resultType: step.result?.typeName,resource: step.resourceLocation)
             recordTrace(item)
+            if let bindingTraceOperation, let bindingTraceBefore {
+                recordResearchUnboundBindingTransition(record: record, operation: bindingTraceOperation,
+                    before: bindingTraceBefore, after: researchUnboundBindingState(in: storage), outcome: "committed")
+            }
             return item
         } catch {
             let failureTraceReason = recordFailure(error, step: &step)
+            if let skipHandoffBefore {
+                recordResearchSkipHandoff("script_step_failed", before: skipHandoffBefore,
+                    details: ["reason": failureTraceReason, "location": researchSkipHandoffLocation(record.location)])
+            }
+            commitResearchLineLogEvents(step.researchLineLogLineageEvents, committed: false,
+                                        failure: failureTraceReason)
             let item = trace(.unsupported,"stop",reason: failureTraceReason,resource: step.resourceLocation)
             recordTrace(item)
+            if let bindingTraceOperation, let bindingTraceBefore {
+                recordResearchUnboundBindingTransition(record: record, operation: bindingTraceOperation,
+                    before: bindingTraceBefore, after: researchUnboundBindingState(in: storage), outcome: "failed")
+            }
             return item
         }
     }
@@ -578,25 +744,31 @@ public struct ScriptMachine: Sendable {
                 }
             }
             try dispatch(command, step: &step)
+            if restoredScopeProbe != nil {
+                let scope = command == "scp" ? step.storage.frames.last?.tableScope : storage.frames.last?.tableScope
+                if let scope, scope.count == 1 {
+                    restoredScopeProbe?.record(scope[0], command: command, action: step.action, location: record.location)
+                }
+            }
         default: throw ResourceError.rejected("unsupported_record_\(record.kind.rawValue)")
         }
     }
 
-    private mutating func commit(_ step: ScriptStep, activeStreamsBefore: Set<Int32>) {
+    private mutating func commit(_ step: ScriptStep, activeStreamsBefore: UInt32) {
         let record = step.record
         storage = step.storage
         repository = step.repository
         transferControl(to: step.nextProgram, at: step.next)
         pendingModuleCandidates = []
         callDepthProbeMinimum = min(callDepthProbeMinimum ?? storage.frames.count, storage.frames.count)
-        let activeStreamsAfter = Set(storage.soundChannels.compactMap { handle, channel -> Int32? in
-            guard channel.playing else { return nil }
-            return ScriptStorage.streamChannelIndex(handle)
-        })
+        let activeStreamsAfter = storage.activeStreamMask
         if activeStreamsBefore != activeStreamsAfter || step.swappedStreamHandles != nil {
             if streamChannelTransitions.count < 256 {
+                func indices(_ mask: UInt32) -> [Int32] {
+                    (0..<ScriptStorage.streamChannelCount).filter { mask & (UInt32(1) << UInt32($0)) != 0 }
+                }
                 streamChannelTransitions.append(.init(step: executedSteps + 1, location: record.location,
-                    action: step.action, before: activeStreamsBefore.sorted(), after: activeStreamsAfter.sorted(),
+                    action: step.action, before: indices(activeStreamsBefore), after: indices(activeStreamsAfter),
                     swappedHandles: step.swappedStreamHandles))
             } else {
                 streamChannelTransitionsOmitted += 1
@@ -628,8 +800,23 @@ public struct ScriptMachine: Sendable {
         let oldPC = pc
         let record = step.record
         if let resourceError = error as? ResourceError,
-           case .unboundScalarNameSHA256(let digest) = resourceError {
-            unboundScalarNameSHA256 = digest
+           let lookup = resourceError.unboundNameLookup {
+            unboundScalarNameSHA256 = lookup.nameSHA256
+            unboundScalarLookupKind = lookup.kind
+            unboundScalarLookupIndex = lookup.index
+            recordResearchUnboundDiagnosticEvent([
+                "event": "instruction_lookup_failure",
+                "lookupKind": lookup.kind,
+                "index": lookup.index.map { $0 as Any } ?? NSNull(),
+                "nameSHA256": lookup.nameSHA256,
+                "sourceFile": record.location.sourceFile,
+                "sourceSHA256": record.location.sourceSHA256,
+                "lineNumber": record.location.lineNumber,
+                "byteOffset": record.location.byteOffset,
+                "commandSHA256": Data(asciiLower(raw ?? "").utf8).sha256Hex,
+                "callDepth": storage.frames.count,
+                "scopeHandles": storage.frames.last?.tableScope ?? []
+            ])
         }
         if let resourceError = error as? ResourceError,
            let resource = resourceError.localResourceRecovery,
@@ -666,8 +853,16 @@ public struct ScriptMachine: Sendable {
 
     private mutating func recordTrace(_ item: ScriptTrace) {
         executedSteps += 1
+        recordResearchStopDispatchStep(item)
+        // A continuation can outlive the compact trace window.
+        if item.status == .inferred && item.action == "engine_field_98_write_candidate" {
+            lastClockResetTrace = item
+        }
+        if item.action == "draw_request_candidate" { lastDrawRequestSequence = item.sequence }
         if let source = coverageSourceFile, item.status == .inferred,
-           item.location.sourceFile == source, item.recordType == .command || item.recordType == .label {
+           item.location.sourceFile == source,
+           item.recordType == .command || item.recordType == .label ||
+            item.recordType == .lineTag || item.recordType == .include {
             if var entry = sourceCoverage[item.location] {
                 entry.lastStep = item.sequence
                 entry.executions += 1

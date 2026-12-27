@@ -133,10 +133,32 @@ extension ScriptMachine {
         let logical = try (command == "ls" || imageBinding) && path.hasPrefix("..")
             ? catalog.relativeResourcePath(path,currentSourceFile: record.location.sourceFile)
             : catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
-        let (reference, data) = try activeRepository.readResource(logical)
+        step.researchResourceLogicalPath = logical
+        let reference: ScriptModuleReference
+        let data: Data
+        do {
+            (reference, data) = try activeRepository.readResource(logical)
+        } catch {
+            let operation = command == "li" ? "li_resource_read_failed" : "button_resource_read_failed"
+            throw ResourceError.rejected("\(operation):\(String(describing: error))")
+        }
         if command == "li" {
+            // The native li branch (0x6f4500 -> 0x6f46e9) calls TImoPath.Get
+            // with FileLoadEvent enabled (0x6f4746..0x6f4751). The callback records the resolved
+            // filename before the slot is bound. Embedded members above have
+            // no independently resolved file and do not enter this path.
+            if allowImageFileLogCandidate {
+                step.imageFileLogOutcome = try step.storage.recordImageFileLogCandidate(logical)
+                if step.imageFileLogOutcome == .noMatch, firstImageFileLogNoMatchSnapshot == nil {
+                    step.imageFileLogSnapshot = step.storage.fileLogPatternSnapshot()
+                }
+            }
             guard let imageLoader else { throw ResourceError.rejected("image_object_decoder_required") }
-            _ = try imageLoader(data)
+            do {
+                _ = try imageLoader(data)
+            } catch {
+                throw ResourceError.rejected("li_image_decode_failed:\(String(describing: error))")
+            }
         } else {
             let isWave = data.count >= 12 && data.prefix(4) == Data("RIFF".utf8) && data[8..<12] == Data("WAVE".utf8)
             let isVorbis = (try? ScriptMovieHeader.validateVorbis(data)) != nil
