@@ -1825,6 +1825,24 @@ final class ScriptTests: XCTestCase {
         XCTAssertThrowsError(try storage.soundCategoryGain(sound))
     }
 
+    func testFreshEmptyStreamRetainsBaselineUntilFirstLoad() throws {
+        let machine = try run(#"""
+        \scp,snd[6]
+        \l,""
+        \v,256,500
+        \l,""
+        \v,256,500
+        \wait,1
+        """#)
+        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "no wait")
+        let sound = try XCTUnwrap(machine.storage.soundChannels.values.first)
+        XCTAssertNil(sound.resource)
+        XCTAssertFalse(sound.playing)
+        XCTAssertEqual(sound.stoppedStreamVolumeBaseline, 256)
+        XCTAssertEqual(sound.volumeDuration, 500)
+        XCTAssertTrue(sound.volumeChangePending)
+    }
+
     func testRepeatedStreamP2PreservesPlaybackAndPendingControl() throws {
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

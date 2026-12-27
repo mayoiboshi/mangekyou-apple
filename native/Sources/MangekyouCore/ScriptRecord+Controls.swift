@@ -272,7 +272,12 @@ extension ScriptRecord {
                 candidate.soundChannels[stream]?.volumeLastDuration = timing[0]
                 candidate.soundChannels[stream]?.volumeDelay = timing[1]
                 candidate.soundChannels[stream]?.savedVolumeRampTarget = nil
-                if let previous, !previous.playing, previous.resource != nil,
+                // Title 01 sets a timed volume before the first nonempty load.
+                // An unused, fresh channel cannot have an advancing envelope.
+                // A restored or previously played channel needs its own evidence.
+                if let previous, !previous.playing,
+                   previous.resource != nil || (!candidate.unknownStreamFieldsOnRestore &&
+                       previous.playbackStartStep == nil && previous.requestedSourceName == ""),
                    timing[0] > 0, (0...ScriptMachine.maximumNativeStreamVolume).contains(integer) {
                     // A stopped stream has no advancing host envelope. Preserve
                     // only a known stable baseline for the first timed setter.
