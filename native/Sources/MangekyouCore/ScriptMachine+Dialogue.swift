@@ -82,7 +82,7 @@ extension ScriptMachine {
         let skipAllowed = allowsDialogueSkipAtCurrentWait
         let baseButtonAvailable = researchWindowSkipButton != nil
         let callbackButtonAvailable = stopCallbackButtons.values.contains {
-            $0.array == "sysbutton" && $0.index == 3
+            $0.array == "sysbutton" && $0.index == windowSkipIndex
         }
         let decisionSource: String
         if mode == 0 {

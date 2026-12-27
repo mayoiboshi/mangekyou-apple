@@ -49,7 +49,7 @@ extension ScriptMachine {
         // Do not guess which array a callback expects when an object is aliased.
         return candidates.compactMapValues { matches in
             guard matches.count == 1, let button = matches.first else { return nil }
-            if button.array == "sysbutton", button.index == 3, !allowsDialogueSkipAtCurrentWait { return nil }
+            if button.array == "sysbutton", button.index == windowSkipIndex, !allowsDialogueSkipAtCurrentWait { return nil }
             return button
         }
     }

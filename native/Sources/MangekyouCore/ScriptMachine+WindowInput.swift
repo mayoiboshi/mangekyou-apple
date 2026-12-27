@@ -10,7 +10,7 @@ extension ScriptMachine {
         if isDialogueWindowHidden { return "window_hidden" }
         // MGFuncToLock tests _lkAuto, registered as 0x40 at 0x6bd34e.
         if storage.systemLockMask & 0x40 != 0 { return "system_auto_locked" }
-        guard case .object(let handle) = try? storage.readIndexed("SysButton", 2) else { return "missing_button" }
+        guard case .object(let handle) = try? storage.readIndexed("SysButton", windowAutoIndex) else { return "missing_button" }
         if !storage.enabledButtons.contains(handle) { return "button_disabled" }
         if !storage.buttonIsKnownUnlocked(handle) { return "button_locked_or_unverified" }
         if storage.buttonUserStrings[handle]?[0].map(asciiLower) != "auto" { return "button_name" }
@@ -23,7 +23,7 @@ extension ScriptMachine {
               var repository else { throw ResourceError.rejected("window_auto_button_not_selectable") }
         // The verified layout binds this button to the loaded script callback.
         // This direct research event does not simulate pointer hit testing.
-        let callback = try repository.load("avg/avgsystem_custom.s")
+        let callback = try repository.load(windowCallbackModule)
         let destination = try callback.label("@@!AVG_OnSysButton_Auto")
         guard callback.ancestors[destination].isEmpty else {
             throw ResourceError.rejected("button_target_inside_control_block")
@@ -37,7 +37,7 @@ extension ScriptMachine {
 
     package var researchWindowSkipButton: UInt64? {
         guard researchWindowSkipUnavailableReason == nil,
-              case .object(let handle) = try? storage.readIndexed("SysButton", 3) else { return nil }
+              case .object(let handle) = try? storage.readIndexed("SysButton", windowSkipIndex) else { return nil }
         return handle
     }
 
@@ -50,7 +50,7 @@ extension ScriptMachine {
         if isWaitingForStoryChoice { return "story_choice" }
         if isDialogueWindowHidden { return "window_hidden" }
         if storage.systemLockMask & 0x80 != 0 { return "system_lock" }
-        guard case .object(let handle) = try? storage.readIndexed("SysButton", 3) else { return "missing_button" }
+        guard case .object(let handle) = try? storage.readIndexed("SysButton", windowSkipIndex) else { return "missing_button" }
         if !storage.enabledButtons.contains(handle) { return "button_disabled" }
         if storage.unknownSavedButtonLocks.contains(handle) { return "button_lock_unverified" }
         if !storage.buttonIsKnownUnlocked(handle) { return "button_locked" }
@@ -64,7 +64,7 @@ extension ScriptMachine {
               var repository else { throw ResourceError.rejected("window_skip_button_not_selectable") }
         // The real layout binds SysButton[3] to this callback; MGFuncToLock
         // tests _lkSkip (0x80). The direct call is an injected research event.
-        let callback = try repository.load("avg/avgsystem_custom.s")
+        let callback = try repository.load(windowCallbackModule)
         let destination = try callback.label("@@!AVG_OnSysButton_Skip")
         guard callback.ancestors[destination].isEmpty else {
             throw ResourceError.rejected("button_target_inside_control_block")
@@ -104,7 +104,7 @@ extension ScriptMachine {
             (phase == .waiting && liveSaveWait != nil)
         guard canOpenMenu, stopCallbackFrameDepth == nil,
               timedStopRequest == nil, !isWaitingForStoryChoice, !isDialogueWindowHidden,
-              case .object(let handle) = try? storage.readIndexed("SysButton", 5),
+              case .object(let handle) = try? storage.readIndexed("SysButton", windowLoadIndex),
               storage.enabledButtons.contains(handle), storage.buttonIsKnownUnlocked(handle),
               storage.buttonUserStrings[handle]?[0].map(asciiLower) == "load",
               storage.buttonUserStrings[handle]?[1].map(asciiLower) == "@@!load" else { return nil }
@@ -209,7 +209,7 @@ extension ScriptMachine {
         guard windowLoadButton == handle, let source = playbackStatus.currentLocation else {
             throw ResourceError.rejected("window_load_button_not_selectable")
         }
-        // Native host entry for the audited SysButton[5] registration.
+        // Native host entry for the verified load registration.
         systemTaskResumeState = (phase, clickWaitRemaining, clickWaitInitial)
         systemTaskRequest = SystemTaskRequest(entryLabel: "@@!Load", source: source)
         returnsToDialogueAfterLoad = true
@@ -242,7 +242,7 @@ extension ScriptMachine {
               var repository else {
             throw ResourceError.rejected("window_system_button_callback_unavailable")
         }
-        let callback = try repository.load("avg/avgsystem_custom.s")
+        let callback = try repository.load(windowCallbackModule)
         let destination = try callback.label(target)
         guard callback.ancestors[destination].isEmpty else {
             throw ResourceError.rejected("window_system_button_target_inside_control_block")
@@ -383,15 +383,15 @@ extension ScriptMachine {
                 throw ResourceError.rejected("stop_button_not_selectable")
             }
             let array = asciiLower(buttonArray)
-            if array == "sysbutton", buttonIndex == 3, !allowsDialogueSkipAtCurrentWait { return }
-            if array == "sysbutton", buttonIndex == 3, asciiLower(target ?? "") == "@@!avg_onsysbutton_skip" {
+            if array == "sysbutton", buttonIndex == windowSkipIndex, !allowsDialogueSkipAtCurrentWait { return }
+            if array == "sysbutton", buttonIndex == windowSkipIndex, asciiLower(target ?? "") == "@@!avg_onsysbutton_skip" {
                 usesLiveDialogueSkipClock = true
                 allowResearchSkipFrameCandidate = true
                 allowResearchSkipTimeCandidate = true
                 storage.researchSystemSkip = false
             }
             switch (array, buttonIndex, asciiLower(target ?? "")) {
-            case ("sysbutton", 8, "@@!config"): try beginSuspendedSystemTask("@@!Config"); return
+            case ("sysbutton", windowConfigurationIndex, "@@!config"): try beginSuspendedSystemTask("@@!Config"); return
             case ("uppermenu_button", 0, "@@!quit"): try beginSuspendedSystemTask("@@!Quit"); return
             case ("uppermenu_button", 1, "@@!reset"): try beginSuspendedSystemTask("@@!Reset"); return
             default: break
