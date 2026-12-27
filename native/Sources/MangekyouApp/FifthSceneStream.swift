@@ -11,6 +11,7 @@ final class FifthSceneStream: @unchecked Sendable {
     private let assets: SafeDirectory
     private let ffmpeg: URL
     let frames: Int64
+    let frameRate: Int64
     let width: Int
     let height: Int
     private let space: CGColorSpace
@@ -24,7 +25,7 @@ final class FifthSceneStream: @unchecked Sendable {
     private var frameBytes: Int { width * height * 4 }
 
     init(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
-         embedded: (offset:Int,length:Int,sha256:String)? = nil) throws {
+         embedded: (offset:Int,length:Int,sha256:String)? = nil, firstTitle: Bool = false) throws {
         let container = try assets.read(source.sourceFile, limit: ScriptMovieHeader.standaloneVideoByteLimit)
         guard source.byteOffset == 0, source.byteLength == container.count,
               source.sourceSHA256 == source.rangeSHA256, container.sha256Hex == source.sourceSHA256,
@@ -42,7 +43,10 @@ final class FifthSceneStream: @unchecked Sendable {
             guard bytes.sha256Hex == part.sha256 else { throw ResourceError.rejected("fifth_title_stream_digest") }
             embeddedFile = try Self.privateInput(bytes)
         } else {
-            guard source.sourceFile.hasPrefix("data3.pack/"), source.sourceFile.hasSuffix(".ogv") else {
+            let acceptedPath = firstTitle
+                ? (source.sourceFile.hasPrefix("data1.pack/image/") || source.sourceFile == "movie/万華鏡.ogv")
+                : source.sourceFile.hasPrefix("data3.pack/")
+            guard acceptedPath, source.sourceFile.hasSuffix(".ogv") else {
                 throw ResourceError.rejected("fifth_scene_movie_path")
             }
             bytes = container
@@ -50,11 +54,18 @@ final class FifthSceneStream: @unchecked Sendable {
         }
         let (w,h) = try ScriptMovieHeader.theoraDimensions(bytes)
         let rate = try ScriptMovieHeader.theoraFrameRate(bytes)
-        guard w == 1280, [720,1440].contains(h), rate.numerator == 30, rate.denominator == 1 else {
+        frameRate = firstTitle ? 24 : 30
+        guard w == 1280, [720,1440].contains(h), rate.numerator == frameRate, rate.denominator == 1 else {
             throw ResourceError.rejected("fifth_scene_movie_geometry")
         }
         let count: Int64
-        if embedded != nil {
+        if firstTitle {
+            let timing = try ScriptMovieHeader.theoraVideoTiming(bytes)
+            guard embedded == nil, h == 720, (1...720).contains(timing.frameCount) else {
+                throw ResourceError.rejected("first_scene_video_bounds")
+            }
+            count = timing.frameCount
+        } else if embedded != nil {
             guard h == 720 else { throw ResourceError.rejected("fifth_title_stream_dimensions") }
             count = 300
         } else if source.sourceSHA256 == "0e4e9364c1b179729a6d0357e3b1c57910e36022c6dacdbd83d12a97dbc429fa" {
@@ -114,8 +125,8 @@ final class FifthSceneStream: @unchecked Sendable {
         worker.executableURL = ffmpeg
         FifthMediaTools.configure(worker, decoder:ffmpeg)
         // Theora represents repeated images by timestamps. Resolve its
-        // 30 Hz presentation slots before trimming an arbitrary saved seek.
-        let timeline = "fps=fps=30:start_time=0:round=near,trim=start_frame=\(index)"
+        // presentation slots before trimming an arbitrary saved seek.
+        let timeline = "fps=fps=\(frameRate):start_time=0:round=near,trim=start_frame=\(index)"
         worker.arguments = ["-nostdin","-v","error","-xerror","-protocol_whitelist","fd",
             "-threads","1","-fd","0","-i","fd:","-an","-map","0:v:0","-filter_threads","1",
             "-vf",timeline,"-fps_mode","passthrough","-frames:v",String(frames-index),
