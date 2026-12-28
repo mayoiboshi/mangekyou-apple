@@ -37,14 +37,22 @@ let package = Package(
     ]
 )
 
-// Developer checkouts provide this host locally alongside the shared sources.
+// Developer checkouts provide these hosts locally alongside the shared sources.
 if localCLI && !useV11 {
-    package.products.append(.executable(name: "mangekyou-script", targets: ["MangekyouScript"]))
-    package.targets.append(.executableTarget(name: "MangekyouScript", dependencies: ["MangekyouCore", "MangekyouMedia"]))
-}
-
-if localCLI && !useV11 && ProcessInfo.processInfo.environment["MANGEKYOU_FAST03"] == "1" {
-    package.products.append(.executable(name: "fast03", targets: ["Fast03"]))
-    package.targets.append(.executableTarget(name: "Fast03", dependencies: ["MangekyouCore", "MangekyouMedia"],
-                                             path: "ResearchTools/Fast03"))
+    let path = "Sources/MangekyouScript"
+    let dependencies: [Target.Dependency] = ["MangekyouCore", "MangekyouMedia"]
+    if ProcessInfo.processInfo.environment["MANGEKYOU_FAST03"] == "1" {
+        // Use the same renderer and receipt decoder as the full CLI.
+        let shared = ["Fast03", "HeadlessMovieHost.swift", "HeadlessSystemCapture.swift",
+                      "LoadThumbnailPass.swift", "ThumbnailCompositor.swift", "ThumbnailDrawing.swift",
+                      "ThumbnailMotion.swift", "ThumbnailRaster.swift", "ThumbnailText.swift", "ScriptInputs.swift"]
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(path)
+        let files = try! FileManager.default.contentsOfDirectory(atPath: folder.path)
+        package.products.append(.executable(name: "fast03", targets: ["Fast03"]))
+        package.targets.append(.executableTarget(name: "Fast03", dependencies: dependencies, path: path,
+            exclude: files.filter { !shared.contains($0) }.sorted(), sources: shared))
+    } else {
+        package.products.append(.executable(name: "mangekyou-script", targets: ["MangekyouScript"]))
+        package.targets.append(.executableTarget(name: "MangekyouScript", dependencies: dependencies, exclude: ["Fast03"]))
+    }
 }
