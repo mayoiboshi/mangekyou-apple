@@ -600,8 +600,9 @@ extension ScriptStorage {
         }
 
         var canUseStandaloneVideoClock: Bool {
-            isTheoraResource && standaloneVideoDuration != nil &&
-                StandaloneVideoClockCandidate.supportsDirectSurfaceFilters(filterOverrides)
+            guard isTheoraResource, let standaloneVideoDuration else { return false }
+            return StandaloneVideoClockCandidate.supportsDirectSurfaceFilters(
+                filterOverrides, source: resource, duration: standaloneVideoDuration)
         }
 
         func researchVideoProfile(in profiles: [String: ResearchVideoSaveProfile]) -> ResearchVideoSaveProfile? {

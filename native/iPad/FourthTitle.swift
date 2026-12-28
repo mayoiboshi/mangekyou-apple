@@ -32,6 +32,7 @@ private func exchange<Key: Hashable, Value>(_ first: Key, _ second: Key, in valu
 
 private final class FourthSoundCompletion: NSObject, AVAudioPlayerDelegate {
     let playbackID: UUID
+    let repeats = StreamRepeatCounter()
     let completed: @Sendable () -> Void
 
     init(playbackID: UUID, completed: @escaping @Sendable () -> Void) {
@@ -40,7 +41,8 @@ private final class FourthSoundCompletion: NSObject, AVAudioPlayerDelegate {
     }
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        if flag { completed() }
+        guard let result = repeats.finished(player, succeeded: flag) else { return }
+        if result { completed() }
         else if innSaveCheck { print("ipad_inn_sound_completion unsuccessful=1") }
     }
 }
@@ -196,6 +198,7 @@ private actor FourthRuntime {
         let layers: [Layer]
         let sceneVideo: SceneVideo?
         var blackout: Double = 0
+        var captureIncomplete = false
         var messages: [Message]
         var pendingDialogueMessages: [Message] = []
         struct ButtonTarget: Sendable, Identifiable {
@@ -272,10 +275,11 @@ private actor FourthRuntime {
         case sound(URL, UInt64, Int, Double?, Int32?, UUID)
         case logVoice(URL, Float, UUID)
         case temporaryLogCheckpoint
+        case primarySave(ScriptMachine.PrimarySaveRequest.Kind, snapshot: Frame?)
         case soundSwap(ScriptMachine.SoundSwapRequest)
         case soundPosition(ScriptMachine.SoundPositionRequest, UUID)
         case soundSeek(ScriptMachine.SoundSeekRequest, UUID)
-        case restored(Int)
+        case restored(Int, inPlace: Bool)
         case returnedToTitle
         case capture(Frame)
     }
@@ -305,6 +309,16 @@ private actor FourthRuntime {
     struct StreamCheckpoint: Sendable {
         let id: UUID
         let positionMilliseconds: Int32
+        var repeatState: (seconds: Double, requested: Int32, remaining: Int32)? = nil
+        var pan: Control? = nil
+        var volume: Control? = nil
+
+        struct Control: Sendable {
+            let change: ScriptMachine.SoundControlChange
+            let value: Float
+            let elapsedMilliseconds: Double
+            let started: Bool
+        }
     }
 
     private var saveStreamSamples: [UInt64: StreamCheckpoint] = [:]
@@ -322,7 +336,12 @@ private actor FourthRuntime {
         let source: ScriptLocation
         let action: Int32?
     }
-    private var images: [RasterKey: CGImage] = [:]
+    private struct RasterEntry {
+        let image: CGImage?
+        let retryAfter: ContinuousClock.Instant?
+    }
+
+    private var images = PlaybackCache<RasterKey, RasterEntry>(byteLimit: 64 * 1024 * 1024, entryLimit: 96)
     private var choiceImages: [ScriptLocation: CGImage] = [:]
     private var revealedTitle = false
     private var pendingAlbumLayout = false
@@ -330,6 +349,7 @@ private actor FourthRuntime {
     private var memoryMenuCheckpoint: (script: ScriptMachine, sounds: [UInt64: SoundStart])?
     private var titleCheckpoint: (script: ScriptMachine, sounds: [UInt64: SoundStart])?
     private var completedMakerLogoDuration: Int32?
+    private var startupBackupAccepted = false
     private var openingPending = false
     private var outgoingTitle: Frame?
     private let titleRenderer = ScriptImageRecipe.FourthTitleRenderer()
@@ -472,6 +492,7 @@ private actor FourthRuntime {
                 _ = try ResourceImage.decode($0)
             }
             saveDirectory = directory
+            primary.setFourthTitlePrimarySaveEnabled(true)
             primary.allowTemporaryLogCheckpoints = true
             print("ipad_save_directory_ready=1")
         }
@@ -505,8 +526,11 @@ private actor FourthRuntime {
                 try machine.dispatchSystemTaskMenuButton(button.id, x: x, y: y)
             case .confirm(let accept):
                 if machine.loadConfirmationButtons[button.id] == accept {
+                    let startupBackup = machine.isWaitingForStartupBackupConfirmation
                     if systemTaskEntry == "@@!save" || systemTaskEntry == "@@!reset" { saveStreamSamples = streamSamples }
-                    _ = try machine.dispatchLoadConfirmation(accept: accept)
+                    if try machine.dispatchLoadConfirmation(accept: accept), startupBackup {
+                        startupBackupAccepted = accept
+                    }
                 }
             case .script(let array, let index):
                 let titleIndex = machine.titleButtons[button.id]
@@ -517,6 +541,7 @@ private actor FourthRuntime {
                     memoryMenuCheckpoint = (primary, soundStarts)
                     memoryReplayActive = true
                     machine.allowLabelHistoryCandidate = true
+                    machine.setFourthTitlePrimarySaveEnabled(false)
                     machine.allowTemporaryLogCheckpoints = false
                 }
                 if albumViewerActive && machine.titleButtonTarget(button.id) == "@@!view_zoom" {
@@ -739,6 +764,45 @@ private actor FourthRuntime {
         try primary.declinePendingLogCheckpoint(error)
     }
 
+    func completePrimarySave(_ samples: [UInt64: StreamCheckpoint], thumbnail: Data) throws -> String? {
+        try Task.checkCancellation()
+        let expected = activeSaveStreams()
+        guard expected.allSatisfy({ handle, identity in
+            guard let identity else { return false }
+            return samples[handle]?.id == identity
+        }) else {
+            let error = ResourceError.rejected("ipad_save_stream_sample_changed")
+            try primary.declineFourthTitlePrimarySave(error)
+            return String(describing: error)
+        }
+        var pans: [Int32: ScriptMachine.SavedStreamPanSample] = [:]
+        var volumes: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:]
+        var repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:]
+        for (channel, sample) in samples {
+            guard let start = soundStarts[channel], start.id == sample.id, !start.system,
+                  expected.keys.contains(channel), let index = ScriptMachine.streamSaveChannelIndex(channel) else { continue }
+            if let pan = sample.pan {
+                pans[index] = .init(playbackStep: start.step, controlToken: pan.change.token, normalizedPan: pan.value,
+                    delay: pan.change.delay, elapsedMilliseconds: pan.elapsedMilliseconds, started: pan.started)
+            }
+            if let volume = sample.volume {
+                volumes[index] = .init(playbackStep: start.step, change: volume.change,
+                    elapsedMilliseconds: volume.elapsedMilliseconds, baselineGain: volume.value, started: volume.started)
+            }
+            if let repeatState = sample.repeatState {
+                repeats[index] = .init(playbackStep: start.step, requested: repeatState.requested,
+                    remaining: repeatState.remaining, positionSeconds: repeatState.seconds)
+            }
+        }
+        return try primary.finishFourthTitlePrimarySave(streamPositions: savePositions(samples),
+            streamPans: pans, streamVolumes: volumes, streamRepeats: repeats, thumbnail: thumbnail)
+    }
+
+    func rejectPrimarySave(_ error: Error) throws {
+        try Task.checkCancellation()
+        try primary.declineFourthTitlePrimarySave(error)
+    }
+
     private func savePositions(_ samples: [UInt64: StreamCheckpoint]) -> [Int32: Int32] {
         let active = primary.activeSoundChannels
         return samples.reduce(into: [:]) { result, entry in
@@ -885,7 +949,7 @@ private actor FourthRuntime {
     }
 
     @inline(never)
-    private func finishRestoring(_ restored: ScriptMachine, soundCount: Int) throws -> Event {
+    private func finishRestoring(_ restored: ScriptMachine, soundCount: Int, inPlace: Bool = false) throws -> Event {
         var preflight = restored
         while let source = preflight.soundPlaybackRequest {
             try Task.checkCancellation()
@@ -908,7 +972,7 @@ private actor FourthRuntime {
         captures.removeAll()
         saveThumbnail = nil
         saveStreamSamples.removeAll()
-        return .restored(soundCount)
+        return .restored(soundCount, inPlace: inPlace)
     }
 
     func next() async throws -> Event {
@@ -918,7 +982,14 @@ private actor FourthRuntime {
             try Task.checkCancellation()
             switch machine.phase {
             case .waitingForPrimarySave:
-                return .temporaryLogCheckpoint
+                guard systemTask == nil, let request = primary.primarySaveRequest else {
+                    throw ResourceError.rejected("ipad_primary_save_request_unavailable")
+                }
+                if request.kind == .temporaryLogCheckpoint { return .temporaryLogCheckpoint }
+                let snapshot = request.needsThumbnail
+                    ? renderFrame(primary, isSnapshot: false, pendingDialogue: [], capturePriority: request.priority)
+                    : nil
+                return .primarySave(request.kind, snapshot: snapshot)
             case .waitingForSoundPosition:
                 guard let request = machine.soundPositionRequest,
                       let start = soundStarts[request.channel], start.step == request.playbackStep else {
@@ -991,6 +1062,27 @@ private actor FourthRuntime {
                 }
             case .stopped where machine.retryableResourceIssue != nil:
                 if let issue = machine.retryableResourceIssue { throw issue }
+            case .stopped where systemTask == nil && primary.pendingFourthTitleInPlaceRestore != nil:
+                do {
+                    if primary.pendingFourthTitleInPlaceRestore == .startupBackup {
+                        guard startupBackupAccepted else {
+                            throw ResourceError.rejected("ipad_startup_backup_confirmation_required")
+                        }
+                    }
+                    var restored = primary
+                    let count = try restored.resumeFourthTitleInPlaceSave()
+                    let event = try finishRestoring(restored, soundCount: count, inPlace: true)
+                    startupBackupAccepted = false
+                    return event
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    let reason = primary.stopReason.flatMap { $0 == "save_restore_candidate_ready" ? nil : $0 }
+                        ?? String(describing: error)
+                    try primary.declineFourthTitleInPlaceSave()
+                    startupBackupAccepted = false
+                    print("ipad_primary_restore_issue=\(reason)")
+                }
             case .stopped where systemTask?.stopReason == "save_restore_candidate_ready":
                 guard let task = systemTask else {
                     throw ResourceError.rejected("system_load_task_required")
@@ -1073,6 +1165,7 @@ private actor FourthRuntime {
                 memoryReplayActive = false
                 memoryMenuCheckpoint = nil
                 primary.allowLabelHistoryCandidate = false
+                primary.setFourthTitlePrimarySaveEnabled(saveDirectory != nil)
                 primary.allowTemporaryLogCheckpoints = saveDirectory != nil
                 return .frame(frame())
             case .waitingForEvent where albumViewerActive:
@@ -1207,8 +1300,13 @@ private actor FourthRuntime {
     }
 
     private func renderFrame(_ machine: ScriptMachine, isSnapshot: Bool,
-                             pendingDialogue: [ScriptMachine.MessageTextLayer]) -> Frame {
-        let scriptLayers = machine.staticImageLayers.sorted { ($0.priority, $0.id) < ($1.priority, $1.id) }
+                             pendingDialogue: [ScriptMachine.MessageTextLayer], capturePriority: Int32? = nil) -> Frame {
+        var scriptLayers = machine.staticImageLayers.sorted { ($0.priority, $0.id) < ($1.priority, $1.id) }
+        var messageLayers = machine.messageTextLayers
+        if let capturePriority {
+            scriptLayers.removeAll { $0.priority > capturePriority }
+            messageLayers.removeAll { ($0.priority ?? 0) > capturePriority }
+        }
         let titleButtons = machine.titleButtons
         let storyChoiceButtons = machine.storyChoiceButtons
         let callbackButtons = machine.stopCallbackButtons
@@ -1221,7 +1319,6 @@ private actor FourthRuntime {
         var sceneVideo: SceneVideo?
         var galleryThumbnailDigests: [String] = []
         var textOrigins: [UInt64: CGPoint] = [:]
-        let messageLayers = machine.messageTextLayers
         let liveTextHandles = Set(messageLayers.filter { $0.isVisible && $0.canvasBounds != nil }.map(\.id))
         let hasDialogue = !pendingDialogue.isEmpty ||
             messageLayers.contains { liveTextHandles.contains($0.id) && !$0.text.isEmpty }
@@ -1232,6 +1329,12 @@ private actor FourthRuntime {
         let isAlbumViewer = albumViewerActive
         let visibleLayers = scriptLayers.prefix(64)
         let standaloneVideoCount = visibleLayers.filter { $0.isTheoraResource && $0.opacity > 0 }.count
+        var captureIncomplete = capturePriority != nil && scriptLayers.dropFirst(64).contains { $0.opacity > 0 }
+        func rasterForFrame(_ source: ScriptLocation, action: Int32?) -> CGImage? {
+            let image = raster(source, action: action)
+            if image == nil && capturePriority != nil { captureIncomplete = true }
+            return image
+        }
         func renderLayer(_ layer: ScriptMachine.StaticImageLayer) -> [Layer] {
                 if isAlbumViewer, machine.researchSceneOutputVisibility(layer.id) != true { return [] }
                 let digest = layer.resource.sourceSHA256
@@ -1256,8 +1359,12 @@ private actor FourthRuntime {
                    let ticks = layer.standaloneVideoLayerTicks ?? layer.motionElapsedTicks, ticks >= 0 {
                     let x = CGFloat(layer.x) - (1280 * CGFloat(layer.alignmentXPercent) / 100).rounded()
                     let y = CGFloat(layer.y) - (720 * CGFloat(layer.alignmentYPercent) / 100).rounded()
-                    sceneVideo = .init(id: layer.id, source: layer.resource,
-                                       bounds: CGRect(x: x, y: y, width: 1280, height: 720),
+                    let bounds = CGRect(x: x, y: y, width: 1280, height: 720)
+                    if capturePriority != nil {
+                        guard bounds.intersects(Self.canvas) else { return [] }
+                        if sceneVideo != nil { captureIncomplete = true }
+                    }
+                    sceneVideo = .init(id: layer.id, source: layer.resource, bounds: bounds,
                                        opacity: Double(layer.opacity) / 255,
                                        fading: machine.pendingOpacityImages.contains(layer.id),
                                        standaloneTicks: ticks, advances: layer.motionIsAdvancing)
@@ -1270,6 +1377,10 @@ private actor FourthRuntime {
                     let bounds = CGRect(x: Double(layer.x) - (1280 * Double(layer.alignmentXPercent) / 100).rounded(),
                                         y: Double(layer.y) - (720 * Double(layer.alignmentYPercent) / 100).rounded(),
                                         width: 1280, height: 720)
+                    if capturePriority != nil {
+                        guard layer.opacity > 0, bounds.intersects(Self.canvas) else { return [] }
+                        if sceneVideo != nil { captureIncomplete = true }
+                    }
                     sceneVideo = .init(id: layer.id, source: source, bounds: bounds,
                                        opacity: Double(layer.opacity) / 255,
                                        fading: machine.pendingOpacityImages.contains(layer.id))
@@ -1307,6 +1418,7 @@ private actor FourthRuntime {
                     return composed.layers
                 }
                 if digest == Self.dialogueWindow {
+                    let rasterize = layer.opacity == 0 ? raster : rasterForFrame
                     guard let action = layer.selectedMember, let time = layer.motionElapsedTicks,
                           let keys = recipe.motionKeys(layer.resource, selectedMember: action, time: time),
                           let entries = recipe.scopedTextureKeys(keys) else { return [] }
@@ -1320,7 +1432,7 @@ private actor FourthRuntime {
                             }
                             return nil
                         }
-                        guard let image = raster(layer.boundTexture(at: slot) ?? texture.location, action: nil),
+                        guard let image = rasterize(layer.boundTexture(at: slot) ?? texture.location, nil),
                               let bounds = recipe.fullTextureRectangle(entry.texture,
                                   size: CGSize(width: image.width, height: image.height), host: host) else { return nil }
                         return Layer(image: image, bounds: bounds, opacity: Double(layer.opacity) / 255)
@@ -1352,7 +1464,7 @@ private actor FourthRuntime {
                 } else {
                     rasterAction = isCursor && layer.selectedMember == 2 ? 1 : layer.selectedMember
                 }
-                guard layer.opacity > 0, let image = raster(source, action: rasterAction) else { return [] }
+                guard layer.opacity > 0, let image = rasterForFrame(source, action: rasterAction) else { return [] }
                 let width = CGFloat(image.width) * abs(CGFloat(layer.scaleXPercent)) / 100
                 let height = CGFloat(image.height) * abs(CGFloat(layer.scaleYPercent)) / 100
                 let windowButton = path.hasSuffix("/avg/window/button_i.b")
@@ -1434,7 +1546,7 @@ private actor FourthRuntime {
         var layers: [Layer] = []
         for layer in visibleLayers {
             let rendered = renderLayer(layer)
-            if sceneVideo?.id == layer.id, sceneVideo?.standaloneTicks != nil {
+            if sceneVideo?.id == layer.id, capturePriority != nil || sceneVideo?.standaloneTicks != nil {
                 sceneVideo?.underlayCount = layers.count
             }
             layers.append(contentsOf: rendered)
@@ -1476,7 +1588,8 @@ private actor FourthRuntime {
         }
         let messages = machine.isDialogueWindowHidden ? [] : messageLayers.compactMap(positionMessage)
         let pending = pendingDialogue.compactMap(positionMessage)
-        return Frame(layers: layers + barLayers + logLayers, sceneVideo: sceneVideo, messages: messages + musicLabels,
+        return Frame(layers: layers + barLayers + logLayers, sceneVideo: sceneVideo, captureIncomplete: captureIncomplete,
+                     messages: messages + musicLabels,
                      pendingDialogueMessages: pending, buttons: buttons,
                      viewerImage: viewerImage,
                      galleryThumbnailDigest: galleryThumbnailDigests.isEmpty ? nil :
@@ -1627,7 +1740,23 @@ private actor FourthRuntime {
     private func raster(_ source: ScriptLocation, action: Int32?) -> CGImage? {
         if let image = captures[source] { return image }
         let key = RasterKey(source: source, action: action)
-        if let image = images[key] { return image }
+        if let entry = images.value(for: key) {
+            if entry.retryAfter.map({ ContinuousClock.now < $0 }) ?? true {
+                return entry.image
+            }
+            images.removeValue(for: key)
+        }
+
+        let image = loadRaster(source, action: action)
+        let (cost, overflow) = (image?.bytesPerRow ?? 0).multipliedReportingOverflow(by: image?.height ?? 0)
+        if !overflow {
+            let retryAfter = image == nil ? ContinuousClock.now.advanced(by: .seconds(1)) : nil
+            images.insert(RasterEntry(image: image, retryAfter: retryAfter), for: key, cost: cost)
+        }
+        return image
+    }
+
+    private func loadRaster(_ source: ScriptLocation, action: Int32?) -> CGImage? {
         let prefix = "save-slot/"
         let data: Data?
         if let embedded = machine.savedTextureBytes(source) {
@@ -1645,7 +1774,6 @@ private actor FourthRuntime {
         guard sha256(payload) == source.rangeSHA256,
               let decoded = try? recipe.staticRasterPayload(payload, sourceFile: source.sourceFile, selectedMember: action),
               let image = try? ResourceImage.decode(decoded).image else { return nil }
-        if images.count < 24 { images[key] = image }
         return image
     }
 
@@ -1707,7 +1835,8 @@ struct FourthTitle: View {
         let url: URL
         let playbackID: UUID
         let position: TimeInterval
-        let loops: Int
+        let loops: Int32
+        let remainingLoops: Int32?
         let level: Float
         let gain: Float
         let pan: Float
@@ -1723,7 +1852,27 @@ struct FourthTitle: View {
     @State private var logJumpFollowupClicks = 0
     @State private var logCheckInitial: [CGRect] = []
     @State private var titleReturnCheckText: String?
-    @State private var audioChanges: [AudioControl: Task<Void, Never>] = [:]
+    @MainActor private final class AudioChange {
+        let change: ScriptMachine.SoundControlChange
+        let issuedAt = ContinuousClock().now
+        let baselineGain: Float
+        var began = false
+        var task: Task<Void, Never>?
+
+        init(_ change: ScriptMachine.SoundControlChange, baselineGain: Float) {
+            self.change = change
+            self.baselineGain = baselineGain
+        }
+
+        func cancel() { task?.cancel() }
+
+        func checkpoint(value: Float, at now: ContinuousClock.Instant) -> FourthRuntime.StreamCheckpoint.Control {
+            .init(change: change, value: value, elapsedMilliseconds: issuedAt.duration(to: now) / .milliseconds(1),
+                  started: began)
+        }
+    }
+
+    @State private var audioChanges: [AudioControl: AudioChange] = [:]
     @State private var soundLevels: [UInt64: Float] = [:]
     @State private var soundGains: [UInt64: Float] = [:]
     @State private var galleryProbeFirstTrack: String?
@@ -2024,7 +2173,7 @@ struct FourthTitle: View {
             task?.cancel()
             video?.pause()
             sceneVideoPlayer?.pause()
-            sounds.values.forEach { $0.stop() }
+            stopAllSounds()
             logVoicePlayer?.stop()
             audioChanges.values.forEach { $0.cancel() }
             accessed?.stopAccessingSecurityScopedResource()
@@ -2042,7 +2191,57 @@ struct FourthTitle: View {
         movie.standaloneTicks != nil && sceneVideoKey?.source.sourceFile.lowercased().hasSuffix(".ogv") == true
     }
 
-    private func gameCanvas(_ frame: FourthRuntime.Frame, scale: CGFloat) -> some View {
+    private func reportPrimarySaveIssue(_ saveIssue: String?, kind: ScriptMachine.PrimarySaveRequest.Kind) {
+        if let saveIssue { print("ipad_primary_save_issue=\(saveIssue)") }
+        guard kind == .diskSlot else { return }
+        if let saveIssue, !saveIssue.hasPrefix("save_committed_") {
+            issue = "自动保存失败。\n\(saveIssue)"
+        } else {
+            if issue?.hasPrefix("自动保存失败。") == true { issue = nil }
+            if saveIssue == nil { print("ipad_primary_save_committed=1") }
+        }
+    }
+
+    private func primarySaveThumbnail(_ snapshot: FourthRuntime.Frame) async throws -> Data {
+        guard !snapshot.captureIncomplete, video == nil else {
+            throw ResourceError.rejected("ipad_primary_save_scene_incomplete")
+        }
+        let captureVideo: CGImage?
+        if let movie = snapshot.sceneVideo {
+            guard let player = sceneVideoPlayer, movie.key == sceneVideoKey,
+                  let item = player.currentItem, item.status == .readyToPlay,
+                  player.currentTime().seconds.isFinite else {
+                throw ResourceError.rejected("ipad_primary_save_video_frame_unavailable")
+            }
+            let generator = AVAssetImageGenerator(asset: item.asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 1280, height: 720)
+            let tolerance = CMTime(value: 1, timescale: 10)
+            generator.requestedTimeToleranceBefore = tolerance
+            generator.requestedTimeToleranceAfter = tolerance
+            let requested = player.currentTime()
+            let (image, actualTime) = try await generator.image(at: requested)
+            let delta = CMTimeSubtract(actualTime, requested)
+            guard delta.isNumeric, abs(delta.seconds) <= tolerance.seconds,
+                  player === sceneVideoPlayer, item === player.currentItem, movie.key == sceneVideoKey,
+                  image.width > 0, image.height > 0 else {
+                throw ResourceError.rejected("ipad_primary_save_video_frame_changed")
+            }
+            captureVideo = image
+        } else {
+            captureVideo = nil
+        }
+
+        let renderer = ImageRenderer(content: gameCanvas(snapshot, scale: 1, captureVideo: captureVideo)
+            .frame(width: 1280, height: 720).clipped().background(.black))
+        renderer.scale = 1
+        guard let image = renderer.cgImage, image.width == 1280, image.height == 720 else {
+            throw ResourceError.rejected("ipad_primary_save_thumbnail_unavailable")
+        }
+        return try ResourceImage.encodeSaveThumbnailJPEG(image)
+    }
+
+    private func gameCanvas(_ frame: FourthRuntime.Frame, scale: CGFloat, captureVideo: CGImage? = nil) -> some View {
         ZStack(alignment: .topLeading) {
             let underlayCount = frame.sceneVideo?.underlayCount ?? 0
             if underlayCount > 0 {
@@ -2051,8 +2250,15 @@ struct FourthTitle: View {
                 }
                 .allowsHitTesting(false)
             }
-            if let movie = frame.sceneVideo, let player = sceneVideoPlayer,
-               movie.key == sceneVideoKey || canHoldStandaloneSceneVideo(for: movie) {
+            if let movie = frame.sceneVideo, let captureVideo {
+                let bounds = scaled(movie.bounds, by: scale)
+                Image(decorative: captureVideo, scale: 1)
+                    .resizable()
+                    .frame(width: bounds.width, height: bounds.height)
+                    .offset(x: bounds.minX, y: bounds.minY)
+                    .opacity(movie.opacity)
+            } else if let movie = frame.sceneVideo, let player = sceneVideoPlayer,
+                      movie.key == sceneVideoKey || canHoldStandaloneSceneVideo(for: movie) {
                 let bounds = scaled(movie.bounds, by: scale)
                 FourthInlineVideo(player: player)
                     .frame(width: bounds.width, height: bounds.height)
@@ -2319,9 +2525,7 @@ struct FourthTitle: View {
                 memoryMenuSounds.removeAll()
                 audioChanges.values.forEach { $0.cancel() }
                 audioChanges.removeAll()
-                sounds.values.forEach { $0.stop() }
-                sounds.removeAll()
-                soundCompletions.removeAll()
+                stopAllSounds()
                 soundLevels.removeAll()
                 soundGains.removeAll()
                 logVoicePlayer?.stop()
@@ -2411,12 +2615,27 @@ struct FourthTitle: View {
         try await runtime.input(choice: choice, button: button, streamSamples: samples)
     }
 
+    private func stopSound(on channel: UInt64) {
+        let completion = soundCompletions.removeValue(forKey: channel)
+        guard let player = sounds.removeValue(forKey: channel) else { return }
+        if let completion { completion.repeats.stop(player) }
+        else { player.stop() }
+    }
+
+    private func stopAllSounds() {
+        for channel in Array(sounds.keys) { stopSound(on: channel) }
+    }
+
     private func snapshotMenuSounds() -> [UInt64: MenuSound] {
         sounds.reduce(into: [:]) { saved, entry in
             guard entry.value.isPlaying, let url = entry.value.url,
-                  let playbackID = soundCompletions[entry.key]?.playbackID else { return }
-            saved[entry.key] = .init(url: url, playbackID: playbackID, position: entry.value.currentTime,
-                loops: entry.value.numberOfLoops, level: soundLevels[entry.key, default: 1],
+                  let completion = soundCompletions[entry.key] else { return }
+            let loops = completion.repeats.configuredRepeats
+            let repeatState = completion.repeats.checkpoint(entry.value)
+            if loops > 0 && repeatState == nil { return }
+            saved[entry.key] = .init(url: url, playbackID: completion.playbackID,
+                position: repeatState?.seconds ?? entry.value.currentTime, loops: loops,
+                remainingLoops: repeatState?.remaining, level: soundLevels[entry.key, default: 1],
                 gain: soundGains[entry.key, default: 1], pan: entry.value.pan)
         }
     }
@@ -2424,7 +2643,6 @@ struct FourthTitle: View {
     private func prepareMenuSounds(_ snapshot: [UInt64: MenuSound]) throws -> [UInt64: AVAudioPlayer] {
         try snapshot.mapValues { saved in
             let player = try AVAudioPlayer(contentsOf: saved.url)
-            player.numberOfLoops = saved.loops
             player.currentTime = saved.position
             player.volume = saved.level * saved.gain
             player.pan = saved.pan
@@ -2437,9 +2655,7 @@ struct FourthTitle: View {
                                     snapshot: [UInt64: MenuSound], runtime: FourthRuntime) throws {
         audioChanges.values.forEach { $0.cancel() }
         audioChanges.removeAll()
-        sounds.values.forEach { $0.stop() }
-        sounds.removeAll()
-        soundCompletions.removeAll()
+        stopAllSounds()
         soundLevels.removeAll()
         soundGains.removeAll()
         for (channel, player) in prepared {
@@ -2447,6 +2663,7 @@ struct FourthTitle: View {
             let completion = FourthSoundCompletion(playbackID: saved.playbackID) {
                 Task { await runtime.endedSound(id: saved.playbackID) }
             }
+            completion.repeats.configure(saved.loops, remaining: saved.remainingLoops, player: player)
             player.delegate = completion
             guard player.play() else { throw ResourceError.rejected("ipad_menu_audio_start_failed") }
             sounds[channel] = player
@@ -2466,18 +2683,31 @@ struct FourthTitle: View {
         memoryMenuSounds.removeAll()
     }
 
-    private func liveStreamSamples(from runtime: FourthRuntime) async throws -> [UInt64: FourthRuntime.StreamCheckpoint] {
+    private func liveStreamSamples(from runtime: FourthRuntime,
+                                   capturingControls: Bool = false) async throws -> [UInt64: FourthRuntime.StreamCheckpoint] {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .milliseconds(100))
         while true {
             try Task.checkCancellation()
             let expected = await runtime.activeSaveStreams()
             var samples: [UInt64: FourthRuntime.StreamCheckpoint] = [:]
+            let now = clock.now
             for (channel, identity) in expected {
-                guard let identity, soundCompletions[channel]?.playbackID == identity,
-                      let player = sounds[channel], player.isPlaying,
-                      let ticks = Int32(exactly: (player.currentTime * 1000).rounded(.down)), ticks >= 0 else { continue }
-                samples[channel] = .init(id: identity, positionMilliseconds: ticks)
+                guard let identity, let completion = soundCompletions[channel], completion.playbackID == identity,
+                      let player = sounds[channel], player.isPlaying else { continue }
+                let repeatState = capturingControls ? completion.repeats.checkpoint(player) : nil
+                if capturingControls, completion.repeats.configuredRepeats > 0, repeatState == nil { continue }
+                let seconds = repeatState?.seconds ?? player.currentTime
+                guard seconds >= 0, seconds < player.duration,
+                      let ticks = Int32(exactly: (seconds * 1000).rounded(.down)) else { continue }
+                var sample = FourthRuntime.StreamCheckpoint(id: identity, positionMilliseconds: ticks, repeatState: repeatState)
+                if capturingControls {
+                    sample.pan = audioChanges[.init(channel: channel, kind: .pan)]?.checkpoint(value: player.pan, at: now)
+                    if let volume = audioChanges[.init(channel: channel, kind: .volume)], volume.change.delay > 0 {
+                        sample.volume = volume.checkpoint(value: volume.baselineGain, at: now)
+                    }
+                }
+                samples[channel] = sample
             }
             if samples.count == expected.count, await runtime.activeSaveStreams() == expected { return samples }
             guard clock.now < deadline else { throw ResourceError.rejected("ipad_save_stream_sample_unavailable") }
@@ -2486,7 +2716,7 @@ struct FourthTitle: View {
         }
     }
 
-    private func prepareLogCheckpointAudio(_ runtime: FourthRuntime) async {
+    private func prepareCheckpointAudio(_ runtime: FourthRuntime) async {
         let changes = await runtime.takeAudioChanges()
         for (kind, controls): (ScriptMachine.SoundControlKind, [UInt64: ScriptMachine.SoundControlChange])
             in [(.volume, changes.volume), (.pan, changes.pan)] {
@@ -2517,19 +2747,23 @@ struct FourthTitle: View {
             audioChanges[key] = nil
             return
         }
-        audioChanges[key] = Task {
+        let control = AudioChange(change, baselineGain: soundLevels[channel, default: 1])
+        audioChanges[key] = control
+        let issuedAt = control.issuedAt
+        control.task = Task { [weak control] in
             let volume = kind == .volume
             let target = Float(min(256, max(volume ? 0 : -256, change.target))) / 256
             let clock = ContinuousClock()
             let delay = Int64(max(0, change.delay))
             let waitsBeforeRamp = change.savedVolumeRampTarget == nil
             do {
-                if waitsBeforeRamp && delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+                let delayEnd = issuedAt.advanced(by: .milliseconds(delay))
+                if waitsBeforeRamp && delay > 0 { try await clock.sleep(until: delayEnd) }
                 guard !Task.isCancelled, let channel = sounds.first(where: { $0.value === player })?.key else { return }
                 let initial = volume ? soundLevels[channel, default: 1] : player.pan
-                let start = clock.now
                 while !Task.isCancelled, let activeChannel = sounds.first(where: { $0.value === player })?.key {
-                    let elapsed = start.duration(to: clock.now) / .milliseconds(1) + (waitsBeforeRamp ? Double(delay) : 0)
+                    let elapsed = issuedAt.duration(to: clock.now) / .milliseconds(1)
+                    control?.began = elapsed >= Double(delay)
                     let sample = change.sample(initial: initial, target: target, elapsedMilliseconds: elapsed)
                     let value = sample.value
                     if volume {
@@ -2539,8 +2773,11 @@ struct FourthTitle: View {
                         player.pan = value
                     }
                     if sample.completed {
-                        audioChanges[AudioControl(channel: activeChannel, kind: kind)] = nil
                         await runtime.finishAudioChange(change, channel: activeChannel, kind: kind)
+                        if let control, let channel = sounds.first(where: { $0.value === player })?.key {
+                            let key = AudioControl(channel: channel, kind: kind)
+                            if audioChanges[key] === control { audioChanges[key] = nil }
+                        }
                         return
                     }
                     try await Task.sleep(for: .milliseconds(16))
@@ -2750,7 +2987,7 @@ struct FourthTitle: View {
                 try await presentStartup(initial, stage: stage, runtime: runtime)
             case .temporaryLogCheckpoint:
                 do {
-                    await prepareLogCheckpointAudio(runtime)
+                    await prepareCheckpointAudio(runtime)
                     let samples = try await liveStreamSamples(from: runtime)
                     try await runtime.captureLogCheckpoint(samples)
                     if CommandLine.arguments.contains("--ipad-log-jump-check") { print("ipad_log_checkpoint_captured=1") }
@@ -2760,6 +2997,26 @@ struct FourthTitle: View {
                     try await runtime.rejectLogCheckpoint(error)
                     if CommandLine.arguments.contains("--ipad-log-jump-check") { print("ipad_log_checkpoint_capture_issue=\(error)") }
                 }
+            case .primarySave(let kind, let snapshot):
+                let thumbnail: Data
+                let samples: [UInt64: FourthRuntime.StreamCheckpoint]
+                do {
+                    if let snapshot {
+                        thumbnail = try await primarySaveThumbnail(snapshot)
+                    } else {
+                        thumbnail = Data()
+                    }
+                    await prepareCheckpointAudio(runtime)
+                    samples = try await liveStreamSamples(from: runtime, capturingControls: true)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try await runtime.rejectPrimarySave(error)
+                    reportPrimarySaveIssue(String(describing: error), kind: kind)
+                    continue
+                }
+                let saveIssue = try await runtime.completePrimarySave(samples, thumbnail: thumbnail)
+                reportPrimarySaveIssue(saveIssue, kind: kind)
             case .capture(let snapshot):
                 let renderer = ImageRenderer(content: gameCanvas(snapshot, scale: 1)
                     .frame(width: 1280, height: 720).background(.black))
@@ -2778,8 +3035,7 @@ struct FourthTitle: View {
                 frame = result
                 if result.titleReady && titleMenuSounds == nil { titleMenuSounds = snapshotMenuSounds() }
                 for channel in Set(sounds.keys).subtracting(result.activeSoundChannels) {
-                    sounds.removeValue(forKey: channel)?.stop()
-                    soundCompletions.removeValue(forKey: channel)
+                    stopSound(on: channel)
                     soundLevels.removeValue(forKey: channel)
                     soundGains.removeValue(forKey: channel)
                     for kind: ScriptMachine.SoundControlKind in [.volume, .pan] {
@@ -3433,22 +3689,22 @@ struct FourthTitle: View {
                 if CommandLine.arguments.contains("--ipad-title-return-check") {
                     print("ipad_title_return_audio_restored=\(snapshot.count)")
                 }
-            case .restored(let count):
+            case .restored(let count, let inPlace):
                 logVoicePlayer?.stop()
                 logVoicePlayer = nil
                 logVoiceCompletion = nil
                 audioChanges.values.forEach { $0.cancel() }
                 audioChanges.removeAll()
-                sounds.values.forEach { $0.stop() }
-                sounds.removeAll()
-                soundCompletions.removeAll()
+                stopAllSounds()
                 soundLevels.removeAll()
                 soundGains.removeAll()
-                if CommandLine.arguments.contains("--ipad-save-resume-check") {
+                if inPlace {
+                    print("ipad_primary_restore_audio_scheduled=\(count)")
+                } else if CommandLine.arguments.contains("--ipad-save-resume-check") {
                     windowSaveCheckStep = 3
                     print("ipad_save_resume_audio_scheduled=\(count)")
                 }
-                if CommandLine.arguments.contains("--ipad-log-jump-check") {
+                if !inPlace, CommandLine.arguments.contains("--ipad-log-jump-check") {
                     print("ipad_dialogue_log_jump_audio_scheduled=\(count)")
                 }
             case .logVoice(let url, let gain, let id):
@@ -3499,7 +3755,6 @@ struct FourthTitle: View {
             case .sound(let url, let channel, let repeats, let seek, let volume, let playbackID):
                 try activatePlaybackAudioSession()
                 let player = try AVAudioPlayer(contentsOf: url)
-                player.numberOfLoops = repeats
                 let gains = try await runtime.currentSoundCategoryGains()
                 let level = Float(min(256, max(0, volume ?? 256))) / 256
                 let gain = Float(gains[channel] ?? 256) / 256
@@ -3516,9 +3771,10 @@ struct FourthTitle: View {
                 let completion = FourthSoundCompletion(playbackID: playbackID) {
                     Task { await runtime.endedSound(id: playbackID) }
                 }
+                completion.repeats.configure(Int32(repeats), player: player)
                 player.delegate = completion
                 guard player.play() else { throw ResourceError.rejected("ipad_sound_start_failed") }
-                sounds[channel]?.stop()
+                stopSound(on: channel)
                 for kind: ScriptMachine.SoundControlKind in [.volume, .pan] {
                     audioChanges.removeValue(forKey: AudioControl(channel: channel, kind: kind))?.cancel()
                 }

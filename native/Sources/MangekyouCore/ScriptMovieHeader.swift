@@ -1,6 +1,63 @@
 import Foundation
 
 public enum ScriptMovieHeader {
+    package static let standaloneVideoByteLimit = 64 * 1024 * 1024
+
+    /// PCM sample boundary from a single, complete Vorbis logical stream.
+    /// The final Ogg granule is retained in samples, avoiding rounded duration text.
+    package struct VorbisFrameExtent: Sendable, Equatable {
+        package let frames: Int64
+        package let sampleRate: Int32
+        package var seconds: Double { Double(frames) / Double(sampleRate) }
+    }
+
+    package static func vorbisFrameExtent(_ data: Data) throws -> VorbisFrameExtent {
+        let failure = ResourceError.rejected("vorbis_sample_extent_outside_profile")
+        guard data.count <= 16 * 1024 * 1024 else { throw failure }
+        let identification = try packetOffset(data, identification: Data([1]) + Data("vorbis".utf8),
+                                              minimumPacket: 30, failure: "ogg_vorbis_identification_missing")
+        guard identification + 30 <= data.endIndex else { throw failure }
+        return try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            let rate = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: identification + 12, as: UInt32.self))
+            guard UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: identification + 7, as: UInt32.self)) == 0,
+                  bytes[identification + 11] > 0, bytes[identification + 29] & 1 == 1,
+                  (8_000...192_000).contains(rate) else { throw failure }
+            var offset = 0, pages = 0
+            var serial: UInt32?, previousGranule: UInt64 = 0
+            var continued = false, ended = false
+            while offset < bytes.count {
+                guard !ended, pages < 65_536, bytes.count - offset >= 27,
+                      bytes[offset..<(offset + 4)].elementsEqual([79, 103, 103, 83]), bytes[offset + 4] == 0 else { throw failure }
+                let flags = bytes[offset + 5]
+                let pageSerial = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 14, as: UInt32.self))
+                let sequence = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 18, as: UInt32.self))
+                let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 6, as: UInt64.self))
+                let count = Int(bytes[offset + 26]), table = offset + 27
+                guard flags & ~UInt8(7) == 0, sequence == UInt32(pages), count > 0,
+                      count <= bytes.count - table, (flags & 1 != 0) == continued,
+                      pages == 0 ? flags & 2 != 0 : flags & 2 == 0 else { throw failure }
+                if let serial { guard serial == pageSerial else { throw failure } } else { serial = pageSerial }
+                let body = table + count
+                let length = bytes[table..<body].reduce(0) { $0 + Int($1) }
+                guard length <= bytes.count - body else { throw failure }
+                continued = bytes[body - 1] == 255
+                if granule != UInt64.max {
+                    guard granule >= previousGranule else { throw failure }
+                    previousGranule = granule
+                }
+                ended = flags & 4 != 0
+                if ended {
+                    guard !continued, granule != UInt64.max, granule > 0,
+                          granule <= UInt64(rate) * 600 else { throw failure }
+                }
+                offset = body + length
+                pages += 1
+            }
+            guard ended, let frames = Int64(exactly: previousGranule) else { throw failure }
+            return VorbisFrameExtent(frames: frames, sampleRate: Int32(rate))
+        }
+    }
+
     static func validateVorbis(_ data: Data) throws {
         _ = try packetOffset(data, identification: Data([0x01]) + Data("vorbis".utf8), minimumPacket: 30,
                      failure: "ogg_vorbis_identification_missing")
