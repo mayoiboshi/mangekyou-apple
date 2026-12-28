@@ -2,9 +2,8 @@ import Foundation
 
 extension ScriptMachine {
     static func isStartupBackupSite(_ location: ScriptLocation, line: Int) -> Bool {
-        location.sourceFile == "data7.pack/script/exceptionbackup/main.s" &&
-            location.sourceSHA256 == "49ed941ece01f3c525dcefa8d99a79d7c5b9e2c9b6f9b9c2248afd820ce99929" &&
-            location.lineNumber == line
+        location.lineNumber == line &&
+            startupBackupSources[location.sourceFile]?.contains(location.sourceSHA256) == true
     }
 
     static func isStartupCleanupSite(_ location: ScriptLocation, line: Int) -> Bool {
@@ -70,16 +69,23 @@ extension ScriptMachine {
     }
 
     static func isTitleQuitRequest(_ location: ScriptLocation) -> Bool {
-        location.sourceFile == "data8.pack/script/title/main.s" && location.lineNumber == 81 &&
-            location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
+        switch (location.sourceFile, location.lineNumber) {
+        case ("data8.pack/script/title/main.s", 81):
+            return location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
+        case ("data7.pack/script/title/main.s", 96):
+            return location.sourceSHA256 == "90b4c2a8ab7a4c63c2579ebd779771655d85b7ff5b49f81b8d5813c64f8eaee3"
+        default:
+            return false
+        }
     }
 
     static func isTitleQuitCompletion(_ location: ScriptLocation) -> Bool {
-        location.sourceFile == "data8.pack/script/sequence/onquit.s" && location.lineNumber == 23 &&
+        (location.sourceFile == "data8.pack/script/sequence/onquit.s" ||
+         location.sourceFile == "data7.pack/script/sequence/onquit.s") && location.lineNumber == 23 &&
             location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98"
     }
 
-    package var isWaitingForStartupBackupConfirmation: Bool {
+    public var isWaitingForStartupBackupConfirmation: Bool {
         guard isWaitingForLoadConfirmation, storage.linkedPrimaryPlayMode == nil else { return false }
         return storage.frames.contains { frame in
             guard let caller = frame.returnProgram, let next = frame.returnIndex,
@@ -319,5 +325,19 @@ extension ScriptMachine {
         guard researchWindowAutoUnavailableReason == nil,
               case .object(let handle) = try? storage.readIndexed("SysButton", 2) else { return nil }
         return handle
+    }
+}
+
+extension ScriptMachine {
+    package var atSoundMenu: Bool {
+        guard phase == .waitingForEvent, let site = playbackStatus.currentLocation else { return false }
+        return site.sourceSHA256 == "5ebcf8c924b57b75e92fdf74095812778a54d5f12f8e98f1156effded947f2aa" &&
+            site.lineNumber == 15 && stopCallbackFrameDepth == nil
+    }
+
+    package mutating func dispatchSoundCancelKey() throws {
+        guard atSoundMenu else { throw ResourceError.rejected("sound_cancel_outside_menu") }
+        try dispatchStopCallback()
+        pendingLoadEscape = true
     }
 }

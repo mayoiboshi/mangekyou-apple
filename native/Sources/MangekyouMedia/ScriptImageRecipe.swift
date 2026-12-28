@@ -177,6 +177,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         var sampledNestedMotionTick: Int32?
         var sampledTranslation: (x: Double, y: Double)?
         var sampledTranslationZ: Double?
+        package var sampledRotationZ: Double?
+        var auditedClickRotation = false
+        var rotationUnsupported = false
         var sampledMaskScale: SIMD2<Double>?
         var translationUnsupported = false
         var sampledOpacity: UInt8?
@@ -449,8 +452,15 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func choiceButtonPayload(_ data: Data, hovered: Bool) throws -> Data {
+        try choiceButtonPayload(data, textureSlot: hovered ? 1 : 0)
+    }
+
+    public func choiceButtonPayload(_ data: Data, textureSlot: Int32) throws -> Data {
+        guard textureSlot == 0 || textureSlot == 1 else {
+            throw ResourceError.rejected("choice_button_texture_slot_unmapped")
+        }
         let members = entriesByContainer[ImageMemberRecipe.digest(data)] ?? []
-        let name = hovered ? "選択肢_on.png" : "選択肢_off.png"
+        let name = textureSlot == 1 ? "選択肢_on.png" : "選択肢_off.png"
         let matches = members.filter { $0.name == name && $0.format == "PNG" }
         guard matches.count == 1, let member = matches.first else {
             throw ResourceError.rejected("choice_button_raster_recipe_missing")
@@ -632,7 +642,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     /// Restricted storage-clock candidate for the native per-layer time routine.
-    /// Only literal mode 0 and mode 1 with zero variable lookups are admitted.
+    /// Supports mode 0, literal mode 1, and a held mode 8 sound cue.
     public func advanceSavedLayerClockCandidate(_ container: ScriptLocation, selectedMember: Int32,
                                                  layerTimes: [Int32], auxiliary: [Int32], delta: Float)
         -> (times: [Int32], auxiliary: [Int32])? {
@@ -668,9 +678,15 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             let active = layer.lastIndex(where: { Float($0.time) <= next }) ?? 0
             guard layer.indices.contains(active) else { return nil }
             let activeControl = layer[active].time_control_inputs ?? []
-            if activeControl == [0, 0, 0, 0] {
-                let crossed = layer.enumerated().filter { $0.offset > active && Float($0.element.time) <= next }
-                guard crossed.allSatisfy({ $0.element.time_control_inputs == [0, 0, 0, 0] }) else { return nil }
+            // Fifth-title 0x59ee58 calls the sound routine for mode 8 only
+            // when the selected action or key changes. A held cue does not
+            // alter either stored clock. This clock API does not dispatch cues.
+            let heldSoundCue = activeControl.first == 8 &&
+                active == (layer.lastIndex(where: { Float($0.time) <= current }) ?? 0)
+            // 0x59efed reads only the control byte at +0xd0. For mode zero
+            // it stores the selected key and goes directly to the next layer.
+            // Unused parameters (e.g. K07's +0xd4 = 1) do not cause a jump.
+            if activeControl.first == 0 || heldSoundCue {
                 times[index] = min(next, endTime)
                 continue
             }

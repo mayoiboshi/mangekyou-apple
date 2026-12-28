@@ -10,8 +10,17 @@ public enum ResourceError: Error, CustomStringConvertible, Sendable {
     case rejected(String)
     case system(String, Int32)
     case unboundScalarNameSHA256(String)
+    case unboundIndexedNameSHA256(String, Int32)
     case missingLocalResource(relativePath: String, expectedSHA256: String?)
     case localResourceDigestMismatch(relativePath: String, expectedSHA256: String)
+
+    public var unboundNameLookup: (nameSHA256: String, kind: String, index: Int32?)? {
+        switch self {
+        case .unboundScalarNameSHA256(let digest): return (digest, "scalar", nil)
+        case .unboundIndexedNameSHA256(let digest, let index): return (digest, "indexed", index)
+        default: return nil
+        }
+    }
 
     public var localResourceRecovery: (relativePath: String, expectedSHA256: String?)? {
         switch self {
@@ -25,7 +34,8 @@ public enum ResourceError: Error, CustomStringConvertible, Sendable {
         switch self {
         case .rejected(let reason): return reason
         case .system(let operation, let code): return "\(operation): errno \(code)"
-        case .unboundScalarNameSHA256: return "undefined_or_unbound_scalar"
+        case .unboundScalarNameSHA256, .unboundIndexedNameSHA256:
+            return "undefined_or_unbound_scalar"
         case .missingLocalResource(let path, let sha256):
             return "缺少资源 \(path)" + (sha256.map { "\nSHA-256 \($0)" } ?? "")
         case .localResourceDigestMismatch(let path, let sha256):

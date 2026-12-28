@@ -92,6 +92,7 @@ extension ScriptMachine {
         }
         let logical = try activeRepository.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
         let (reference, data) = try activeRepository.readResource(logical)
+        step.researchResourceLogicalPath = logical
         let resourceLocation = ScriptLocation(sourceFile: reference.sourceFile,sourceSHA256: reference.sourceSHA256,
             byteOffset: 0,byteLength: data.count,rangeSHA256: data.sha256Hex,lineNumber: 1)
         step.resourceLocation = resourceLocation
@@ -163,14 +164,29 @@ extension ScriptMachine {
                     throw ResourceError.rejected("theora_image_header_dimensions_mismatch")
                 }
             }
+            let wasTheora = image.isTheoraResource
             image.isTheoraResource = theoraDimensions != nil
             image.standaloneVideoDuration = theoraDimensions != nil && path.lowercased().hasSuffix(".ogv")
-                ? try? ScriptMovieHeader.standaloneTheoraDuration(data) : nil
+                ? try? ScriptMovieHeader.standaloneTheoraDuration(data,
+                    allowsVorbis: saveWriteHeaderVersion == 11) : nil
+            if image.isTheoraResource || wasTheora {
+                image.hasIndependentActionClock = saveWriteHeaderVersion == 11 &&
+                    image.canUseStandaloneVideoClock &&
+                    image.researchVideoProfile(in: researchVideoSaveProfiles) == nil
+            }
             image.resourceLoadLocation = record.location
             image.boundImages.removeAll()
             image.boundImageNames.removeAll()
             // A decoded standalone image has no ABMP extended data table.
+            let wasMotionContainer = image.hasExtendedContainerMetadata
             image.hasExtendedContainerMetadata = data.starts(with: Data("abmp12".utf8))
+            if image.hasExtendedContainerMetadata && !wasMotionContainer {
+                // The native motion manager initializes +0x440 to 1.0
+                // (0x59dd5e). A static image's zero speed must not freeze the
+                // newly loaded motion. The host wave multiplier remains separate.
+                image.animationSpeed = nil
+                image.hasIndependentActionClock = false
+            }
             image.width = motionOnly ? nil : width
             image.height = motionOnly ? nil : height
             image.memberCount = memberCount
@@ -199,6 +215,7 @@ extension ScriptMachine {
                 image.layerClockRemainder = 0
             }
             step.storage.images[handle] = image
+            if k07ChromaAuditHandle == handle { recordK07ChromaBoundary("image_load", image: image) }
             step.action = "image_load_candidate"
         }
         return

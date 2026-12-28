@@ -328,9 +328,14 @@ extension ScriptMachine {
                 return integer
             }
             // 0x6b9622 evaluates slot eleven. An omitted slot evaluates to zero.
-            step.storage.cameraPlacementRequest = .init(position: Array(values[0..<3]),
+            let request = ScriptStorage.CameraPlacementRequest(position: Array(values[0..<3]),
                 scale: Array(values[3..<6]),rotation: Array(values[6..<9]),
                 duration: values[9],loop: values.count == 11 ? values[10] : 0)
+            step.storage.v11Camera.place(request, mode: step.storage.cameraMotion?.mode ?? 1,
+                                      strength: step.storage.cameraMotion?.strength ?? 100,
+                                      at: step.storage.visualTicks)
+            step.storage.recordResearchCameraRequest("p", location: record.location,
+                step: executedSteps + 1, evaluatedOperands: values)
             step.action = "camera_placement_request_candidate"
             return
         }
@@ -538,7 +543,9 @@ extension ScriptMachine {
             let request = ScriptStorage.GeneratorRequest(index: index,
                 arguments: arguments, persistent: persistent, currentTime: currentTime)
             if camera {
-                step.storage.cameraGeneratorRequests[index] = request
+                step.storage.v11Camera.setGenerator(request, at: step.storage.visualTicks)
+                step.storage.recordResearchCameraRequest("g", location: record.location,
+                    step: executedSteps + 1, evaluatedOperands: values)
                 step.action = "camera_generator_request_candidate"
             } else {
                 step.storage.images[handle]?.generatorRequests[index] = request

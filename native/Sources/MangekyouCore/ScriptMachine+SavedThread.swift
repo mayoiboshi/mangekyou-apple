@@ -67,10 +67,12 @@ extension ScriptMachine {
                               checkpointScope: CheckpointScope? = nil,
                               slotHeaderVersion: Int32 = 10) throws -> [UInt64] {
         guard let name else { return [] }
-        if let checkpointScope, asciiLower(name) == checkpointScope.rawValue {
+        let loweredName = asciiLower(name)
+        if let checkpointScope,
+           loweredName == checkpointScope.rawValue ||
+            (slotHeaderVersion == 11 && loweredName == "0_\(checkpointScope.rawValue),0") {
             return [checkpointScope.handle]
         }
-        let loweredName = asciiLower(name)
         // V11 routine scopes use the observed self-reference spelling from
         // SaveVariableArrays. Resolve only an exact, unique object identity;
         // frame restoration remains an inferred candidate until method use is checked.
@@ -146,7 +148,8 @@ extension ScriptMachine {
 
     /// Serialize the thread of a timed wait with resolved call sites. Other engine state
     /// belongs to subsequent sections of the save stream.
-    package func encodeTimedWaitThread(scriptPath requestedPath: String? = nil, readerOpaqueFields: Data, allowsIndexedLocals: Bool = false) throws -> Data {
+    package func encodeTimedWaitThread(scriptPath requestedPath: String? = nil, readerOpaqueFields: Data,
+                                      allowsIndexedLocals: Bool = false, slotHeaderVersion: Int32 = 10) throws -> Data {
         guard let wait = liveSaveWait else {
             throw ResourceError.rejected("save_thread_live_wait_outside_profile")
         }
@@ -214,7 +217,7 @@ extension ScriptMachine {
         let fields = try program.savedReaderFields(commandIndex: wait.commandIndex, anchor: anchor,
                                                    afterWaitCommand: wait.mode == 0 ? nil : wait.command)
         let replacements = try storage.replacementOrder.map { key -> (String, String, Int32) in
-            guard let rule = storage.replacementRules[key], rule.key.hasPrefix("^") else {
+            guard let rule = storage.replacementRules[key], rule.key.hasPrefix("^") || slotHeaderVersion == 11 else {
                 throw ResourceError.rejected("saved_reader_replacement_outside_profile")
             }
             return (rule.key, rule.value, 0)
@@ -360,7 +363,7 @@ extension ScriptMachine {
     /// Verify return cursors and active controls against the live, pinned
     /// execution frames before combining with donor state. This is a local
     /// structural check, not a claim about original-engine save equivalence.
-    package func validateTimedWaitReturnCursors(_ thread: Data) throws {
+    package func validateTimedWaitReturnCursors(_ thread: Data, slotHeaderVersion: Int32 = 10) throws {
         guard var pinned = repositoryForPreparation else { throw ResourceError.rejected("save_thread_catalog_required") }
         let cursor = try SaveReaderCursor(threadState: thread)
         guard cursor.routines.count == storage.frames.count else {
@@ -376,7 +379,8 @@ extension ScriptMachine {
                 throw ResourceError.rejected("save_thread_roundtrip_return_missing: frame=\(index)")
             }
             let (_, resolved, source, anchor, _, _) = try SaveReaderCursor.routineReturnPosition(
-                block, in: thread, repository: &pinned, emptyLineText: emptyPrefix)
+                block, in: thread, repository: &pinned, emptyLineText: emptyPrefix,
+                slotHeaderVersion: slotHeaderVersion)
             guard let resolved else {
                 throw ResourceError.rejected("save_thread_roundtrip_return_unresolved: frame=\(index)")
             }
@@ -426,13 +430,15 @@ extension ScriptMachine {
             let allBlocks = cursor.routines[index].controlBlocks
             let blocks = index == 0 ? allBlocks : Array(allBlocks.dropFirst())
             try Self.stageSavedFrameControls(program: caller.program, index: caller.index, anchor: caller.anchor,
-                blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: index)
+                blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: index,
+                slotHeaderVersion: slotHeaderVersion)
             guard staged.frames[index].controls == storage.frames[index].controls,
                   staged.frames[index].ifConditions == storage.frames[index].ifConditions else {
                 throw ResourceError.rejected("save_thread_roundtrip_controls_mismatch: frame=\(index)")
             }
         }
-        let active = try cursor.resolveResumeInstruction(in: thread, repository: &pinned)
+        let active = try cursor.resolveResumeInstruction(in: thread, repository: &pinned,
+                                                         slotHeaderVersion: slotHeaderVersion)
         let activePosition = try Self.mapSavedPosition((active.program, active.index, active.location), to: program)
         if let request = primarySaveRequest, activePosition.index != request.resumeIndex {
             throw ResourceError.rejected("primary_save_resume_instruction_mismatch: request=\(request.resumeIndex) actual=\(activePosition.index) wait=\(macExceptionBackupLiveWaitOverride?.commandIndex ?? -1)")
@@ -440,7 +446,8 @@ extension ScriptMachine {
         let last = storage.frames.count - 1
         let blocks = last == 0 ? cursor.routines[last].controlBlocks : Array(cursor.routines[last].controlBlocks.dropFirst())
         try Self.stageSavedFrameControls(program: program, index: activePosition.index, anchor: active.location,
-            blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: last)
+            blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: last,
+            slotHeaderVersion: slotHeaderVersion)
         guard staged.frames[last].controls == storage.frames[last].controls,
               staged.frames[last].ifConditions == storage.frames[last].ifConditions else {
             throw ResourceError.rejected("save_thread_roundtrip_controls_mismatch: frame=\(last)")

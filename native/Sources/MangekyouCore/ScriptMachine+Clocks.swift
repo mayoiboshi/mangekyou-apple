@@ -98,12 +98,12 @@ extension ScriptMachine {
         }) else { throw ResourceError.rejected("draw_frame_active_audio_unsupported") }
         guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else { throw ResourceError.rejected("draw_frame_active_movie_unsupported") }
         if (storage.engineField98 ?? 0) > 0 {
-            // 0x6ac25d...0x6ac270 clears +0x98 and zeroes the base
-            // elapsed value before the pending-time field is applied.
+            // Research candidate only: current Rizin analysis cannot bind
+            // 0x006ac25d to a function, and direct decoding there is unanchored.
             storage.engineField98 = 0
             researchDrawZeroClockFrames += 1
-            // The skip-mode flag is sampled earlier in the same native update,
-            // even when this later zero-clock branch suppresses elapsed time.
+            // The research model samples this separate skip-mode candidate
+            // before applying the zero-clock candidate below.
             if allowResearchSkipFrameCandidate {
                 storage.researchSystemSkip = (3...5).contains(storage.systemPlayMode)
                 researchSkipFrameSamples += 1
@@ -156,8 +156,8 @@ extension ScriptMachine {
             throw ResourceError.rejected("zero_clock_active_audio_unsupported")
         }
         guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else { throw ResourceError.rejected("zero_clock_active_movie_unsupported") }
-        // 0x6ac25d...0x6ac270 clears +0x98 and zeroes the base elapsed
-        // amount; the separate mode flag is sampled earlier in this update.
+        // Research candidate only: no trusted function boundary or original
+        // execution evidence currently establishes the +0x98 reset semantics.
         storage.engineField98 = 0
         researchWaitZeroClockFrames += 1
         if allowResearchSkipFrameCandidate {
@@ -191,10 +191,20 @@ extension ScriptMachine {
         return total
     }
 
-    public mutating func advancePlacementClock(ticks: Int32) throws {
+    public mutating func advancePlacementClock(ticks: Int32, clockOwner: String = #function,
+                                               clockFile: String = #fileID, clockLine: Int = #line) throws {
         guard ticks >= 0 else { throw ResourceError.rejected("negative_placement_ticks") }
         if ticks > 0, allowResearchSkipFrameCandidate, (storage.engineField98 ?? 0) > 0 {
             // This generic host path has not modelled the native zero branch.
+            if !storage.researchZeroClockHistoryUncertain {
+                recordDrawSchedulerAudit("placement_unmodeled_zero", location: playbackStatus.currentLocation,
+                    owner: clockOwner, details: ["file": clockFile, "line": clockLine, "hostTicks": ticks])
+                researchZeroClockUncertainLocation = playbackStatus.currentLocation
+                researchZeroClockUncertainStep = executedSteps
+                researchZeroClockUncertainEngineField98 = storage.engineField98
+                researchZeroClockUncertainPlayMode = storage.systemPlayMode
+                researchZeroClockUncertainHostTicks = ticks
+            }
             storage.researchZeroClockHistoryUncertain = true
         }
         if allowResearchSkipFrameCandidate, ticks > 0, storage.linkedPrimaryPlayMode == nil {
@@ -257,8 +267,9 @@ extension ScriptMachine {
             }
             let nativeVideoDuration = image.canUseStandaloneVideoClock &&
                 image.researchVideoProfile(in: researchVideoSaveProfiles) == nil ? image.standaloneVideoDuration : nil
-            // ps writes manager +0x440. The normal layer update reads +0x43c,
-            // which receives the animation speed independently of ps.
+            // The fifth-title layer update reads +0x440, populated from the
+            // image's animation speed. Its ps setter writes the wave input
+            // multiplier at +0x464 instead.
             guard (0...3_000).contains(image.animationSpeed ?? 100),
                   image.hasIndependentActionClock || (image.playbackSpeed ?? 100) == 100,
                   let resource = image.resource, let action = image.selectedMember,
@@ -483,7 +494,24 @@ extension ScriptMachine {
             timedStopRequest == nil && !isWaitingForStoryChoice
     }
 
+    package var dialogueVoiceWaitChannel: Int32? {
+        guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              let callback = researchStopCallbackLocation else { return nil }
+        switch (callback.sourceFile, callback.sourceSHA256, callback.lineNumber) {
+        case ("data7.pack/avg/imoscripter_custom.s", "39791f66bf8989dce3216271a249a588fb2037215d6d1df626625097353c985a", 409),
+             ("data7.pack/avg2/imoscripter_custom.s", "dcc0eeafe437bde8b7973b2ae3230b268fc3ce02b34d3efdbe5464fd79440e25", 414):
+            return (try? storage.read("#VoicePlaySoundChannel"))?.integer
+        default: return nil
+        }
+    }
+
+    var canResumeAutoVoiceWait: Bool {
+        guard isDialogueAutoActive, let index = dialogueVoiceWaitChannel,
+              (0..<32).contains(index) else { return false }
+        return !activeSoundChannels.contains { Self.streamSaveChannelIndex($0) == index }
+    }
+
     public var dialoguePlaybackClockActive: Bool {
-        isResearchMessageAutoWait && (2...5).contains(researchMessageWaitPlayMode)
+        (isResearchMessageAutoWait && (2...5).contains(researchMessageWaitPlayMode)) || canResumeAutoVoiceWait
     }
 }

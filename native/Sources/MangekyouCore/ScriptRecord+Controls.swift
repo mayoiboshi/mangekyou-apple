@@ -253,6 +253,17 @@ extension ScriptRecord {
                 candidate.soundChannels[stream]?.volumeDelay = timing[1]
                 candidate.soundChannels[stream]?.savedVolumeRampTarget = nil
                 if let previous, !previous.playing, previous.resource != nil,
+                   timing[0] > 0, (0...ScriptMachine.maximumNativeStreamVolume).contains(integer) {
+                    // A stopped stream has no advancing host envelope. Preserve
+                    // only a known stable baseline for the first timed setter.
+                    let stable = previous.volumeControlToken == nil &&
+                        (previous.volumeDuration ?? 0) == 0 && (previous.volumeDelay ?? 0) == 0
+                    let baseline = previous.stoppedStreamVolumeBaseline ?? (stable ? previous.volume ?? 256 : nil)
+                    candidate.soundChannels[stream]?.stoppedStreamVolumeBaseline = baseline.flatMap {
+                        (0...ScriptMachine.maximumNativeStreamVolume).contains($0) ? $0 : nil
+                    }
+                    candidate.soundChannels[stream]?.stoppedStreamVolumeDelayFrames = nil
+                } else if let previous, !previous.playing, previous.resource != nil,
                    timing[0] == 0, timing[1] > 0, (0...256).contains(integer),
                    let frames = Int32(exactly: Double(timing[1]) * 44.1) {
                     let stable = previous.volumeControlToken == nil &&

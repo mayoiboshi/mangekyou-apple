@@ -95,6 +95,7 @@ extension ScriptMachine {
             } else if case .binary("=", _, .name(let name)) = expression {
                 directName = asciiLower(name); directIndexed = nil
             } else { directName = nil; directIndexed = nil }
+            var observedImage: (text: String, handle: UInt64)?
             var observedSound: (index: Int32, handle: UInt64)?
             // Capturing a copy permits a single atomic command commit; not original-engine error behavior.
             evaluated = try expression.evaluate(read: { name in
@@ -106,6 +107,10 @@ extension ScriptMachine {
                 return value
             }, write: { name, value in
                 try candidate.write(name, value)
+                if let observedImage, value == .object(observedImage.handle) {
+                    try candidate.recordAliasReference(target: name, index: 0, text: observedImage.text,
+                                                       handle: observedImage.handle)
+                }
                 if let observedSound, value == .object(observedSound.handle) {
                     try candidate.recordSoundAliasReference(target: name, index: 0,
                         soundIndex: observedSound.index, handle: observedSound.handle)
@@ -113,6 +118,12 @@ extension ScriptMachine {
             }, readIndexed: { name, index in
                 let value = try candidate.readIndexed(name, index)
                 if asciiLower(name) == directIndexed, case .object(let handle) = value {
+                    if directIndexed == "imo_image", candidate.images[handle] != nil,
+                       candidate.frames.last?.locals[Data("imo_image".utf8)] == nil,
+                       candidate.global[Data("imo_image".utf8)] != nil,
+                       !candidate.globalObjectAliases.contains(Data("imo_image".utf8)) {
+                        observedImage = ("imo_image[\(index)]", handle)
+                    }
                     if directIndexed == "snd" { observedSound = (index, handle) }
                     else if let soundIndex = candidate.recordedSoundAliasIndex(source: name, index: index, handle: handle) {
                         observedSound = (soundIndex, handle)

@@ -9,7 +9,23 @@ extension ScriptMachine {
             var requested = ""
             if !record.fields.isEmpty, !(try record.field(0)).isEmpty { requested = try step.callLabel() }
             // Fifth-game 0x6dbacb uses the default file when the operand is empty.
-            try step.storage.reloadReadOnlySystemBank(named: requested.isEmpty ? "SystemData.dat" : requested)
+            let name = requested.isEmpty ? "SystemData.dat" : requested
+            if saveWriteHeaderVersion == 11, let target = systemDataSaveTarget {
+                guard Data(asciiLower(name).utf8) == Data(asciiLower(target.name).utf8),
+                      let directory = saveDirectory, let expected = target.sha256 else {
+                    throw ResourceError.rejected("system_data_source_not_pinned")
+                }
+                let committed = try SaveTransaction.withRecoveredDirectory(directory) { _ in
+                    let bytes = try directory.read(target.name, limit: SaveEnvelope.maxFileBytes)
+                    guard bytes.sha256Hex == expected else {
+                        throw ResourceError.rejected("system_data_changed_since_session_load")
+                    }
+                    return try SaveSystemData(data: bytes, headerTemplate: target.headerTemplate)
+                }
+                step.storage.readOnlySystemBank = .init(filename: target.name, bindings: try committed.scalarBindings(),
+                    fileLog: committed.fileLog.values, labelLog: committed.labelLog.values)
+            }
+            try step.storage.reloadReadOnlySystemBank(named: name)
             try step.storage.resultInteger(1)
             step.action = "system_data_pinned_reload"
             return
@@ -47,8 +63,15 @@ extension ScriptMachine {
                 saveResumeBoundary = nil
             }
             if usesMemory {
-                guard memoryCheckpoints[key] == nil else {
-                    throw ResourceError.rejected("memory_checkpoint_restore_unsupported")
+                if let snapshot = memoryCheckpoints[key] {
+                    guard snapshot.failedPublication, allowPrimarySave, step.storage.linkedPrimaryPlayMode == nil else {
+                        throw ResourceError.rejected("memory_checkpoint_restore_unsupported")
+                    }
+                    // A verified save that failed to publish has no stream to adopt.
+                    step.storage.clearResultBindings()
+                    try step.storage.resultInteger(0)
+                    step.action = "memory_checkpoint_restore_publication_failed"
+                    return
                 }
                 if let index = step.storage.serializedMemoryCheckpointIndex(named: name) {
                     memoryStream = step.storage.serializedMemoryCheckpoints[index].stream

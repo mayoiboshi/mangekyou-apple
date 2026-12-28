@@ -46,13 +46,14 @@ extension ScriptMachine {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
         let albumPointerCycle =
-            record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s" &&
+            (record.location.sourceFile == "data7.pack/script/albummode/viewfunction.s" ||
+             record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s") &&
             record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
             record.location.lineNumber == 299
         if !isLinkedLogTask && !albumPointerCycle { try record.arity(2) }
         let keys = try record.fields.indices.map { try record.field($0) }
         let standardKeys = keys == ["$10002", "$1001B"]
-        let albumKeys = albumPointerCycle && pointerPosition != nil &&
+        let albumKeys = albumPointerCycle && (pointerPosition != nil || pendingAlbumViewerKey != nil) &&
             keys == ["$10002", "$1001B", "$400F0", "$400F1"]
         let logKeys = isLinkedLogTask && keys == ["$10002", "$1001B", "$10009"]
         let logWheel = isLinkedLogTask && keys == ["$400F0", "$400F1"]
@@ -60,8 +61,8 @@ extension ScriptMachine {
             "$30026", "$30028", "$30021", "$30022", "$2000D"]
         guard entryScope == [ScriptStorage.inputHandle],
               stopCallbackFrameDepth != nil,
-              (pointerPosition != nil || pendingLoadEscape || pendingDialogueLogNavigation != nil ||
-               pendingDialogueLogWheel != nil || syntheticBarCallbackActive),
+              (pointerPosition != nil || pendingLoadEscape || pendingAlbumViewerKey != nil ||
+               pendingDialogueLogNavigation != nil || pendingDialogueLogWheel != nil || barInputCallbackActive),
               !pendingClick, standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
             throw ResourceError.rejected("input_key_range_outside_pointer_profile")
         }
@@ -69,7 +70,11 @@ extension ScriptMachine {
         // clears results at 0x6ca12c and writes only matching keys.
         step.storage.clearResultBindings()
         let escape = pendingLoadEscape && (standardKeys || logKeys)
-        if logNavigation, let navigation = pendingDialogueLogNavigation {
+        if albumKeys, let key = pendingAlbumViewerKey {
+            try step.storage.resultInteger(key)
+            pendingAlbumViewerKey = nil
+            step.action = "input_album_viewer_key_candidate"
+        } else if logNavigation, let navigation = pendingDialogueLogNavigation {
             try step.storage.resultInteger(navigation.keyCode)
             pendingDialogueLogNavigation = nil
             step.action = "input_dialogue_log_navigation_candidate"
@@ -114,7 +119,7 @@ extension ScriptMachine {
         guard entryScope == [ScriptStorage.inputHandle], stopCallbackFrameDepth != nil else {
             throw ResourceError.rejected("input_scope_required")
         }
-        if inspectUnrenderedBars, pointerPosition != nil, !syntheticBarCallbackActive,
+        if inspectUnrenderedBars, pointerPosition != nil, !barInputCallbackActive,
            step.storage.bars.values.contains(where: { $0.enabled }) {
             throw ResourceError.rejected("bar_pointer_input_unsupported")
         }

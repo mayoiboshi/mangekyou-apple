@@ -69,9 +69,9 @@ extension SaveVariableArrays {
     }
 
     static func encodeIndexedLocals(in state: Data, at offset: Int, frames: [ScriptFrame],
-                                   liveStorage: ScriptStorage? = nil) throws
+                                   liveStorage: ScriptStorage? = nil, slotHeaderVersion: Int32 = 10) throws
         -> (bytes: Data, end: Int) {
-        let indexed = try inspectValIdx(state: state, at: offset, visit: nil)
+        let indexed = try inspectValIdx(state: state, at: offset, inspectVersion11: slotHeaderVersion == 11, visit: nil)
         let needsGroups = frames.contains { !$0.locals.isEmpty || ($0.parameterCount ?? 0) != 0 }
         if indexed.issue == "validx_tag_absent", needsGroups {
             return (try generatedIndexedLocals(frames, liveStorage: liveStorage), offset)
@@ -91,9 +91,10 @@ extension SaveVariableArrays {
         }
         var output = Data(state.dropFirst(offset).prefix(16))
         for (span, frame) in zip(groups, frames) {
-            let group = try Self(state: state, decodedOffset: span.decodedOffset)
-            var template = try ScriptStorage.stageSavedGlobalScalars(group)
-            _ = try template.stageSavedSoundAliases(group)
+            let group = try Self(state: state, decodedOffset: span.decodedOffset,
+                                 inspectVersion11: slotHeaderVersion == 11)
+            var template = try ScriptStorage.stageSavedGlobalScalars(group, slotHeaderVersion: slotHeaderVersion)
+            _ = try template.stageSavedSoundAliases(group, slotHeaderVersion: slotHeaderVersion)
             var values = ScriptStorage()
             values.global = frame.locals
             values.globalObjectAliases = frame.objectAliases
@@ -119,7 +120,8 @@ extension SaveVariableArrays {
             }
             let header = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0])
             let source = Data(state.dropFirst(span.decodedOffset).prefix(span.byteLength))
-            let encoded = try encodeCalValValues(template: header + source, storage: values)
+            let encoded = try encodeCalValValues(template: header + source, storage: values,
+                                                 slotHeaderVersion: slotHeaderVersion)
             guard encoded.count - header.count <= SaveEnvelope.maxFileBytes - output.count else {
                 throw ResourceError.rejected("save_indexed_locals_size_limit")
             }

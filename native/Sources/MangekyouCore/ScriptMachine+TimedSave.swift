@@ -20,10 +20,13 @@ extension ScriptMachine {
         if hasActors, let aliases = storage.voiceActorAliases {
             actorHash = try JSONEncoder().encode(aliases).sha256Hex
         } else { actorHash = hasActors ? storage.researchExpectedActorAliasSHA256 : nil }
+        // The next window must apply stored display overrides even when this window already did.
+        let hasDisplayOverrides = !storage.configDisplayOverrides.isEmpty
+        let needsDisplayHostUpdate = hasDisplayOverrides || storage.configDisplayRefreshRequested
         let overlay = ResearchConfigurationOverlay(schemaVersion: 1, baseConfigurationSHA256: sha,
             messageValues: storage.configMessageOverrides, messageAlphaNeedsRendering: storage.configMessageAlphaNeedsRendering,
-            displayValues: storage.configDisplayOverrides.isEmpty ? nil : storage.configDisplayOverrides,
-            displayNeedsHostUpdate: storage.configDisplayNeedsHostUpdate ? true : nil,
+            displayValues: hasDisplayOverrides ? storage.configDisplayOverrides : nil,
+            displayNeedsHostUpdate: needsDisplayHostUpdate ? true : nil,
             displayRefreshRequested: storage.configDisplayRefreshRequested ? true : nil,
             actorVolumes: storage.actorVolumeOverrides, actorMutes: storage.actorMuteOverrides, actorAliasSHA256: actorHash,
             audioVolumes: storage.configVoiceValues, audioMutes: storage.configVoiceModes, fonts: fonts)
@@ -99,8 +102,18 @@ extension ScriptMachine {
         storage = staged
     }
 
+    func makeV11TimedWaitSaveTemplate() throws -> Data {
+        let camera = try storage.v11Camera.encoded(at: storage.visualTicks, priorities: storage.cameraPriorities,
+            movement: storage.cameraMotion, textureFilter: storage.cameraTextureFilter,
+            blend: storage.cameraBlendMode, usesDefaultRandomTable: usesDefaultCameraRandomTable)
+        let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64),
+                                               allowsIndexedLocals: true, slotHeaderVersion: 11)
+        return try TimedWaitSaveTemplate.emptyState(thread: thread, v11Camera: camera)
+    }
+
     mutating func prepareTimedWaitSlotCandidate(_ name: String, metadata: [String],
                                                         streamPositions: [Int32: Int32],
+                                                        streamSeeks: [Int32: SavedStreamSeekSample] = [:],
                                                         streamPans: [Int32: SavedStreamPanSample],
                                                         streamVolumes: [Int32: SavedDelayedVolumeSample],
                                                         streamRepeats: [Int32: SavedFiniteRepeatSample],
@@ -121,10 +134,14 @@ extension ScriptMachine {
             throw ResourceError.rejected(
                 "save_write_live_wait_unsupported:phase=\(phase.rawValue):resume_phase=\(systemTaskResumeState?.phase.rawValue ?? "none"):entry=\(systemTaskEntryLabel ?? "none"):previous_command=\(previous?.command ?? "none"):stop_callback=\(stopCallback == nil ? 0 : 1):stop_callback_frame=\(stopCallbackFrameDepth.map(String.init) ?? "none"):stop_target_match=\(stopTargetMatches ? 1 : 0):frames=\(storage.frames.count)")
         }
+        recordK07ChromaBoundary("save")
         guard let directory = saveDirectory else { throw ResourceError.rejected("save_write_directory_unavailable") }
+        if systemTaskEntryLabel.map(asciiLower) == "@@!save" {
+            recordResearchGeneratorSaveBoundary()
+        }
         if let saveImageFilterValidator {
             _ = try storage.validateSavedImageFilters(saveImageFilterValidator,
-                                                        videoProfiles: researchVideoSaveProfiles)
+                videoProfiles: researchVideoSaveProfiles, resourceIdentity: saveImageResourceIdentityValidator)
         } else if storage.images.values.contains(where: { !$0.filterOverrides.isEmpty }) {
             throw ResourceError.rejected("save_image_filter_rendering_unverified")
         }
@@ -134,6 +151,7 @@ extension ScriptMachine {
         guard let clearHeaderTemplate = saveHeaderTemplate else {
             throw ResourceError.rejected("save_write_header_template_unavailable")
         }
+        let v11Template = try saveWriteHeaderVersion == 11 ? makeV11TimedWaitSaveTemplate() : nil
         let entry = try directory.entries().first { $0.name == name }
         let stateTemplate: Data
         let thumbnail: Data
@@ -148,7 +166,7 @@ extension ScriptMachine {
             guard let slot = envelope.slot else {
                 throw ResourceError.rejected("save_slot_required")
             }
-            guard slot.headerVersion <= 10 else {
+            guard v11Template == nil ? slot.headerVersion <= 10 : slot.headerVersion == 11 else {
                 throw ResourceError.rejected("save_slot_overwrite_version_unsupported")
             }
             guard let indexedSource, indexedSource.name == name,
@@ -159,7 +177,12 @@ extension ScriptMachine {
             let existingSeed = indexedSource.verifyHeader
                 ? try SaveEnvelope.validatedSlotSeed(existing, clearTemplate: clearHeaderTemplate)
                 : nil
-            stateTemplate = try SaveEnvelope.decodeSlotState(existing, seed: existingSeed)
+            if let v11Template {
+                guard existingSeed != nil else { throw ResourceError.rejected("save_v11_overwrite_unverified_header") }
+                stateTemplate = v11Template
+            } else {
+                stateTemplate = try SaveEnvelope.decodeSlotState(existing, seed: existingSeed)
+            }
             let thumbStart = slot.thumbnail.offset
             thumbnail = suppliedThumbnail ?? Data(existing[thumbStart..<(thumbStart + slot.thumbnail.length)])
         } else {
@@ -167,9 +190,13 @@ extension ScriptMachine {
                 throw ResourceError.rejected("save_slot_changed_since_inventory")
             }
             expectedDestination = .absent
-            let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64),
-                                                   allowsIndexedLocals: true)
-            stateTemplate = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            if let v11Template {
+                stateTemplate = v11Template
+            } else {
+                let thread = try encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64),
+                                                       allowsIndexedLocals: true)
+                stateTemplate = try TimedWaitSaveTemplate.emptyState(thread: thread)
+            }
             thumbnail = suppliedThumbnail ?? Data()
         }
         guard thumbnail.count <= 1024 * 1024,
@@ -181,12 +208,13 @@ extension ScriptMachine {
         let timing = try Self.currentSaveTiming()
         let seed = timing.seed
         let data = try encodeTimedWaitResearchSlot(template: stateTemplate,
-            positions: streamPositions, streamPans: streamPans, streamVolumes: streamVolumes,
+            positions: streamPositions, streamSeeks: streamSeeks, streamPans: streamPans, streamVolumes: streamVolumes,
             streamRepeats: streamRepeats,
             displaySurfaces: displaySurfaces,
             metadata: metadata, thumbnail: thumbnail, savedDays: timing.days,
             seed: seed, packedCodec: 1, clearHeaderTemplate: clearHeaderTemplate,
-            headerSeed: seed, channelCount: Self.streamSaveChannelCount)
+            headerSeed: seed, channelCount: Self.streamSaveChannelCount,
+            slotHeaderVersion: saveWriteHeaderVersion)
         try SaveEnvelope.verifySlotHeader(data, clearTemplate: clearHeaderTemplate, seed: seed)
         _ = try SaveEnvelope.decodeSlotState(data, seed: seed)
         return (data, seed, expectedDestination)

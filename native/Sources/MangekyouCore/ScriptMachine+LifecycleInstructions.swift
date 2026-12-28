@@ -8,8 +8,16 @@ extension ScriptMachine {
         guard let count = value.integer else { throw ResourceError.rejected("draw_requires_integer") }
         // 0x6bc98c stores the request, clamped to at least one.
         step.storage.drawRequestCount = max(1,count)
+        if scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive {
+            let (total, overflow) = windowSkipRequestedDrawFrames.addingReportingOverflow(Int64(max(1, count)))
+            guard !overflow else { throw ResourceError.rejected("window_skip_draw_count_overflow") }
+            windowSkipRequestedDrawFrames = total
+        }
         step.action = "draw_request_candidate"
-        if researchStopAtDrawBoundary || (allowResearchSkipTimeCandidate && step.storage.researchSkipTime > 0) {
+        if researchStopAtDrawBoundary || (scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive) ||
+            (allowResearchSkipTimeCandidate && step.storage.researchSkipTime > 0) {
+            recordDrawSchedulerAudit("draw_request", location: record.location, owner: "requestDraw",
+                details: ["requestedCount": max(1, count), "pendingSkipTicks": step.storage.researchSkipTime])
             // 0x6ac45f stops the native dispatch loop when +0x94 is positive.
             // The next frame and its audio effects remain unmodelled.
             phase = .waitingForFrame
@@ -57,7 +65,7 @@ extension ScriptMachine {
         // data7.pack/script/title/main.s:23 calls \clk,5000,5000. Accept the
         // optional second field; the composed countdown below still uses field
         // 0. The second field's own behavior is not_tested.
-        let maximumClickWaitFields = command == "wait" ? 1 : 2
+        let maximumClickWaitFields = step.storage.isTitle02 && command == "clk" ? 2 : 1
         guard record.fields.count <= maximumClickWaitFields else { throw ResourceError.rejected("click_wait_arity") }
         var countdown: Int32 = -1
         if !record.fields.isEmpty, !(try record.field(0)).isEmpty {
@@ -153,7 +161,8 @@ extension ScriptMachine {
             // inferred: second title Script\Title\main.s:172-173 enables a
             // timer that was just given interval 0. The callback takes one
             // tick before it is due (see dispatchDueTimer).
-            guard timer.interval >= 0, timer.callback != nil, timer.argument.isEmpty else {
+            guard timer.interval > 0 || (step.storage.isTitle02 && timer.interval == 0),
+                  timer.callback != nil, timer.argument.isEmpty else {
                 throw ResourceError.rejected("timer_enable_outside_profile")
             }
             // 0x6ac823 sets the underlying enable byte.
@@ -214,7 +223,8 @@ extension ScriptMachine {
         }
         defer { step.repository = activeRepository }
         if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil,
-           asciiLower(record.location.sourceFile) == "data8.pack/script/sequence/onreset.s",
+           ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
+              .contains(asciiLower(record.location.sourceFile)),
            record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true

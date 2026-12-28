@@ -40,10 +40,10 @@ extension ScriptMachine {
                 defer { step.repository = activeRepository }
                 let logical = try activeRepository.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
                 let (reference, data) = try activeRepository.readResource(logical)
-                _ = try imageLoader(data)
                 let location = ScriptLocation(sourceFile: reference.sourceFile,sourceSHA256: reference.sourceSHA256,
                     byteOffset: 0,byteLength: data.count,rangeSHA256: data.sha256Hex,lineNumber: 1)
                 step.resourceLocation = location
+                _ = try imageLoader(data)
                 if record.fields.count == 5 {
                     step.storage.fadeInRule = (location,try integerOperand(4))
                 } else {
@@ -284,9 +284,9 @@ extension ScriptMachine {
     }
 
     mutating func requestText(_ step: inout ScriptStep) throws {
-        let entryScope = try step.storage.requireTableScope()
+        let scope = try step.storage.requireTableScope()
         let record = step.record
-        if entryScope == [ScriptStorage.dialogHandle] {
+        if scope == [ScriptStorage.dialogHandle] {
             guard (4...5).contains(record.fields.count) else {
                 throw ResourceError.rejected("text_input_dialog_arity")
             }
@@ -301,9 +301,22 @@ extension ScriptMachine {
             step.action = "text_input_requested"
             return
         }
+        if scope.count == 1, let stream = scope.first, ScriptStorage.isStreamHandle(stream) {
+            try record.arity(1)
+            // Fifth-title 0x6dc849 calls 0x5c4a1c to write the
+            // stream record's +0x11 type field; ?vtn reads it.
+            let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_sound_operand_outside_profile")
+            guard let volumeType = value.integer else {
+                throw ResourceError.rejected("sound_volume_type_requires_integer")
+            }
+            step.storage.ensureStreamChannel(stream)
+            step.storage.soundChannels[stream]?.volumeType = volumeType
+            step.action = "sound_volume_type_write_candidate"
+            return
+        }
         try record.arity(1)
-        guard entryScope.count == 1,
-              let handle = entryScope.first, step.storage.timers[handle] != nil else {
+        guard scope.count == 1,
+              let handle = scope.first, step.storage.timers[handle] != nil else {
             throw ResourceError.rejected("timer_interval_requires_timer_scope")
         }
         let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_timer_interval_operand")
@@ -312,7 +325,7 @@ extension ScriptMachine {
         // Second title Script\Title\main.s:172 writes \t,0 on a freshly created,
         // not-yet-enabled timer. Accept zero for a disabled timer; an enabled
         // timer still requires a positive interval.
-        guard interval >= 0, interval > 0 || step.storage.timers[handle]?.enabled == false else {
+        guard interval > 0 || (step.storage.isTitle02 && interval == 0 && step.storage.timers[handle]?.enabled == false) else {
             throw ResourceError.rejected("timer_interval_outside_profile")
         }
         step.storage.timers[handle]?.interval = interval

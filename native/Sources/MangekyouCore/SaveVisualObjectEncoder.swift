@@ -136,7 +136,7 @@ package enum SaveVisualObjectEncoder {
               textureSlots.count == 33, soundNames.count == 32, auxiliaryNames.count == 32,
               auxiliaryBytes.count == 256, generatorRecords.count == 4,
               ((generatorGroup.isEmpty && generatorGroupRecords.isEmpty) ||
-               (generatorGroup == "mode" && generatorGroupRecords.count == 1)),
+               (V11CameraSaveState.imageFilterInitialClock(generatorGroup) != nil && generatorGroupRecords.count == 1)),
               userIntegers.count == 8, userStrings.count == 8 else {
             throw ResourceError.rejected("save_visual_image_library_shape")
         }
@@ -211,12 +211,21 @@ package enum SaveVisualObjectEncoder {
     static func encodeImageObjectPayload(handle: UInt64, storage: ScriptStorage,
                                          repository: ScriptRepository?,
                                          jpegEncoder: (@Sendable (Data) throws -> Data)? = nil,
-                                         researchVideoProfiles: [String: ResearchVideoSaveProfile] = [:]) throws -> Data {
+                                         jpegCache: SaveVisualJPEGCache? = nil,
+                                         identityChecks: SaveVisualResourceChecks? = nil,
+                                         researchVideoProfiles: [String: ResearchVideoSaveProfile] = [:],
+                                         slotHeaderVersion: Int32 = 10,
+                                         usesDefaultRandomTable: Bool = false,
+                                         resumeSourceFile: String? = nil) throws -> Data {
         guard let image = storage.images[handle], let baseWord = storage.savedObjectBaseWords[handle] else {
             throw ResourceError.rejected("save_image_object_identity_unavailable")
         }
         let filter = image.generatorFilterRequests.last ?? ""
-        let supportedGroup = filter == "mode" && image.generatorFilterModeClock != nil
+        let randomBindingOK = !K04RandomBezierProfile.supports(filter) ||
+            (usesDefaultRandomTable && K04RandomBezierProfile.matches(source: image.resource,
+                member: image.selectedMember, bindings: image.boundImages, descriptors: image.generatorFilterRequests))
+        let supportedGroup = randomBindingOK && image.generatorFilterModeClock != nil &&
+            V11CameraSaveState.imageFilterInitialClock(filter) != nil
         guard (filter.isEmpty || supportedGroup), image.filterOverrides.keys.allSatisfy({ (0..<32).contains($0) }) else {
             let descriptor = image.generatorFilterRequests.last ?? ""
             throw ResourceError.rejected("save_image_generator_filter_state_unmapped:generator_count=\(image.generatorFilterRequests.count):descriptor_utf16=\(descriptor.utf16.count):descriptor_sha256=\(Data(descriptor.utf8).sha256Hex):override_count=\(image.filterOverrides.count)")
@@ -232,21 +241,43 @@ package enum SaveVisualObjectEncoder {
         let researchVideo = image.researchVideoProfile(in: researchVideoProfiles)
         let nativeVideo = image.canUseStandaloneVideoClock && researchVideo == nil
         if nativeVideo {
-            guard image.standaloneVideoLayerTick(at: storage.visualTicks) != nil else {
+            guard image.standaloneVideoLayerTick(at: storage.visualTicks) != nil,
+                  (image.playbackSpeed ?? 100) == 100 ||
+                    (slotHeaderVersion == 11 && image.hasIndependentActionClock) else {
                 throw ResourceError.rejected("save_standalone_video_clock_unverified")
             }
         } else if image.isTheoraResource {
+            let snapshotLag = image.savedLayerTimeSnapshot.map {
+                storage.visualTicks >= $0.visualTick ? storage.visualTicks - $0.visualTick : -1
+            } ?? -1
+            let storedPosition = image.savedLayerTimeSnapshot?.times.first.map {
+                Float(bitPattern: UInt32(bitPattern: $0))
+            } ?? .nan
+            let elapsedAtSnapshot = image.savedLayerTimeSnapshot.flatMap {
+                image.motionElapsedHundredths(at: $0.visualTick)
+            } ?? -1
+            let elapsedAtCurrent = image.motionElapsedHundredths(at: storage.visualTicks) ?? -1
+            let elapsedForStoredPosition = snapshotLag == 0 ? elapsedAtSnapshot : elapsedAtCurrent
             guard let profile = researchVideo, image.selectedMember == 0, image.memberCount == 1, image.enabled,
-                  let snapshot = image.savedLayerTimeSnapshot, snapshot.visualTick == storage.visualTicks,
+                  let snapshot = image.savedLayerTimeSnapshot,
                   snapshot.times.count == 256, snapshot.auxiliary.count == 256,
                   snapshot.auxiliary[0] == 0,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])).isFinite,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])) >= 0,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])) < Float(profile.duration),
-                  let elapsed = image.motionElapsedHundredths(at: storage.visualTicks), elapsed >= 0,
-                  elapsed % 100 == 0,
-                  Float(bitPattern: UInt32(bitPattern: snapshot.times[0])) == Float((elapsed / 100) % Int64(profile.duration)) else {
-                throw ResourceError.rejected("save_image_theora_state_unmapped")
+                  storedPosition.isFinite, storedPosition >= 0, storedPosition < Float(profile.duration),
+                  profile.maximumStaleSnapshotTicks <= 33, snapshotLag >= 0,
+                  snapshotLag <= profile.maximumStaleSnapshotTicks,
+                  elapsedForStoredPosition >= 0, elapsedForStoredPosition % 100 == 0,
+                  storedPosition == Float((elapsedForStoredPosition / 100) % Int64(profile.duration)) else {
+                let source = image.resource?.sourceFile ?? "none"
+                let digest = image.resource?.sourceSHA256 ?? "none"
+                let duration = researchVideo?.duration ?? image.standaloneVideoDuration ?? -1
+                let selected = image.selectedMember.map(String.init) ?? "none"
+                let savedTick = image.savedLayerTimeSnapshot?.visualTick ?? -1
+                let startTick = image.motionStartTick ?? -1
+                let filterState = image.filterOverrides.keys.sorted().compactMap { key in
+                    image.filterOverrides[key].map { "\(key):\(Data($0.utf8).sha256Hex)" }
+                }.joined(separator: ",")
+                throw ResourceError.rejected(
+                    "save_image_theora_state_unmapped:source=\(source):sha256=\(digest):duration=\(duration):selected=\(selected):start_tick=\(startTick):saved_tick=\(savedTick):visual_tick=\(storage.visualTicks):stored_position=\(storedPosition):elapsed_snapshot=\(elapsedAtSnapshot):elapsed_current=\(elapsedAtCurrent):standalone_clock=\(nativeVideo):filters=\(filterState.isEmpty ? "none" : filterState)")
             }
         }
         guard !image.hasExtendedContainerMetadata || image.layerAuxiliaryFlags?.count == 256 else {
@@ -255,9 +286,11 @@ package enum SaveVisualObjectEncoder {
             throw ResourceError.rejected(
                 "save_image_extended_container_state_unmapped:resource=\(image.resourceName ?? "none"):source=\(source):member=\(member):member_count=\(image.memberCount):layer_flags=\(image.layerAuxiliaryFlags?.count ?? -1)")
         }
+        let writesV11MotionClock = slotHeaderVersion == 11 && image.hasIndependentActionClock &&
+            image.selectedMember != nil && (nativeVideo || image.hasExtendedContainerMetadata && !image.isTheoraResource)
         var serializedLayerRemainder: Int32 = 0
         if image.selectedMember != nil || image.motionStartTick != nil {
-            if image.layerClockRemainder != 0 {
+            if !writesV11MotionClock, image.layerClockRemainder != 0 {
                 // 0x5ac184 converts the layer remainder via 0x50a840
                 // (FISTP). The engine's default control word rounds to even.
                 guard image.hasIndependentActionClock, !image.isTheoraResource,
@@ -267,8 +300,15 @@ package enum SaveVisualObjectEncoder {
                 }
                 serializedLayerRemainder = rounded
             }
+            let actionSnapshotLag = image.savedLayerTimeSnapshot.map {
+                storage.visualTicks >= $0.visualTick ? storage.visualTicks - $0.visualTick : -1
+            } ?? -1
+            let researchActionSnapshotLagAccepted = researchVideo.map {
+                $0.maximumStaleSnapshotTicks <= 33 && actionSnapshotLag >= 0 &&
+                    actionSnapshotLag <= $0.maximumStaleSnapshotTicks
+            } ?? false
             guard let snapshot = image.savedLayerTimeSnapshot,
-                  snapshot.visualTick == storage.visualTicks,
+                  snapshot.visualTick == storage.visualTicks || researchActionSnapshotLagAccepted,
                   snapshot.times.count == 256, snapshot.auxiliary.count == 256 else {
                 let source = image.resource?.sourceSHA256.prefix(12) ?? "unbound"
                 let member = image.selectedMember.map(String.init) ?? "none"
@@ -347,42 +387,66 @@ package enum SaveVisualObjectEncoder {
         fixed[0x9fd] = motionMode
         store(motionStrength, at: [0x9f1])
         store(image.volume ?? 256, at: [0x804])
-        store(image.selectedMember ?? 0, at: [0x80c])
         let actionElapsed = image.motionElapsedHundredths(at: storage.visualTicks)
-        // At the origin, use the legacy arrangement to distinguish a
-        // nondefault speed from a legacy elapsed-clock remainder.
-        let legacyClockAtOrigin = image.hasIndependentActionClock &&
-            actionElapsed.map { (0..<100).contains($0) } == true &&
-            (image.animationSpeed ?? 100) > 0 && (image.animationSpeed ?? 100) != 100 &&
-            serializedLayerRemainder == 0
-        let nativeClock = nativeVideo || image.hasIndependentActionClock && !legacyClockAtOrigin
-        if nativeClock {
-            // The native record stores the selected action, animation speed
-            // and layer clock remainder at +0x808, +0x810 and +0x814.
-            store(image.selectedMember ?? 0, at: [0x808])
-            store(image.animationSpeed ?? 100, at: [0x810])
-            store(serializedLayerRemainder, at: [0x814])
-        } else {
-            store(image.animationSpeed ?? 0, at: [0x814])
-        }
         store(image.playbackSpeed ?? 100, at: [0x8ac])
-        if image.selectedMember != nil {
-            guard let elapsed = actionElapsed, elapsed >= 0,
-                  let elapsedTicks = Int32(exactly: elapsed / 100) else {
+        if writesV11MotionClock {
+            let speed = image.animationSpeed ?? 100
+            guard let action = image.selectedMember, action >= 0, (0...3000).contains(speed),
+                  image.layerClockRemainder.isFinite, image.layerClockRemainder >= 0,
+                  let elapsed = actionElapsed, elapsed >= 0,
+                  let elapsedTicks = Int32(exactly: Float(Double(elapsed) / 100).rounded(.toNearestOrAwayFromZero)) else {
                 throw ResourceError.rejected("save_image_action_elapsed_unavailable")
             }
-            if nativeClock, image.hasIndependentActionClock, elapsedTicks == 0,
-               (image.animationSpeed ?? 100) != 100 || serializedLayerRemainder != 0 {
-                throw ResourceError.rejected("save_image_native_clock_at_origin_ambiguous")
+            // Fifth-title writer 0x5cf8cc emits the block at object +0x330.
+            // It clears +0x814, rounds the manager's float clock into +0x898,
+            // and retains the float speed at +0xa46 as well as its integer mirror.
+            store(11, at: [0])
+            store(action, at: [0x808])
+            store(speed, at: [0x810])
+            store(0, at: [0x814])
+            store(elapsedTicks, at: [0x898])
+            store(Int32(bitPattern: Float(speed).bitPattern), at: [0xa46])
+        } else {
+            store(image.selectedMember ?? 0, at: [0x80c])
+            // The earlier layout uses its legacy arrangement to distinguish
+            // a nondefault speed at the origin from a clock remainder.
+            let legacyClockAtOrigin = image.hasIndependentActionClock &&
+                actionElapsed.map { (0..<100).contains($0) } == true &&
+                (image.animationSpeed ?? 100) > 0 && (image.animationSpeed ?? 100) != 100 &&
+                serializedLayerRemainder == 0
+            let nativeClock = nativeVideo || image.hasIndependentActionClock && !legacyClockAtOrigin
+            if nativeClock {
+                store(image.selectedMember ?? 0, at: [0x808])
+                store(image.animationSpeed ?? 100, at: [0x810])
+                store(serializedLayerRemainder, at: [0x814])
+            } else {
+                store(image.animationSpeed ?? 0, at: [0x814])
             }
-            store(elapsedTicks, at: [nativeClock ? 0x898 : 0x894])
-            if !nativeClock { store(0, at: [0x810]) }
-        }
-        if image.restoredMotionThreshold != nil, !nativeClock {
-            guard let clock = Int32(exactly: image.restoredMotionRemainder / 100) else {
-                throw ResourceError.rejected("save_image_action_clock_remainder_unavailable")
+            if image.selectedMember != nil {
+                guard let elapsed = actionElapsed, elapsed >= 0,
+                      let elapsedTicks = Int32(exactly: elapsed / 100) else {
+                    throw ResourceError.rejected("save_image_action_elapsed_unavailable")
+                }
+                // At member 0, speed 0, and elapsed origin, both layouts
+                // write the same bytes when the layer remainder is also zero.
+                let zeroSpeedOriginIsByteEquivalent = nativeClock && image.hasIndependentActionClock &&
+                    image.selectedMember == 0 && elapsedTicks == 0 && (image.animationSpeed ?? 100) == 0 &&
+                    serializedLayerRemainder == 0
+                if nativeClock, image.hasIndependentActionClock, elapsedTicks == 0,
+                   ((image.animationSpeed ?? 100) != 100 || serializedLayerRemainder != 0),
+                   !zeroSpeedOriginIsByteEquivalent {
+                    throw ResourceError.rejected(
+                        "save_image_native_clock_at_origin_ambiguous:member=\(image.selectedMember ?? -1):speed=\(image.animationSpeed ?? -1):elapsed=\(actionElapsed ?? -1):remainder=\(serializedLayerRemainder):independent=\(image.hasIndependentActionClock ? 1 : 0)")
+                }
+                store(elapsedTicks, at: [nativeClock ? 0x898 : 0x894])
+                if !nativeClock { store(0, at: [0x810]) }
             }
-            store(clock, at: [0x810])
+            if image.restoredMotionThreshold != nil, !nativeClock {
+                guard let clock = Int32(exactly: image.restoredMotionRemainder / 100) else {
+                    throw ResourceError.rejected("save_image_action_clock_remainder_unavailable")
+                }
+                store(clock, at: [0x810])
+            }
         }
         store(image.volumeType ?? 2, at: [0x8b0])
         // Native img mi writes object +0xbec, inside the fixed record starting at +0x338.
@@ -414,7 +478,12 @@ package enum SaveVisualObjectEncoder {
             store(image.colorRepeatCount ?? 0, at: [0xa42])
         }
         if let snapshot = image.savedLayerTimeSnapshot {
-            guard snapshot.visualTick == storage.visualTicks,
+            let snapshotLag = storage.visualTicks >= snapshot.visualTick
+                ? storage.visualTicks - snapshot.visualTick : -1
+            let researchFrameLagAccepted = researchVideo.map {
+                $0.maximumStaleSnapshotTicks <= 33 && snapshotLag >= 0 && snapshotLag <= $0.maximumStaleSnapshotTicks
+            } ?? false
+            guard snapshot.visualTick == storage.visualTicks || researchFrameLagAccepted,
                   snapshot.times.count == 256, snapshot.auxiliary.count == 256 else {
                 throw ResourceError.rejected("save_image_layer_clock_snapshot_mismatch")
             }
@@ -436,8 +505,18 @@ package enum SaveVisualObjectEncoder {
             guard let location = image.boundImages[Int32(index)] else {
                 throw ResourceError.rejected("save_image_texture_payload_unavailable")
             }
+            if location.sourceFile.lowercased().hasSuffix(".ogv") {
+                guard slotHeaderVersion == 11, index == 0, imageNames.count == 1,
+                      image.hasExtendedContainerMetadata, image.selectedMember == 0,
+                      let binding = V11MotionVideoBinding.resolve(owner: image.resource, name: name),
+                      binding.matches(location), let repository else {
+                    throw ResourceError.rejected("save_motion_video_texture_unverified")
+                }
+                _ = try Self.serializedResourceName(name, location: location, repository: repository, checks: identityChecks)
+                return .init(name: name, jpeg: nil)
+            }
             let source = try Self.readTexture(location, storage: storage, repository: repository)
-            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder))
+            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder, cache: jpegCache))
         }
         let integerWords = (0..<8).map { userIntegers[$0] ?? 0 }
         let stringWords = (0..<8).map { userStrings[$0] ?? "" }
@@ -453,18 +532,60 @@ package enum SaveVisualObjectEncoder {
         }
         let groupRecords: [Data]
         if supportedGroup, let clock = image.generatorFilterModeClock {
-            let request = ScriptStorage.GeneratorRequest(index: 0, arguments: [0, 0, 100, 0, 0, 0, 0, 0],
-                                                         persistent: false, currentTime: clock)
-            groupRecords = [try encodeGeneratorRecord(request, outputWords: [0, 0, 0])]
+            groupRecords = [try V11CameraSaveState.imageFilterRecord(filter, clock: clock,
+                usesDefaultRandomTable: usesDefaultRandomTable)]
         } else {
             groupRecords = []
         }
+        let sourceName: String
+        let standaloneAction = image.resource != nil && image.memberCount == 1 &&
+            !image.hasExtendedContainerMetadata &&
+            image.selectedMember == 0 && image.boundImages.isEmpty
+        if standaloneAction || K04RandomBezierProfile.supports(filter) ||
+            K04RandomBezierProfile.matchesStandaloneSource(image.resource, member: image.selectedMember,
+                                                          bindings: image.boundImages) {
+            // Preserve the script's spelling when it resolves to the same
+            // pinned resource. V11 must not replace backslashes with slashes.
+            let canonical = try serializedResourceName(image.resourceName, location: image.resource, repository: repository, checks: identityChecks)
+            func normalizedName(_ value: String) -> Data {
+                Data(asciiLower(value.replacingOccurrences(of: "\\", with: "/")).utf8)
+            }
+            if standaloneAction, let name = image.resourceName, normalizedName(name) == normalizedName(canonical) {
+                sourceName = name
+            } else if let repository, let name = image.resourceName, let source = image.resource,
+               let reference = try? repository.catalog.resolve(name),
+               reference.sourceFile.utf8.elementsEqual(source.sourceFile.utf8),
+               reference.sourceSHA256 == source.sourceSHA256 {
+                sourceName = name
+            } else {
+                guard !K04RandomBezierProfile.supports(filter),
+                      !K04RandomBezierProfile.matchesStandaloneSource(image.resource, member: image.selectedMember,
+                                                                      bindings: image.boundImages) else {
+                    throw ResourceError.rejected("save_k04_random_resource_name_identity")
+                }
+                sourceName = canonical
+            }
+        } else {
+            let canonical = try serializedResourceName(image.resourceName, location: image.resource, repository: repository, checks: identityChecks)
+            if let repository, let name = image.resourceName, let source = image.resource, let owner = resumeSourceFile,
+               source.byteOffset == 0, source.rangeSHA256 == source.sourceSHA256,
+               let resolved = try? repository.catalog.savedVisualResourcePath(name, currentSourceFile: owner),
+               let reference = try? repository.catalog.resolve(resolved),
+               reference.sourceFile.utf8.elementsEqual(source.sourceFile.utf8),
+               reference.sourceSHA256 == source.sourceSHA256 {
+                // Keep the script-visible spelling only when the saved
+                // search paths resolve it to this exact source at resume.
+                sourceName = name
+            } else {
+                sourceName = canonical
+            }
+        }
         let library = try encodeImageLibrary(fixedRecord: fixed,
-            sourceName: try serializedResourceName(image.resourceName, location: image.resource, repository: repository),
+            sourceName: sourceName,
             textureSlots: slots, soundNames: Array(repeating: "", count: 32),
             auxiliaryNames: (0..<32).map { image.filterOverrides[Int32($0)] ?? "" },
             auxiliaryBytes: Data(image.layerAuxiliaryFlags ?? Array(repeating: 1, count: 256)),
-            generatorRecords: generatorRecords, generatorGroup: supportedGroup ? "mode" : "",
+            generatorRecords: generatorRecords, generatorGroup: filter,
             generatorGroupRecords: groupRecords,
             userIntegers: integerWords, userStrings: stringWords, finalString: storage.visualAnchorNames[handle] ?? "")
         return try encodeImageObjectPayload(baseRecordWord: baseWord, imageLibrary: library)
@@ -478,9 +599,10 @@ package enum SaveVisualObjectEncoder {
 
     package static func encodeButtonObjectPayload(baseRecordWord: Int32, imageLibrary: Data,
                                                   fixedRecord: Data, strings: [String],
-                                                  buttonTail: Data) throws -> Data {
+                                                  buttonTail: Data, v12TextTail: Data? = nil) throws -> Data {
         try encodeSharedVisualObjectPayload(baseRecordWord: baseRecordWord, imageLibrary: imageLibrary,
-                                            fixedRecord: fixedRecord, strings: strings, buttonTail: buttonTail)
+                                            fixedRecord: fixedRecord, strings: strings, buttonTail: buttonTail,
+                                            v12TextTail: v12TextTail)
     }
 
     private static func encodeObjectPayloadHeader(baseRecordWord: Int32, imageLibrary: Data) throws -> Data {
@@ -496,10 +618,15 @@ package enum SaveVisualObjectEncoder {
 
     private static func encodeSharedVisualObjectPayload(baseRecordWord: Int32, imageLibrary: Data,
                                                         fixedRecord: Data, strings: [String],
-                                                        buttonTail: Data?) throws -> Data {
+                                                        buttonTail: Data?, v12TextTail: Data? = nil) throws -> Data {
         guard fixedRecord.count == 189, strings.count == 5,
               buttonTail == nil || buttonTail?.count == 42 else {
             throw ResourceError.rejected("save_visual_shared_record_shape")
+        }
+        let textVersion = fixedRecord.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }
+        guard (textVersion == 12) == (v12TextTail != nil),
+              (v12TextTail?.count ?? 28) >= 28 else {
+            throw ResourceError.rejected("save_visual_v12_text_tail_shape")
         }
         var output = try encodeObjectPayloadHeader(baseRecordWord: baseRecordWord, imageLibrary: imageLibrary)
         guard fixedRecord.count <= SaveEnvelope.maxFileBytes - output.count else {
@@ -515,6 +642,10 @@ package enum SaveVisualObjectEncoder {
             append(units, to: &output)
             output.append(bytes)
         }
+        guard (v12TextTail?.count ?? 0) + (buttonTail?.count ?? 0) <= SaveEnvelope.maxFileBytes - output.count else {
+            throw ResourceError.rejected("save_visual_object_payload_size_limit")
+        }
+        if let v12TextTail { output.append(v12TextTail) }
         if let buttonTail { output.append(buttonTail) }
         return output
     }
@@ -527,22 +658,18 @@ package enum SaveVisualObjectEncoder {
     }
 
     static func serializedResourceName(_ fallback: String?, location: ScriptLocation?,
-                                               repository: ScriptRepository?) throws -> String {
+                                       repository: ScriptRepository?, checks: SaveVisualResourceChecks? = nil) throws -> String {
         guard let location else { return fallback ?? "" }
         guard let repository else {
             guard let fallback else { throw ResourceError.rejected("save_visual_resource_name_unavailable") }
             return fallback
         }
-        let bytes = try repository.directory.read(location.sourceFile, limit: 32 * 1024 * 1024)
-        guard bytes.sha256Hex == location.sourceSHA256,
-              location.byteOffset >= 0, location.byteOffset <= bytes.count,
-              location.byteLength >= 0, location.byteLength <= bytes.count - location.byteOffset else {
-            throw ResourceError.rejected("save_visual_resource_name_identity")
-        }
-        let start = bytes.startIndex + location.byteOffset
-        let range = Data(bytes[start..<(start + location.byteLength)])
-        guard range.sha256Hex == location.rangeSHA256 else {
-            throw ResourceError.rejected("save_visual_resource_range_identity")
+        if let checks {
+            try checks.check(location, repository: repository) {
+                try validateSerializedResource(location, repository: repository)
+            }
+        } else {
+            try validateSerializedResource(location, repository: repository)
         }
         if let packRange = location.sourceFile.range(of: ".pack/") {
             let logicalName = String(location.sourceFile[packRange.upperBound...])
@@ -553,6 +680,37 @@ package enum SaveVisualObjectEncoder {
         }
         guard let fallback else { throw ResourceError.rejected("save_visual_resource_name_unavailable") }
         return fallback
+    }
+
+    fileprivate static func validateSerializedResource(_ location: ScriptLocation,
+                                                       repository: ScriptRepository) throws {
+        if location.sourceFile.lowercased().hasSuffix(".ogv"), location.byteOffset == 0,
+           location.rangeSHA256 == location.sourceSHA256 {
+            try repository.directory.withFile(location.sourceFile) { fd, size in
+                guard size == Int64(location.byteLength), size <= ScriptMovieHeader.standaloneVideoByteLimit,
+                      try SafeDirectory.movieSHA256(fd: fd, size: size) == location.sourceSHA256 else {
+                    throw ResourceError.rejected("save_visual_resource_name_identity")
+                }
+            }
+        } else {
+            let bytes = try repository.directory.read(location.sourceFile, limit: 32 * 1024 * 1024)
+            guard bytes.sha256Hex == location.sourceSHA256,
+                  location.byteOffset >= 0, location.byteOffset <= bytes.count,
+                  location.byteLength >= 0, location.byteLength <= bytes.count - location.byteOffset else {
+                throw ResourceError.rejected("save_visual_resource_name_identity")
+            }
+            if location.byteOffset == 0, location.byteLength == bytes.count {
+                guard location.rangeSHA256 == location.sourceSHA256 else {
+                    throw ResourceError.rejected("save_visual_resource_range_identity")
+                }
+                return
+            }
+            let start = bytes.startIndex + location.byteOffset
+            let range = Data(bytes[start..<(start + location.byteLength)])
+            guard range.sha256Hex == location.rangeSHA256 else {
+                throw ResourceError.rejected("save_visual_resource_range_identity")
+            }
+        }
     }
 
     /// 0x4162e8 replaces the saved texture suffix with `.jpg` after the
@@ -573,6 +731,12 @@ package enum SaveVisualObjectEncoder {
               location.byteLength <= bytes.count - location.byteOffset else {
             throw ResourceError.rejected("save_visual_texture_source_identity")
         }
+        if location.byteOffset == 0, location.byteLength == bytes.count {
+            guard location.rangeSHA256 == location.sourceSHA256 else {
+                throw ResourceError.rejected("save_visual_texture_range_identity")
+            }
+            return bytes
+        }
         let lowerBound = bytes.startIndex + location.byteOffset
         let upperBound = lowerBound + location.byteLength
         let range = Data(bytes[lowerBound..<upperBound])
@@ -583,9 +747,18 @@ package enum SaveVisualObjectEncoder {
     }
 
     package static func jpegRepresentation(_ source: Data,
-                                          fallback: (@Sendable (Data) throws -> Data)?) throws -> Data {
+                                          fallback: (@Sendable (Data) throws -> Data)?,
+                                          cache: SaveVisualJPEGCache? = nil) throws -> Data {
         guard source.count <= 16 * 1024 * 1024 else {
             throw ResourceError.rejected("save_visual_texture_decode_outside_profile")
+        }
+        if let cache, let jpeg = cache.lookup(source) {
+            if cache.verifyHits {
+                let fresh = try jpegRepresentation(source, fallback: fallback)
+                guard fresh == jpeg else { throw ResourceError.rejected("save_visual_jpeg_cache_mismatch") }
+            }
+            SaveWorkTrace.measure("save_jpeg_cache_hit") { () }
+            return jpeg
         }
         guard let imageSource = CGImageSourceCreateWithData(source as CFData, nil),
               CGImageSourceGetCount(imageSource) == 1,
@@ -599,6 +772,7 @@ package enum SaveVisualObjectEncoder {
                   InventoryScanner.signature(Data(jpeg.prefix(16))) == "JPEG" else {
                 throw ResourceError.rejected("save_visual_texture_fallback_output_outside_profile")
             }
+            cache?.store(source: source, jpeg: jpeg)
             return jpeg
         }
         let output = NSMutableData()
@@ -614,11 +788,102 @@ package enum SaveVisualObjectEncoder {
         guard InventoryScanner.signature(Data(jpeg.prefix(16))) == "JPEG" else {
             throw ResourceError.rejected("save_visual_jpeg_signature")
         }
+        cache?.store(source: source, jpeg: jpeg)
         return jpeg
     }
 
     static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var littleEndian = value.littleEndian
         withUnsafeBytes(of: &littleEndian) { data.append(contentsOf: $0) }
+    }
+}
+
+// Session-local cache for a host-supplied deterministic JPEG encoder. Keys
+// compare the complete source bytes. Resource identity is checked before
+// reaching this cache, and failed encodes are never retained.
+package final class SaveVisualJPEGCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let byteLimit = 32 * 1024 * 1024
+    private let entryLimit = 64
+    private var entries: [Data: Data] = [:]
+    private var order: [Data] = []
+    private var bytes = 0
+    let verifyHits = ProcessInfo.processInfo.environment["MANGEKYOU_VERIFY_SAVE_JPEG_CACHE"] == "1"
+
+    func lookup(_ source: Data) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[source]
+    }
+
+    func store(source: Data, jpeg: Data) {
+        guard source.count <= byteLimit, jpeg.count <= byteLimit - source.count else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard entries[source] == nil else { return }
+        let cost = source.count + jpeg.count
+        while !order.isEmpty && (entries.count >= entryLimit || bytes > byteLimit - cost) {
+            let oldest = order.removeFirst()
+            if let old = entries.removeValue(forKey: oldest) {
+                bytes -= oldest.count + old.count
+            }
+        }
+        // Keep only the bytes accounted for by the limit, even for a slice.
+        let key = source.withUnsafeBytes { Data($0) }
+        entries[key] = jpeg
+        order.append(key)
+        bytes += cost
+    }
+}
+
+// Checks are scoped to one save candidate. Repeated references may reuse a
+// successful identity check, and every reused source is checked again before
+// the candidate returns. A failed check is never cached.
+final class SaveVisualResourceChecks {
+    private struct Key: Hashable {
+        let file: Data
+        let source: String
+        let offset: Int
+        let length: Int
+        let range: String
+        let root: Data
+    }
+    private struct Entry {
+        let location: ScriptLocation
+        let repository: ScriptRepository
+    }
+    private var entries: [Key: Entry] = [:]
+    private var hits = 0
+    private var uncached = 0
+
+    func check(_ location: ScriptLocation, repository: ScriptRepository,
+               validate: () throws -> Void) throws {
+        let key = Key(file: Data(location.sourceFile.utf8), source: location.sourceSHA256,
+            offset: location.byteOffset, length: location.byteLength, range: location.rangeSHA256,
+            root: Data(repository.directory.root.path.utf8))
+        if entries[key] != nil {
+            hits += 1
+            return
+        }
+        try validate()
+        if entries.count < 256 {
+            entries[key] = Entry(location: location, repository: repository)
+        } else {
+            uncached += 1
+        }
+    }
+
+    func verify() throws {
+        try SaveWorkTrace.measure("save_resource_revalidate") {
+            for entry in entries.values {
+                try SaveVisualObjectEncoder.validateSerializedResource(entry.location, repository: entry.repository)
+            }
+        }
+        if SaveWorkTrace.active {
+            let receipt: [String: Any] = ["hits": hits, "verifiedSources": entries.count, "uncached": uncached]
+            if let data = try? JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys]) {
+                FileHandle.standardError.write(Data("story_resource_checks=".utf8) + data + Data([10]))
+            }
+        }
     }
 }

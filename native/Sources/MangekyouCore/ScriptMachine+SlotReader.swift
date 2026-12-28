@@ -8,6 +8,7 @@ extension ScriptMachine {
         savedDisplayPreview = nil
         saveResumeBoundary = nil
         savedExecutionCandidate = nil
+        verifiedDiskV11SHA256 = nil
         var bytes: Data?
         var template: Data?
         if let memoryStream {
@@ -91,6 +92,9 @@ extension ScriptMachine {
         let inferred = inferSaveStateSeed && slot.transformed
         let seed = try template.map { try SaveEnvelope.validatedSlotSeed(bytes, clearTemplate: $0) }
         let state = try SaveEnvelope.decodeSlotState(bytes, seed: seed, inferSeed: inferred)
+        if slot.headerVersion == 11, seed != nil, !inferred, pendingMemoryCheckpointRestore == nil {
+            verifiedDiskV11SHA256 = bytes.sha256Hex
+        }
         let cursor = try SaveReaderCursor(playbackState: state)
         guard inspectSaveRestoreBoundary else {
             guard cursor.routines.count <= maximumFrames else {

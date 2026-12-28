@@ -45,7 +45,7 @@ extension ScriptRecord {
                 }
                 candidate.buttonTextBounds[handle] = [
                     values[0], values[1],
-                    min(values[2], values[0] + 4096), min(values[3], values[1] + 4096)
+                    Int32(min(Int64(values[2]), Int64(values[0]) + 4096)), Int32(min(Int64(values[3]), Int64(values[1]) + 4096))
                 ]
             } else {
                 candidate.buttonTextBounds[handle] = [

@@ -391,18 +391,30 @@ public struct ResourceImage: Sendable {
             opacity: opacity, flipX: flipX, flipY: flipY, interpolation: interpolation, canvas: &canvas)
     }
 
+    package enum RasterBlend {
+        case normal, additive, linearLight
+    }
+
     /// Some compositors only need the canvas mutation, others also inspect coverage.
     @discardableResult
     package func drawRasterPreview(bounds: CGRect, opacity: UInt8,
                                    flipX: Bool = false, flipY: Bool = false,
-                                   interpolation: CGInterpolationQuality = .none, canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+                                   interpolation: CGInterpolationQuality = .none,
+                                   projection: CGAffineTransform = .identity,
+                                   blend: RasterBlend = .normal,
+                                   canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         let width = bounds.size.width
         let height = bounds.size.height
         guard width > 0, width <= 65_536, height > 0, height <= 65_536,
               bounds.origin.x.isFinite, bounds.origin.y.isFinite else {
             throw ResourceError.rejected("raster_preview_size_outside_profile")
         }
-        let clipped = bounds.intersection(CGRect(x: 0, y: 0, width: canvas.first?.count ?? 0, height: canvas.count))
+        let projectedBounds = bounds.applying(projection)
+        guard [projectedBounds.minX, projectedBounds.maxX, projectedBounds.minY, projectedBounds.maxY]
+            .allSatisfy(\.isFinite) else {
+            throw ResourceError.rejected("raster_preview_projection_bounds")
+        }
+        let clipped = projectedBounds.intersection(CGRect(x: 0, y: 0, width: canvas.first?.count ?? 0, height: canvas.count))
         guard opacity > 0, !clipped.isEmpty else { return false }
         let pixels = clipped.integral
         let left = Int(pixels.minX)
@@ -416,11 +428,13 @@ public struct ResourceImage: Sendable {
             let data = context.data else { throw ResourceError.rejected("raster_preview_context") }
         context.clear(CGRect(x: 0, y: 0, width: right - left, height: bottom - top))
         context.interpolationQuality = interpolation
-        context.setAlpha(CGFloat(opacity) / 255)
-        let x = bounds.minX - CGFloat(left)
-        let y = CGFloat(bottom) - bounds.maxY
-        context.translateBy(x: CGFloat(x + (flipX ? width : 0)), y: CGFloat(y + (flipY ? height : 0)))
-        context.scaleBy(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
+        // Linear light acts on the unattenuated source. Composite the result
+        // with the authored layer opacity after evaluating the blend.
+        context.setAlpha(blend == .linearLight ? 1 : CGFloat(opacity) / 255)
+        let imageToScene = CGAffineTransform(a: flipX ? -1 : 1, b: 0, c: 0, d: flipY ? 1 : -1,
+            tx: flipX ? bounds.maxX : bounds.minX, ty: flipY ? bounds.minY : bounds.maxY)
+        let sceneToBitmap = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -CGFloat(left), ty: CGFloat(bottom))
+        context.concatenate(imageToScene.concatenating(projection).concatenating(sceneToBitmap))
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let bytes = data.assumingMemoryBound(to: UInt8.self)
         var coveredPixels = false
@@ -432,7 +446,16 @@ public struct ResourceImage: Sendable {
                 coveredPixels = true
                 let target = canvas[y][x]
                 func channel(_ source: UInt8, _ destination: UInt8) -> UInt8 {
-                    UInt8(clamping: Int(source) + (Int(destination) * (255 - alpha) + 127) / 255)
+                    let s = Int(source), d = Int(destination)
+                    switch blend {
+                    case .normal: return UInt8(clamping: s + (d * (255 - alpha) + 127) / 255)
+                    case .additive: return UInt8(clamping: s + d)
+                    case .linearLight:
+                        let unassociated = (s * 255 + alpha / 2) / alpha
+                        let mixed = min(255, max(0, d + 2 * unassociated - 255))
+                        let weight = (alpha * Int(opacity) + 127) / 255
+                        return UInt8((mixed * weight + d * (255 - weight) + 127) / 255)
+                    }
                 }
                 canvas[y][x] = SIMD4(channel(bytes[i + 2], target.x), channel(bytes[i + 1], target.y),
                                      channel(bytes[i], target.z), 255)
@@ -495,7 +518,7 @@ public struct ResourceImage: Sendable {
         return Self(image: image, format: "ARGB", notes: ["argb_mode_\(mode)_color_and_alpha"])
     }
 
-    private static func decodeStandard(_ data: Data, identifier: String,
+    static func decodeStandard(_ data: Data, identifier: String,
                                        maximumDimension: Int64 = 16_000, maximumPixels: Int64 = 16_000_000) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) == 1,

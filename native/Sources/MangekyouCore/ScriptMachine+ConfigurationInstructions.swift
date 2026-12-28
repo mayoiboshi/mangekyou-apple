@@ -4,56 +4,77 @@ extension ScriptMachine {
     mutating func queryLabelRead(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
+        defer { recordResearchLabelRead(record: record, outcome: step.labelHistoryReadOutcome) }
         try record.arity(0)
         guard entryScope == [ScriptStorage.lineLogHandle] else {
             throw ResourceError.rejected("read_status_query_requires_line_log_scope")
         }
         if currentStoryDialogueWasRead {
+            if researchLabelLogLineageEnabled {
+                step.researchLineLogLineageEvents.append(.init(step: executedSteps + 1,
+                    kind: "observed_dialogue_history_query", location: record.location,
+                    callDepth: step.storage.frames.count,
+                    frames: researchLineLogFrames(from: labelHistoryProbe.frames),
+                    returnedValue: 1, valueSource: "in_session_dialogue_history"))
+            }
             step.storage.clearResultBindings()
             try step.storage.resultInteger(1)
             step.labelHistoryReadOutcome = 1
             step.action = "label_read_status_observed_macos_dialogue"
             return
         }
-        // A missing entry has a native-backed result regardless
-        // of unrelated label-log entries: TLabelLog.Get returns
-        // -1, and the reader comparison yields unread (0). The
-        // local reader-key mapping remains inferred, so require a
-        // unique resolvable label and reject both known key forms
-        // if either is present; present-key comparison stays in
-        // the explicit research path below.
+        // Returning unread for a missing local candidate key is an inferred
+        // compatibility path; native key and reader-frame mapping remain unverified.
         let probe = labelHistoryProbe
+        let selected = probe.frames.first(where: {
+            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
+                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
+        })
+        var lineageEventIndex: Int?
+        if researchLabelLogLineageEnabled {
+            let keySHA256 = selected?.keyWithMarkerSHA256
+            let origin = researchLineLogValueOrigin(keySHA256: keySHA256, value: selected?.candidateStoredLine)
+            lineageEventIndex = step.researchLineLogLineageEvents.count
+            step.researchLineLogLineageEvents.append(.init(step: executedSteps + 1,
+                kind: "label_read_query", location: record.location,
+                callDepth: step.storage.frames.count,
+                frames: researchLineLogFrames(from: probe.frames),
+                normalizedKeySHA256: keySHA256,
+                withMarkerKeySHA256: selected?.keyWithMarkerSHA256,
+                withoutMarkerKeySHA256: selected?.keyWithoutMarkerSHA256,
+                previousValue: selected?.candidateStoredLine,
+                withMarkerValue: selected?.candidateStoredLine,
+                withoutMarkerValue: selected?.candidateStoredLineWithoutMarker,
+                relativeLine: selected?.relativeLine,
+                candidateReadStatus: selected?.candidateReadStatus,
+                valueSource: origin.source, sourceWriteStep: origin.step, sourceWriteEpoch: origin.epoch))
+        }
         if probe.frames.count == step.storage.frames.count,
-           let selected = probe.frames.first(where: {
-           $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
-                   $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
-           }), selected.uniqueLabel, selected.logicalPathAvailable,
+           let selected, selected.uniqueLabel, selected.logicalPathAvailable,
            selected.relativeLine.map({ $0 >= 0 }) == true,
            selected.keyMatchWithMarker == false, selected.keyMatchWithoutMarker == false,
            selected.candidateReadStatus == 0 {
             step.storage.clearResultBindings()
             try step.storage.resultInteger(0)
             step.labelHistoryReadOutcome = 0
+            if let lineageEventIndex { step.researchLineLogLineageEvents[lineageEventIndex].returnedValue = 0 }
             step.action = "label_read_status_missing_key_candidate"
             return
         }
-        // If either candidate key is present, exact reader-key
-        // formation and read-position mapping remain research-only.
+        // Present-key comparison remains opt-in because the native mapping
+        // and row comparison have not been resolved for this executable.
         guard allowLabelHistoryCandidate else {
             throw ResourceError.rejected("label_read_status_unsupported")
         }
         guard probe.frames.count == step.storage.frames.count,
-              let selected = probe.frames.first(where: {
-                  $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
-                      $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
-              }),
-              selected.uniqueLabel, selected.logicalPathAvailable,
+              let selected, selected.uniqueLabel, selected.logicalPathAvailable,
               let observed = selected.candidateReadStatus else {
             throw ResourceError.rejected("label_read_status_context_unsupported")
         }
         step.storage.clearResultBindings()
         try step.storage.resultInteger(observed)
         step.labelHistoryReadOutcome = observed
+        if let lineageEventIndex { step.researchLineLogLineageEvents[lineageEventIndex].returnedValue = observed }
         if observed == 0 && allowResearchSkipFrameCandidate { step.unreadLabelProbe = probe }
         step.action = "label_read_status_context_candidate"
     }
@@ -95,7 +116,7 @@ extension ScriptMachine {
             let (reference, data): (ScriptModuleReference, Data)
             do {
                 (reference, data) = try activeRepository.readResource("system/voice/voicedata.txt")
-            } catch ResourceError.rejected(let reason) where reason == "module_not_in_catalog" {
+            } catch ResourceError.rejected(let reason) where step.storage.isTitle02 && reason == "module_not_in_catalog" {
                 // title-02 ships the same CP932 act[] alias table as system/voice/voicedata.dat.
                 (reference, data) = try activeRepository.readResource("system/voice/voicedata.dat")
             }
@@ -409,8 +430,15 @@ extension ScriptMachine {
     mutating func writeClockField(_ step: inout ScriptStep) throws {
         let record = step.record
         try record.arity(0)
+        let previousValue = step.storage.engineField98
+        let wasUncertain = step.storage.researchZeroClockHistoryUncertain
         step.storage.engineField98 = 2
         step.storage.researchZeroClockHistoryUncertain = false
+        researchEngineField98WriteCount += 1
+        researchLastEngineField98Write = ResearchEngineField98WriteSnapshot(
+            sequence: executedSteps + 1, location: record.location, previousValue: previousValue,
+            zeroClockHistoryUncertainBefore: wasUncertain, value: 2,
+            zeroClockHistoryUncertainAfter: step.storage.researchZeroClockHistoryUncertain)
         step.action = "engine_field_98_write_candidate"
     }
 
@@ -423,6 +451,13 @@ extension ScriptMachine {
         let (sum, overflow) = step.storage.researchSkipTime.addingReportingOverflow(ticks)
         guard !overflow else { throw ResourceError.rejected("skip_time_overflow") }
         step.storage.researchSkipTime = sum
+        if scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive {
+            let (total, totalOverflow) = windowSkipRequestedTicks.addingReportingOverflow(Int64(ticks))
+            guard !totalOverflow else { throw ResourceError.rejected("window_skip_time_count_overflow") }
+            windowSkipRequestedTicks = total
+            if windowSkipFirstTimeRequest == nil { windowSkipFirstTimeRequest = record.location }
+            windowSkipLastTimeRequest = record.location
+        }
         step.action = "skip_time_accumulation_candidate"
     }
 }

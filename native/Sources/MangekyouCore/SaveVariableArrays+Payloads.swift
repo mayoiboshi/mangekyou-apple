@@ -81,11 +81,13 @@ extension SaveVariableArrays {
         let staticScale: SIMD3<Int32>?
         let alignment: SIMD2<Int32>
         struct DrawSettings: Encodable, Sendable {
+            let recordVersion: Int32
             let channel: Int32
             let inputMask: Int32
             let outputMask: Int32
             let tabOrder: Int32
             let textureFilter: Int32
+            let blendMode: Int32
         }
         let drawSettings: DrawSettings
         struct ActivePlacement: Encodable, Sendable {
@@ -124,7 +126,9 @@ extension SaveVariableArrays {
         // For standalone video, the native writer stores animation speed at
         // +0x810, the layer remainder at +0x814 and action time at +0x898.
         // Keep the earlier report fields for slots written by research builds.
+        let nativeActionIndex: Int32
         let nativeActionElapsed: Int32
+        let nativeV11AnimationSpeedBits: UInt32?
         var nativeAnimationSpeed: Int32 { rawActionClockRemainder }
         var nativeLayerRemainder: Int32 { rawAnimationSpeed }
         let layerAuxiliaryFlags: SaveReaderCursor.Reference
@@ -158,6 +162,7 @@ extension SaveVariableArrays {
         let drawableRectangle: [Int32]
         let stringOffsets: [Int]
         let textStrings: [SaveReaderCursor.Reference]
+        let v12TextTail: SaveReaderCursor.Reference?
         let rawTextCursor: Int32
         let rawTextMargins: [Int32]
         let rawKinsokuWordLength: Int32
@@ -172,6 +177,7 @@ extension SaveVariableArrays {
         let rawImageDrawGate: UInt8
         let rawImageEnableFlag: UInt8
         let rawButtonState: UInt8
+        let rawVolumeType: Int32
         let layerTiming: ImagePayload.LayerTiming
         let layerAuxiliaryFlags: SaveReaderCursor.Reference
         let rawActionIndex: Int32
@@ -191,10 +197,10 @@ extension SaveVariableArrays {
         // Keep raw user values in memory; reports expose only offsets and hashes.
         enum CodingKeys: String, CodingKey {
             case decodedOffset, imageLibraryOffset, imageSource, anchorName, fixedRecordOffset, drawableRectangle
-            case stringOffsets, textStrings, rawTextCursor, rawTextMargins, rawKinsokuWordLength, rawAsEnabled, rawApEnabled
+            case stringOffsets, textStrings, v12TextTail, rawTextCursor, rawTextMargins, rawKinsokuWordLength, rawAsEnabled, rawApEnabled
             case returnSpacing
             case userStrings, userIntegerReferences, soundNames, textureSlots
-            case rawImageDrawGate, rawImageEnableFlag, rawButtonState, rawCheckByte, rawLockByte
+            case rawImageDrawGate, rawImageEnableFlag, rawButtonState, rawVolumeType, rawCheckByte, rawLockByte
             case layerTiming, layerAuxiliaryFlags, rawActionIndex, rawActionElapsed, rawActionClockRemainder
             case rawActionSpeed, rawAnimationSpeed
             case spReference

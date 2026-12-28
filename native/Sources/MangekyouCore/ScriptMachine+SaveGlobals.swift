@@ -4,17 +4,24 @@ extension ScriptMachine {
     /// Encode the template's declared global bindings at the same suspension
     /// boundary used for the experimental thread writer.
     package func encodeTimedWaitGlobals(template: Data,
-                                        objectPayloads: [UInt64: Data] = [:]) throws -> Data {
+                                        objectPayloads: [UInt64: Data] = [:],
+                                        slotHeaderVersion: Int32 = 10,
+                                        savedVisualPaths: [String]? = nil, savedVisualPathFlag: UInt8 = 0) throws -> Data {
         guard liveSaveWait != nil else {
             throw ResourceError.rejected("save_globals_live_wait_outside_profile")
         }
-        let arrays = try SaveVariableArrays.readCalVal(state: template, at: 0)
+        let arrays = try SaveVariableArrays.readCalVal(state: template, at: 0, slotHeaderVersion: slotHeaderVersion)
         let covered = Set(arrays.records.map { Data(asciiLower($0.textFields[0]).utf8) })
         // Result registers are maintained by the interpreter and are separate
         // from ordinary CalVal declarations in the saved routine format.
         let resultKeys = Set(["resultint", "resultstr", "resultobj", "resultclkint", "resultsubint", "resultsubstr"]
             .map { Data($0.utf8) })
         let missing = Set(storage.global.keys).subtracting(covered).subtracting(resultKeys)
+        var visualRepository = repositoryForPreparation
+        if slotHeaderVersion == 11, let savedVisualPaths {
+            try visualRepository?.restoreSavedSearchPaths(savedVisualPaths, flag: savedVisualPathFlag)
+        }
+        let identityChecks = saveVisualJPEGCache == nil ? nil : SaveVisualResourceChecks()
         var encodedObjectPayloads = objectPayloads
         var visualPayloadIssues: [Data: String] = [:]
         var visualBindingKeys = missing
@@ -36,16 +43,21 @@ extension ScriptMachine {
                 for handle in handles where encodedObjectPayloads[handle] == nil {
                     if imageArray {
                         encodedObjectPayloads[handle] = try SaveVisualObjectEncoder.encodeImageObjectPayload(
-                            handle: handle, storage: storage, repository: repositoryForPreparation,
-                            jpegEncoder: saveTextureJPEGEncoder, researchVideoProfiles: researchVideoSaveProfiles)
+                            handle: handle, storage: storage, repository: visualRepository,
+                            jpegEncoder: saveTextureJPEGEncoder, jpegCache: saveVisualJPEGCache,
+                            identityChecks: identityChecks, researchVideoProfiles: researchVideoSaveProfiles,
+                            slotHeaderVersion: slotHeaderVersion, usesDefaultRandomTable: usesDefaultCameraRandomTable,
+                            resumeSourceFile: playbackStatus.currentLocation?.sourceFile)
                     } else if buttonArray {
                         encodedObjectPayloads[handle] = try SaveVisualObjectEncoder.encodeButtonObjectPayload(
                             handle: handle, storage: storage, repository: repositoryForPreparation,
-                            jpegEncoder: saveTextureJPEGEncoder)
+                            jpegEncoder: saveTextureJPEGEncoder, jpegCache: saveVisualJPEGCache,
+                            identityChecks: identityChecks)
                     } else {
                         encodedObjectPayloads[handle] = try SaveVisualObjectEncoder.encodeMessageObjectPayload(
                             handle: handle, storage: storage, repository: repositoryForPreparation,
-                            jpegEncoder: saveTextureJPEGEncoder)
+                            jpegEncoder: saveTextureJPEGEncoder, jpegCache: saveVisualJPEGCache,
+                            identityChecks: identityChecks)
                     }
                 }
             } catch {
@@ -73,12 +85,20 @@ extension ScriptMachine {
             let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage, newBindingKeys: aliasKeys)
             let decoded = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
             var staged = ScriptStorage()
-            guard try staged.stageSavedSoundAliases(decoded) == aliasKeys.count else {
+            // Owned global images are the lookup context for generated image aliases.
+            staged.images = storage.images
+            if let images = storage.global[Data("imo_image".utf8)] {
+                staged.global[Data("imo_image".utf8)] = images
+            }
+            let sounds = try staged.stageSavedSoundAliases(decoded)
+            let other = try staged.stageSavedObjectAliasReferences(decoded)
+            try staged.resolveSavedGlobalObjectAliases()
+            guard sounds + other == aliasKeys.count else {
                 throw ResourceError.rejected("save_sound_alias_roundtrip_count")
             }
             for key in aliasKeys {
                 guard staged.global[key]?.elements == storage.global[key]?.elements,
-                      staged.savedSoundAliasTexts(key) == storage.savedSoundAliasTexts(key) else {
+                      staged.savedObjectAliasTexts(key) == storage.savedObjectAliasTexts(key) else {
                     throw ResourceError.rejected("save_sound_alias_roundtrip_mismatch")
                 }
             }
@@ -361,21 +381,26 @@ extension ScriptMachine {
             throw ResourceError.rejected(
                 "save_globals_template_missing_bindings: count=\(missingObjects.count) \(detail) missing=\(missingBindingDetails) visual_payload_issues=\(payloadIssueDetail)")
         }
-        return try SaveVariableArrays.encodeCalValValues(template: template, storage: storage,
-                                                         newBindingKeys: newBindingKeys,
-                                                         objectPayloads: encodedObjectPayloads)
+        let encoded = try SaveWorkTrace.measure("save_global_values") {
+            try SaveVariableArrays.encodeCalValValues(template: template, storage: storage,
+                newBindingKeys: newBindingKeys, objectPayloads: encodedObjectPayloads, slotHeaderVersion: slotHeaderVersion)
+        }
+        try SaveWorkTrace.measure("save_global_identity_verify") { try identityChecks?.verify() }
+        return encoded
     }
 
-    package func encodeTimedWaitSystemFields(template: Data) throws -> Data {
+    package func encodeTimedWaitSystemFields(template: Data, slotHeaderVersion: Int32 = 10) throws -> Data {
         guard liveSaveWait != nil else {
             throw ResourceError.rejected("save_system_fields_live_wait_outside_profile")
         }
         let updated = try SaveEngineState.replacingSystemFields(in: template, at: 0, names: storage.systemNameSlots,
             releaseArgument: storage.systemReleaseArgument,
             formCloseSaveFilename: storage.formCloseSaveFilename,
-            lockMask: storage.systemLockMask, customLockMask: storage.systemCustomLockMask)
+            lockMask: storage.systemLockMask, customLockMask: storage.systemCustomLockMask,
+            slotHeaderVersion: slotHeaderVersion)
         let checkpoints = (primarySaveRequest?.memoryOptions ?? 0) & 1 == 0 ? storage.serializedMemoryCheckpoints : []
-        return try SaveEngineState(state: updated, at: 0).replacingMemoryCheckpoints(in: updated, with: checkpoints)
+        return try SaveEngineState(state: updated, at: 0, slotHeaderVersion: slotHeaderVersion)
+            .replacingMemoryCheckpoints(in: updated, with: checkpoints)
     }
 
     /// The native slot writer stores seven live system name slots followed by

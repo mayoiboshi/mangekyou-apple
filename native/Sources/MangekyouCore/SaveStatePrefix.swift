@@ -54,8 +54,8 @@ package struct SaveStatePrefix: Encodable, Sendable {
             guard seconds.isFinite, seconds >= 0 else { return nil }
             return Double(seconds)
         }
-        // Copied from player +0x508/+0x509 by 0x5a071a–0x5a0734 and
-        // restored before the stream reload at 0x5a04d0–0x5a04de.
+        // Copied from player +0x508/+0x509 at 0x5c3bb6..0x5c3bd0
+        // and restored at 0x5c3970..0x5c397a.
         let rawPlayerFlag508: UInt8
         let rawPlayerFlag509: UInt8
         // The native writer copies the delayed volume and pan triplets from
@@ -86,7 +86,7 @@ package struct SaveStatePrefix: Encodable, Sendable {
         }
 
         var savedPanDelay: (targetBits: Int32, durationBits: Int32, delay: Int32)? {
-            // 0x5a0589 exits both delay branches when the volume gate is closed.
+            // 0x5c3a20 exits both delay branches when the volume gate is closed.
             let frames = rawPlayerStateWords510To524[5]
             guard rawPlayerStateWords510To524[2] > 0, frames > 0 else { return nil }
             let remaining = (Double(frames) * 1_000 / 44_100).rounded(.toNearestOrEven)
@@ -107,8 +107,9 @@ package struct SaveStatePrefix: Encodable, Sendable {
 
         /// Update playback fields of an existing streaming record. The caller
         /// verifies the resource identity and supplies the measured host cursor.
-        static func replacingPlayback(in template: Data, milliseconds: Int32, repeats: Int32?,
-                                      volume: Int32, pan: Int32, clearDelayedControls: Bool = false) throws -> Data {
+        static func replacingPlayback(in template: Data, milliseconds: Int32, seekSeconds: Float? = nil,
+                                      repeats: Int32?, volume: Int32, pan: Int32,
+                                      clearDelayedControls: Bool = false) throws -> Data {
             guard template.count == 131, milliseconds >= 0 else {
                 throw ResourceError.rejected("saved_stream_write_outside_profile")
             }
@@ -118,8 +119,9 @@ package struct SaveStatePrefix: Encodable, Sendable {
                   repeats.map({ mode >= 2 && $0 >= -1 }) ?? (mode == 1) else {
                 throw ResourceError.rejected("saved_stream_write_outside_profile")
             }
-            let seconds = Float(Double(milliseconds) / 1000)
-            guard (Double(seconds) * 1000).rounded(.toNearestOrEven) == Double(milliseconds) else {
+            let seconds = seekSeconds ?? Float(Double(milliseconds) / 1000)
+            guard seconds.isFinite, seconds >= 0,
+                  (Double(seconds) * 1000).rounded(.toNearestOrEven) == Double(milliseconds) else {
                 throw ResourceError.rejected("saved_stream_write_seek_precision")
             }
             var record = Data(template)
@@ -131,7 +133,7 @@ package struct SaveStatePrefix: Encodable, Sendable {
             replace(0x1d, with: UInt32(bitPattern: pan))
             if let repeats { replace(0x27, with: UInt32(bitPattern: repeats)) }
             if clearDelayedControls {
-                // 0x5a0584 and 0x5a05b6 restore delayed controls from these
+                // 0x5c3a20..0x5c3a7f restore delayed controls from these
                 // counters. The live writer uses this only after checking that
                 // neither local control has a timed or delayed request.
                 replace(0x33, with: 0)
@@ -141,7 +143,7 @@ package struct SaveStatePrefix: Encodable, Sendable {
         }
 
         init(bytes: UnsafeRawBufferPointer, start: Int) {
-            // 0x5a04e4 gates reload on +0x10, then passes +0x11 to
+            // 0x5c3980 gates reload on +0x10, then passes +0x11 to
             // the loader and scales the float at +0x15 before seeking.
             rawMode = bytes[start + 0x10]
             rawLoadOption = bytes[start + 0x11]
@@ -157,10 +159,10 @@ package struct SaveStatePrefix: Encodable, Sendable {
                 fromByteOffset: start + 0x08, as: Int32.self))
             rawPanControlArgumentAt21 = Int32(littleEndian: bytes.loadUnaligned(
                 fromByteOffset: start + 0x21, as: Int32.self))
-            // 0x5a053e and 0x5a0560 pass these values to the volume and pan setters.
+            // 0x5c39c4..0x5c3a06 pass values to the volume and pan setters.
             resumeVolume = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 4, as: Int32.self))
             resumePan = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 0x1d, as: Int32.self))
-            // 0x5a056f–0x5a057f passes record +0x27 to the play endpoint for modes >= 2.
+            // 0x5c3a0b..0x5c3a1b passes record +0x27 for modes >= 2.
             resumeRepeatCount = rawMode >= 2
                 ? Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 0x27, as: Int32.self)) : nil
         }

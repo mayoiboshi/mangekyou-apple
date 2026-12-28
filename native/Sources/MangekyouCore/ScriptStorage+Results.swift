@@ -83,6 +83,12 @@ extension ScriptStorage {
     /// so reading an existing slot after a clear yields the default value
     /// rather than an unbound-name error.
     mutating func clearResultBindings() {
+        guard isTitle02 else {
+            for name in ["resultstr", "resultint", "resultobj"] {
+                global.removeValue(forKey: Data(name.utf8))
+            }
+            return
+        }
         for (name, replacement) in [
             ("resultstr", ScriptValue.string("")),
             ("resultint", .integer(0)),
@@ -149,7 +155,7 @@ extension ScriptStorage {
             guard case .object(let handle) = value else {
                 throw ResourceError.rejected("saved_result_object_kind_unsupported")
             }
-            if handle == Self.nullHandle { return "" }
+            if isTitle02 && handle == Self.nullHandle { return "" }
             guard lists[handle] != nil || tables[handle] != nil else {
                 throw ResourceError.rejected("saved_result_object_kind_unsupported")
             }

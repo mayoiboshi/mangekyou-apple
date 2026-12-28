@@ -192,8 +192,9 @@ extension ScriptMachine {
                 // inferred title-02: data6.pack/scenario/root.s:6 calls
                 // \sub,@@!GameValueReset,"value.s" relative to its own logical
                 // directory. Resolve like other resource references before loading.
-                let resolvedFile = try activeRepository.catalog.resourcePath(
-                    file, currentSourceFile: record.location.sourceFile)
+                let resolvedFile = try step.storage.isTitle02
+                    ? activeRepository.catalog.resourcePath(file, currentSourceFile: record.location.sourceFile)
+                    : file
                 pendingModuleCandidates = try activeRepository.catalog.variants(for: resolvedFile)
                 step.nextProgram = try activeRepository.load(resolvedFile)
             }
@@ -355,9 +356,10 @@ extension ScriptMachine {
             pendingButton = nil
             pendingClick = false
             pendingLoadEscape = false
+            pendingAlbumViewerKey = nil
             pendingDialogueLogNavigation = nil
             pendingDialogueLogWheel = nil
-            syntheticBarCallbackActive = false
+            barInputCallbackActive = false
             callbackElapsedTicks = nil
             pointerPosition = nil
             if stopCallback != nil { phase = .waitingForEvent }

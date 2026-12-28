@@ -1,7 +1,36 @@
 import Foundation
 
+package struct ResearchDialogueSkipClockState: Encodable, Sendable {
+    let usesLiveDialogueSkipClock: Bool
+    let liveDialogueSkipIsActive: Bool
+    let systemPlayMode: Int32
+    let linkedPrimaryPlayMode: Int32?
+    package let engineField98: Int32?
+    package let pendingSkipTicks: Int32
+    package let zeroWaitClockPending: Bool
+    package let zeroClockHistoryUncertain: Bool
+    let waitZeroClockFrames: Int
+    let skipTimeConsumed: Int64
+}
+
 extension ScriptMachine {
+    package var researchDialogueSkipClockState: ResearchDialogueSkipClockState {
+        .init(usesLiveDialogueSkipClock: usesLiveDialogueSkipClock,
+              liveDialogueSkipIsActive: liveDialogueSkipIsActive,
+              systemPlayMode: storage.systemPlayMode,
+              linkedPrimaryPlayMode: storage.linkedPrimaryPlayMode,
+              engineField98: storage.engineField98,
+              pendingSkipTicks: storage.researchSkipTime,
+              zeroWaitClockPending: researchZeroWaitClockPending,
+              zeroClockHistoryUncertain: storage.researchZeroClockHistoryUncertain,
+              waitZeroClockFrames: researchWaitZeroClockFrames,
+              skipTimeConsumed: researchSkipTimeConsumed)
+    }
     public mutating func advanceDialoguePlaybackClock(ticks: Int32) throws {
+        if canResumeAutoVoiceWait {
+            try dispatchStopCallback()
+            return
+        }
         guard dialoguePlaybackClockActive else { return }
         let elapsed = try sampleLiveDialogueSkipClock(ticks: ticks)
         try dispatchStopCallback(elapsedTicks: elapsed)
@@ -43,6 +72,58 @@ extension ScriptMachine {
         return observedReadDialogueKeys.contains(ObservedDialogueReadHistory.key(for: position))
     }
 
+    package var researchDialogueSkipSnapshot: ResearchDialogueSkipSnapshot {
+        let selected = labelHistoryProbe.frames.first {
+            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
+                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
+        }
+        let mode = try? storage.read("#SkipMode").integer
+        let storyRead = currentStoryDialogueWasRead
+        let skipAllowed = allowsDialogueSkipAtCurrentWait
+        let baseButtonAvailable = researchWindowSkipButton != nil
+        let callbackButtonAvailable = stopCallbackButtons.values.contains {
+            $0.array == "sysbutton" && $0.index == 3
+        }
+        let decisionSource: String
+        if mode == 0 {
+            decisionSource = "skip_mode_all"
+        } else if mode == 1 && storyRead {
+            decisionSource = "observed_dialogue_history"
+        } else if mode == 1 && selected?.uniqueLabel == true && selected?.logicalPathAvailable == true &&
+                    selected?.candidateReadStatus == 1 {
+            decisionSource = "label_log_candidate"
+        } else if mode == 1 {
+            decisionSource = "unread_or_label_context_unsupported"
+        } else {
+            decisionSource = "skip_mode_missing_or_unknown"
+        }
+        return ResearchDialogueSkipSnapshot(
+            location: playbackStatus.currentLocation,
+            callbackLocation: researchStopCallbackLocation,
+            phase: phase.rawValue,
+            playMode: researchMessageWaitPlayMode,
+            hasScopedStop: hasScopedStop,
+            isAutoWait: isResearchMessageAutoWait,
+            isTextWait: isResearchMessageTextWait,
+            isStoryChoiceWait: isWaitingForStoryChoice,
+            skipMode: mode,
+            observedDialogueHistoryCount: observedReadDialogueKeys.count,
+            currentStoryDialogueWasRead: storyRead,
+            selectedLabelFrame: selected?.position,
+            selectedLabelKeySHA256: selected?.keyWithMarkerSHA256,
+            selectedLabelRelativeLine: selected?.relativeLine,
+            selectedLabelStoredValue: selected?.candidateStoredLine,
+            selectedLabelCandidateReadStatus: selected?.candidateReadStatus,
+            selectedLabelUnique: selected?.uniqueLabel,
+            selectedLabelLogicalPathAvailable: selected?.logicalPathAvailable,
+            skipAllowed: skipAllowed,
+            hidesUnreadSkipButton: hidesUnreadDialogueSkipButton,
+            skipButtonStorageEligible: baseButtonAvailable,
+            skipButtonCallbackAvailable: callbackButtonAvailable,
+            skipUnavailableReason: researchWindowSkipUnavailableReason,
+            decisionSource: decisionSource)
+    }
+
     public mutating func loadLocalDialogueHistory(from directory: SafeDirectory) throws {
         mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.load(from: directory))
     }
@@ -69,10 +150,36 @@ extension ScriptMachine {
         return nil
     }
 
+    package var researchCurrentStoryDialoguePosition: ScriptLocation? { currentStoryDialoguePosition }
+
+    package var visibleStoryDialogueBody: String? {
+        guard let body = recentDialogueHistory.last?.text,
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let visible = messageTextLayers.filter(\.isVisible)
+        if visible.contains(where: { $0.text.contains(body) }) { return body }
+        // The log retains script markup while the message surface contains
+        // ruby base text. Resolve only a fully parsed, observed ruby string.
+        guard let output = try? ScriptStorage.MessageObject.parseOutput(body),
+              output.contains(where: { if case .ruby = $0 { return true }; return false }) else { return nil }
+        var plain = ""
+        for item in output {
+            switch item {
+            case .text(let text): plain += text
+            case .ruby(let base, _): plain += base
+            case .directive("n", let operands) where operands.isEmpty: plain += "\n"
+            case .directive(let name, _) where ["f", "rf", "s", "rs", "c", "rc", "pi", "rpi", "rp", "spd"].contains(name):
+                continue
+            default: return nil
+            }
+        }
+        guard !plain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              visible.contains(where: { $0.text.contains(plain) }) else { return nil }
+        return plain
+    }
 
     package mutating func acknowledgeVisibleDialogueForReadHistory() -> String? {
         guard isResearchMessageAutoWait, storage.systemPlayMode == 0 || isDialogueAutoActive,
-              hasVisibleMessageSurface,
+              visibleStoryDialogueBody != nil,
               let position = currentStoryDialoguePosition,
               observedReadDialogueKeys.count < ObservedDialogueReadHistory.maximumCount else { return nil }
         let key = ObservedDialogueReadHistory.key(for: position)
@@ -86,12 +193,52 @@ extension ScriptMachine {
 
     /// Host presentation candidate for the audited dialogue text wait. The
     /// interpreter's output remains pending until the host completes the wait.
+    package var researchMessageSpeedSetting: Int32 {
+        let configured = try? storage.configuration?.value(for: "MessageSpeed")
+        return storage.configMessageOverrides["MessageSpeed"] ??
+            configured.flatMap(ScriptExpression.integerTextCache) ?? 10
+    }
+
+    package var researchMessageAlphaSettings: [String: Int32] {
+        storage.configMessageOverrides.filter { $0.key.hasPrefix("MessageAlpha") }
+    }
+
+    package var researchMessageAlphaNeedsRendering: Bool { storage.configMessageAlphaNeedsRendering }
+
     public func pendingDialoguePresentation() throws
         -> (messages: [MessageTextLayer], millisecondsPerStep: Int32, canCompleteWithTap: Bool)? {
+        try pendingDialoguePresentation(virtualStepMilliseconds: nil)
+    }
+
+    /// A bounded host-clock experiment. The configured message speed and
+    /// script state remain unchanged.
+    package func researchPendingDialoguePresentation(virtualStepMilliseconds: Int32) throws
+        -> (messages: [MessageTextLayer], millisecondsPerStep: Int32, canCompleteWithTap: Bool)? {
+        guard (1...100).contains(virtualStepMilliseconds) else {
+            throw ResourceError.rejected("text_layout_virtual_interval_outside_profile")
+        }
+        return try pendingDialoguePresentation(virtualStepMilliseconds: virtualStepMilliseconds)
+    }
+
+    // The manual play mode can use the AutoOnStop callback while it is
+    // presenting queued text. Keep that case separate from the public probe.
+    package func pendingStoryRealtimeDialoguePresentation() throws
+        -> (messages: [MessageTextLayer], millisecondsPerStep: Int32, canCompleteWithTap: Bool)? {
+        guard isResearchMessageTextWait || (isResearchMessageAutoWait && researchMessageWaitPlayMode == 0) else {
+            return nil
+        }
+        return try projectPendingDialoguePresentation(virtualStepMilliseconds: nil)
+    }
+
+    private func pendingDialoguePresentation(virtualStepMilliseconds: Int32?) throws
+        -> (messages: [MessageTextLayer], millisecondsPerStep: Int32, canCompleteWithTap: Bool)? {
         guard isResearchMessageTextWait, (0...2).contains(researchMessageWaitPlayMode) else { return nil }
-        let configured = try storage.configuration?.value(for: "MessageSpeed")
-        let speed = storage.configMessageOverrides["MessageSpeed"] ??
-            configured.flatMap(ScriptExpression.integerTextCache) ?? 10
+        return try projectPendingDialoguePresentation(virtualStepMilliseconds: virtualStepMilliseconds)
+    }
+
+    private func projectPendingDialoguePresentation(virtualStepMilliseconds: Int32?) throws
+        -> (messages: [MessageTextLayer], millisecondsPerStep: Int32, canCompleteWithTap: Bool)? {
+        let speed = virtualStepMilliseconds ?? researchMessageSpeedSetting
         guard speed > 0 else { return nil }
         let messages = try storage.messages.keys.sorted().compactMap { handle -> MessageTextLayer? in
             guard var message = storage.messages[handle], message.enabled, !message.pendingOutput.isEmpty else { return nil }
@@ -106,6 +253,7 @@ extension ScriptMachine {
     /// Consume queued message operations for headless execution.
     public mutating func commitHeadlessMessageOutput() throws -> Bool {
         guard hasScopedStop else { return false }
+        let skipHandoffBefore = researchSkipHandoffHostSnapshot()
         var messages = storage.messages
         var committed = false
         for handle in messages.keys {
@@ -115,6 +263,10 @@ extension ScriptMachine {
             committed = true
         }
         if committed { storage.messages = messages }
+        if committed, let skipHandoffBefore {
+            recordResearchSkipHandoff("host_headless_commit", before: skipHandoffBefore,
+                details: ["committed": committed])
+        }
         return committed
     }
 
@@ -140,6 +292,10 @@ extension ScriptMachine {
 
     package mutating func cancelLiveDialogueSkip() {
         guard liveDialogueSkipIsActive else { return }
+        resetDialogueSkip()
+    }
+
+    mutating func resetDialogueSkip() {
         storage.systemPlayMode = 0
         storage.researchSystemSkip = false
     }

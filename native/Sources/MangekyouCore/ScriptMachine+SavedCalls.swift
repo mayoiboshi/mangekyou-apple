@@ -118,7 +118,7 @@ extension ScriptMachine {
         var positions: [Int: ScriptLocation] = [:]
         for block in blocks {
             let (position, _, _, resolvedAnchor, _, _) = try SaveReaderCursor.routineReturnPosition(
-                block, in: state, repository: &pinned)
+                block, in: state, repository: &pinned, slotHeaderVersion: slotHeaderVersion)
             guard resolvedAnchor == anchor else {
                 throw ResourceError.rejected("saved_active_control_anchor_not_matched")
             }

@@ -62,7 +62,11 @@ package struct SaveVariableArrays {
         var issue: String?
     }
 
-    static func inspectValIdx(state: Data, at offset: Int, visit: ((Int, Int, Self) -> Void)?) throws -> IndexedSummary {
+    static func inspectValIdx(state: Data, at offset: Int, inspectVersion11: Bool = false,
+                                      visit: ((Int, Int, Self) -> Void)?) throws -> IndexedSummary {
+        guard (0...state.count).contains(offset) else {
+            throw ResourceError.rejected("invalid_validx_offset")
+        }
         let start = state.startIndex + offset
         let tag = state[start..<min(start + 8, state.endIndex)]
         guard tag.prefix(while: { $0 != 0 }).elementsEqual("ValIdx".utf8) else {
@@ -84,7 +88,7 @@ package struct SaveVariableArrays {
         var objects = 0
         var spans: [IndexedSummary.GroupSpan] = []
         for slot in 0..<count {
-            let group = try Self(state: state, decodedOffset: cursor)
+            let group = try Self(state: state, decodedOffset: cursor, inspectVersion11: inspectVersion11)
             visit?(slot, cursor, group)
             spans.append(.init(decodedOffset: cursor, byteLength: group.nextDecodedOffset - cursor))
             cursor = group.nextDecodedOffset
@@ -148,7 +152,8 @@ package struct SaveVariableArrays {
         return Summary(decodedOffset: offset, integerArrayCount: integerCount,
                        stringArrayCount: stringCount, objectArrayCount: objectCount, absentValueCount: absentCount, buttonPayloads: buttonPayloads, imagePayloads: imagePayloads, messagePayloads: messagePayloads, timerPayloads: timerPayloads,
                        nextDecodedOffset: nextDecodedOffset,
-                       indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset, visit: visitIndexedGroup))
+                       indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset,
+                                                       inspectVersion11: inspectVersion11, visit: visitIndexedGroup))
     }
 
     let records: [Record]
@@ -316,7 +321,9 @@ package struct SaveVariableArrays {
                             var rawAnimationSpeed: Int32 = 100
                             var nativeActionIndex: Int32 = 0
                             var nativeActionElapsed: Int32 = 0
+                            var nativeV11AnimationSpeedBits: UInt32?
                             var rawButtonSP: [Int32] = [0, 0]
+                            var rawButtonVolumeType: Int32?
                             var buttonSPReference: SaveReaderCursor.Reference?
                             var rawPlacementMode: UInt8 = 0
                             var rawPlacementStrength: Int32 = 0
@@ -407,10 +414,12 @@ package struct SaveVariableArrays {
                                     }
                                     if isImage {
                                         imageAlignment = SIMD2(field(0x8f1), field(0x8f5))
-                                        imageDrawSettings = .init(channel: field(0x8a0), inputMask: field(0x8bd),
-                                            outputMask: field(0x8c1), tabOrder: field(0x8cd), textureFilter: field(0x9b9))
+                                        imageDrawSettings = .init(recordVersion: field(0), channel: field(0x8a0), inputMask: field(0x8bd),
+                                            outputMask: field(0x8c1), tabOrder: field(0x8cd), textureFilter: field(0x9b9),
+                                            blendMode: field(0x9b5))
                                     }
                                     if isButton {
+                                        rawButtonVolumeType = field(0x8b0)
                                         rawButtonSP = [field(0x8c5), field(0x8c9)]
                                         let range = (start + 0x8c5)..<(start + 0x8cd)
                                         buttonSPReference = .init(decodedOffset: range.lowerBound, length: range.count,
@@ -445,6 +454,11 @@ package struct SaveVariableArrays {
                                         rawAnimationSpeed = field(0x814)
                                         // 0x5abe21–0x5abe27 restores +0x898 to the manager's action clock.
                                         nativeActionElapsed = field(0x898)
+                                        if isImage, inspectVersion11, field(0) == 11 {
+                                            // Fifth-title reader 0x5cf689 uses the float at
+                                            // +0xa46 in image record version 11.
+                                            nativeV11AnimationSpeedBits = UInt32(bitPattern: field(0xa46))
+                                        }
                                     }
                                     if isImage {
                                         // 0x5ab74e multiplies the stored alpha into the draw command.
@@ -518,7 +532,9 @@ package struct SaveVariableArrays {
                                     throw ResourceError.rejected("missing_saved_image_fixed_record")
                                 }
                                 return ObjectElement(reference: reference, payload: nil, buttonPayload: nil,
-                                    imagePayload: .init(baseRecordWord: baseRecordWord, fixedRecord: imageFixedRecord, userIntegerReferences: buttonUserIntegerReferences, userIntegerWords: buttonUserIntegerWords, userStrings: buttonUserStrings, layerTiming: imageLayerTiming, staticPlacement: imageStaticPlacement, staticScale: imageStaticScale, alignment: imageAlignment, drawSettings: imageDrawSettings, activePlacement: activePlacement, generatorGroup: imageGeneratorGroup, generatorGroupRecords: imageGeneratorGroupRecords, filterNames: imageFilterNames, opacityTransition: imageOpacityTransition, staticOpacity: imageStaticOpacity, textureSlots: imageTextureSlots, rawActionIndex: rawActionIndex, rawActionElapsed: rawActionElapsed, rawActionClockRemainder: rawActionClockRemainder, rawActionSpeed: rawActionSpeed, rawAnimationSpeed: rawAnimationSpeed, nativeActionElapsed: nativeActionElapsed, layerAuxiliaryFlags: imageLayerAuxiliaryFlagsReference, drawGate: imageDrawGate, enableFlag: imageEnableFlag, miFlag: imageMIFlag, decodedOffset: objectOffset, byteLength: offset - objectOffset,
+                                    imagePayload: .init(baseRecordWord: baseRecordWord, fixedRecord: imageFixedRecord, userIntegerReferences: buttonUserIntegerReferences, userIntegerWords: buttonUserIntegerWords, userStrings: buttonUserStrings, layerTiming: imageLayerTiming, staticPlacement: imageStaticPlacement, staticScale: imageStaticScale, alignment: imageAlignment, drawSettings: imageDrawSettings, activePlacement: activePlacement, generatorGroup: imageGeneratorGroup, generatorGroupRecords: imageGeneratorGroupRecords, filterNames: imageFilterNames, opacityTransition: imageOpacityTransition, staticOpacity: imageStaticOpacity, textureSlots: imageTextureSlots, rawActionIndex: rawActionIndex, rawActionElapsed: rawActionElapsed, rawActionClockRemainder: rawActionClockRemainder, rawActionSpeed: rawActionSpeed, rawAnimationSpeed: rawAnimationSpeed, nativeActionIndex: nativeActionIndex, nativeActionElapsed: nativeActionElapsed,
+                                                        nativeV11AnimationSpeedBits: nativeV11AnimationSpeedBits,
+                                                        layerAuxiliaryFlags: imageLayerAuxiliaryFlagsReference, drawGate: imageDrawGate, enableFlag: imageEnableFlag, miFlag: imageMIFlag, decodedOffset: objectOffset, byteLength: offset - objectOffset,
                                                         imageSource: imageSource, anchorName: imageAnchorName, rawPlacementMode: rawPlacementMode,
                                                         rawPlacementStrength: rawPlacementStrength))
                             }
@@ -544,9 +560,11 @@ package struct SaveVariableArrays {
                                 }
                                 return start
                             }
+                            var v12TextTail: SaveReaderCursor.Reference?
                             if inspectVersion11,
                                fixed.withUnsafeBytes({ Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }) == 12 {
                                 // 0x69e0b8 calls the v12 message tail reader at 0x69b2ec.
+                                let tailStart = offset
                                 guard try integer() == 1 else {
                                     throw ResourceError.rejected("unsupported_saved_message_tail_version")
                                 }
@@ -564,6 +582,10 @@ package struct SaveVariableArrays {
                                 for _ in 0..<entries {
                                     _ = try string()
                                     _ = try integer()
+                                }
+                                if isButton {
+                                    let tail = Data(state[(state.startIndex + tailStart)..<(state.startIndex + offset)])
+                                    v12TextTail = .init(decodedOffset: tailStart, length: tail.count, sha256: tail.sha256Hex)
                                 }
                             }
                             if isMessage {
@@ -601,14 +623,15 @@ package struct SaveVariableArrays {
                             }
                             let checkByte = buttonVersion == 10 ? buttonRecord[buttonRecord.startIndex + 8] : nil
                             let lockByte = buttonVersion == 10 ? buttonRecord[buttonRecord.startIndex + 9] : nil
-                            guard let imageLayerTiming, let imageLayerAuxiliaryFlagsReference, let buttonSPReference else {
+                            guard let imageLayerTiming, let imageLayerAuxiliaryFlagsReference, let buttonSPReference,
+                                  let rawButtonVolumeType else {
                                 throw ResourceError.rejected("missing_saved_button_layer_state")
                             }
                             return ObjectElement(reference: reference, payload: nil,
                                 buttonPayload: .init(decodedOffset: objectOffset, baseRecordWord: baseRecordWord,
                                     imageLibraryOffset: libraryOffset, imageSource: imageSource, anchorName: imageAnchorName,
                                     fixedRecordOffset: fixedOffset, drawableRectangle: rectangle, stringOffsets: strings,
-                                    textStrings: textReferences,
+                                    textStrings: textReferences, v12TextTail: v12TextTail,
                                     rawTextCursor: fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x44, as: Int32.self)) },
                                     rawTextMargins: fixed.withUnsafeBytes { bytes in [0x90, 0x94].map { Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int32.self)) } },
                                     rawKinsokuWordLength: fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x8c, as: Int32.self)) },
@@ -620,6 +643,7 @@ package struct SaveVariableArrays {
                                     textureSlots: imageTextureSlots,
                                     rawImageDrawGate: imageDrawGate, rawImageEnableFlag: imageEnableFlag,
                                     rawButtonState: fixed[fixed.startIndex + 0x98],
+                                    rawVolumeType: rawButtonVolumeType,
                                     layerTiming: imageLayerTiming, layerAuxiliaryFlags: imageLayerAuxiliaryFlagsReference,
                                     rawActionIndex: rawActionIndex, rawActionElapsed: rawActionElapsed,
                                     rawActionClockRemainder: rawActionClockRemainder, rawActionSpeed: rawActionSpeed,

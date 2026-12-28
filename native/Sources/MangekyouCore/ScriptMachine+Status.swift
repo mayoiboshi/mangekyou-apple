@@ -48,13 +48,24 @@ extension ScriptMachine {
             var withMarker: Bool?, withoutMarker: Bool?
             var candidateStatus: Int32?
             var storedLine: Int32?
+            var storedLineWithoutMarker: Int32?
+            var keyWithMarkerSHA256: String?
+            var keyWithoutMarkerSHA256: String?
             let relative = anchor.flatMap { script.candidateLabelRelativeLine(anchor: $0, position: position) }
             if readerEligible, let label, let path {
                 let base = asciiLower(path.replacingOccurrences(of: "/", with: "\\"))
-                let value = storage.lineLogValues[Data(asciiLower(base + "@@" + label).utf8)]
+                let markedKey = Data(asciiLower(base + "@@" + label).utf8)
+                let plainKey = Data(asciiLower(base + label).utf8)
+                let value = storage.lineLogValues[markedKey]
+                let plainValue = storage.lineLogValues[plainKey]
                 storedLine = value
+                storedLineWithoutMarker = plainValue
                 withMarker = value != nil
-                withoutMarker = storage.lineLogValues[Data(asciiLower(base + label).utf8)] != nil
+                withoutMarker = plainValue != nil
+                if researchLabelLogLineageEnabled {
+                    keyWithMarkerSHA256 = markedKey.sha256Hex
+                    keyWithoutMarkerSHA256 = plainKey.sha256Hex
+                }
                 if let relative, relative >= 0, let line = Int32(exactly: relative) {
                     candidateStatus = (value ?? -1) > line ? 1 : 0
                 }
@@ -65,7 +76,9 @@ extension ScriptMachine {
                 readerEligibleLabel: readerEligible, uniqueLabel: unique,
                 logicalPathAvailable: path != nil, keyMatchWithMarker: withMarker,
                 keyMatchWithoutMarker: withoutMarker, candidateReadStatus: candidateStatus,
-                candidateStoredLine: storedLine, relativeLine: relative)
+                candidateStoredLine: storedLine, candidateStoredLineWithoutMarker: storedLineWithoutMarker,
+                keyWithMarkerSHA256: keyWithMarkerSHA256, keyWithoutMarkerSHA256: keyWithoutMarkerSHA256,
+                relativeLine: relative)
         }
         return LabelHistoryProbe(frames: frames)
     }
@@ -81,10 +94,12 @@ extension ScriptMachine {
 
     public var summary: ScriptMachineSummary {
         let records = program.document.records
-        return ScriptMachineSummary(status: phase == .stopped ? .unsupported : .inferred,phase: phase,
+        var result = ScriptMachineSummary(status: phase == .stopped ? .unsupported : .inferred,phase: phase,
             steps: executedSteps,currentLocation: pc < records.count ? records[pc].location : nil,
             stopReason: stopReason,saveWriteIssue: lastSaveWriteIssue,
             unboundScalarNameSHA256: unboundScalarNameSHA256,
+            unboundScalarLookupKind: unboundScalarLookupKind,
+            unboundScalarLookupIndex: unboundScalarLookupIndex,
             displayConfigurationHostStatus: storage.configDisplayNeedsHostUpdate ? .unsupported :
                 (storage.configDisplayHostApplied ? .verified : .notTested),
             displayRefreshRequested: storage.configDisplayRefreshRequested,
@@ -106,6 +121,12 @@ extension ScriptMachine {
                     entries: sourceCoverage.values.sorted { $0.firstStep < $1.firstStep },
                     truncated: sourceCoverageTruncated)
             })
+        if researchLabelLogLineageEnabled {
+            result.researchLabelLogLineageDiagnostics = ResearchLineLogLineageDiagnostics(
+                eventLimit: Self.researchLineLogLineageEventLimit,
+                events: researchLabelLogLineageEvents, eventsOmitted: researchLabelLogLineageEventsOmitted)
+        }
+        return result
     }
 
     package var displayConfigurationHostRequest: DisplayConfigurationHostRequest? {

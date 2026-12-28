@@ -35,14 +35,19 @@ extension ScriptRecord {
         return "reader_prefix_\(command)_candidate"
     }
 
-    /// `\bsub`: the original handler takes two operands: a BREGEXP
-    /// substitution specification (`s/pattern/replacement/flags`) and the
-    /// subject string. The substituted text goes to ResultStr[0].
     func substitutePattern(to candidate: inout ScriptStorage) throws -> String {
-        try arity(2)
-        let specification = try callLabel(0, in: candidate)
-        let input = try callLabel(1, in: candidate)
-        let output = try ScriptRegexSubstitution.substitute(specification: specification, input: input)
+        let output: String
+        if fields.count == 2 {
+            let specification = try callLabel(0, in: candidate)
+            let input = try callLabel(1, in: candidate)
+            output = try ScriptRegexSubstitution.substitute(specification: specification, input: input)
+        } else {
+            try arity(3)
+            let input = try callLabel(0, in: candidate)
+            let pattern = try callLabel(1, in: candidate)
+            let replacement = try callLabel(2, in: candidate)
+            output = try ScriptRegexSubstitution.replace(input: input, pattern: pattern, with: replacement)
+        }
         candidate.clearResultBindings()
         try candidate.resultString(output)
         return "bounded_regex_substitution_candidate"
@@ -57,7 +62,7 @@ extension ScriptRecord {
         return "zenc_empty_input_candidate"
     }
 
-    func replaceOrSplit(_ command: String, to candidate: inout ScriptStorage) throws -> String {
+    func replaceOrSplit(_ command: String, to candidate: inout ScriptStorage, saveWriteHeaderVersion: Int32) throws -> String {
         let action: String
         let numericDivide = command == "div" && self.fields.count == 5
         if !numericDivide, command != "rep" || self.fields.count != 3 { try arity(2) }
@@ -79,7 +84,9 @@ extension ScriptRecord {
                     throw ResourceError.rejected("divide_options_outside_profile")
                 }
             }
-            let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide)
+            // 0x6d7d05 uses the same quote-aware split mode in the fifth title.
+            let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide,
+                                                       honorQuotes: saveWriteHeaderVersion == 11)
             guard fields.count <= 16 else {
                 throw ResourceError.rejected("divide_field_limit")
             }

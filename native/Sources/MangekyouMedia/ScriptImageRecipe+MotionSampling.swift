@@ -57,14 +57,38 @@ extension ScriptImageRecipe {
                               selectedMember: Int32, time: Double,
                               savedLayerTimes: [Double]? = nil) -> [MotionKey]? {
         guard time >= 0 else { return nil }
+        if let savedLayerTimes, layers.count > 2, layers[2].count == 4, savedLayerTimes.count > 2,
+           savedLayerTimes[2] >= Double(layers[2][2].time),
+           let clocks = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)], clocks.count > 2,
+           Self.auditedClickRotation(container: container, member: selectedMember, layerIndex: 2,
+                                     keys: layers[2], clock: clocks[2]) != nil {
+            // Saved layer clocks must already include the backward jump.
+            return nil
+        }
         return layers.enumerated().compactMap { entry -> MotionKey? in
             let (layerIndex, layer) = entry
             let time = savedLayerTimes.map { $0[layerIndex] } ?? time
+            let clockLayers = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)]
+            let clickClock = clockLayers.flatMap { $0.indices.contains(layerIndex) ? $0[layerIndex] : nil }
+            let clickCurve = Self.auditedClickRotation(container: container, member: selectedMember,
+                                                       layerIndex: layerIndex, keys: layer, clock: clickClock)
             let sampleTime: Double
             if savedLayerTimes != nil {
                 // Saved values already represent each layer's selected time;
                 // applying the global-clock loop candidate again would change them.
                 sampleTime = time
+            } else if container.sourceSHA256 == K07SepiaFilterProfile.containerSHA, selectedMember == 0,
+                      layerIndex == 1, layer.count == 4, let clock = clickClock, clock.count == 4,
+                      zip(layer, clock).allSatisfy({ $0.time == $1.time }),
+                      layer[0].type == 4, layer[0].offset == 2492, layer[0].time == 0,
+                      layer[1].type == 0, layer[1].offset == 2952, layer[1].time == 1000,
+                      clock[0].time_control_inputs == [0, 0, 0, 0],
+                      clock[1].time_control_inputs == [1, 0, 0, 0],
+                      clock[2].time_control_inputs == [0, 0, 0, 0],
+                      clock[3].time_control_inputs == [0, 0, 0, 0] {
+                // The retained ablayer21 recipe stores clock controls separately.
+                // At 1000 this character track jumps to key zero, carrying excess.
+                sampleTime = time < 1000 ? time : (time - 1000).truncatingRemainder(dividingBy: 1000)
             } else if layer.allSatisfy({ $0.time_control_inputs?.count == 4 }),
                let control = layer.first(where: { ($0.time_control_inputs?.first ?? 0) != 0 }),
                let inputs = control.time_control_inputs,
@@ -75,6 +99,12 @@ extension ScriptImageRecipe {
                 // +0xd4, and the jump carries excess time (0x57f7c7–0x57f8cf).
                 let period = Double(control.time) - Double(start)
                 sampleTime = time < Double(control.time) ? time : Double(start) + (time - Double(control.time)).truncatingRemainder(dividingBy: period)
+            } else if let clickCurve {
+                // The retained click recipe stores the raw clock in a separate table.
+                // Its third key jumps to key zero at 2000, carrying the excess.
+                let end = Double(layer[2].time)
+                sampleTime = time < end ? time : (time - end).truncatingRemainder(dividingBy: end)
+                _ = clickCurve // The complete key/clock identity was checked above.
             } else if Self.legacySaveMenuLoopDigests.contains(container.sourceSHA256),
                       layer.allSatisfy({ $0.time_control_inputs == nil }),
                       layer.first?.time == 0,
@@ -107,6 +137,24 @@ extension ScriptImageRecipe {
             guard low > 0 else { return nil }
             let index = low - 1
             var key = layer[index]
+            key.auditedClickRotation = clickCurve != nil
+            if key.type == 4, let angle = key.transform_fields?["0xa4"] {
+                let next = index + 1 < layer.count ? layer[index + 1] : nil
+                let nextAngle = next?.transform_fields?["0xa4"]
+                if let clickCurve, index < 2, let next, let nextAngle {
+                    let fraction = Float(sampleTime - Double(key.time)) / Float(Int64(next.time) - Int64(key.time))
+                    if let progress = Self.interpolationProgress(clickCurve[index], fraction: fraction, strength: 100) {
+                        key.sampledRotationZ = Double(Float(angle) * (1 - progress) + Float(nextAngle) * progress)
+                    } else { key.rotationUnsupported = true }
+                } else if (-32768...32767).contains(angle),
+                          sampleTime == Double(key.time) || key.position_mode_input == 0 ||
+                          next == nil || nextAngle == angle {
+                    key.sampledRotationZ = Double(angle)
+                } else if angle != 0 || (nextAngle ?? 0) != 0 {
+                    // A missing curve cannot establish the intermediate angle.
+                    key.rotationUnsupported = true
+                }
+            }
             key.sampledNestedDrawStateIsLiteral = key.nested_literal_draw_state == true ||
                 (sampleTime == Double(key.time) && key.nested_literal_draw_state_at_key == true)
             if let input = key.type20_input {

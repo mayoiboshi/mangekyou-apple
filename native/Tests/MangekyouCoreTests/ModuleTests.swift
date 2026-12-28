@@ -61,9 +61,7 @@ final class ModuleTests: XCTestCase {
             XCTAssertEqual(try result.value(named: "#below"), .integer(-10))
             XCTAssertEqual(try result.value(named: "#inside"), .integer(3))
             XCTAssertEqual(try result.value(named: "ResultInt"), .integer(3))
-            // sat walks the existing result arrays in place (0x69e310/0x69e134):
-            // the string bank stays present and reads back as the empty default.
-            XCTAssertEqual(try result.value(named: "ResultStr"), .string(""))
+            XCTAssertThrowsError(try result.value(named: "ResultStr"))
         }
     }
     func testOptInSummaryListsLoadedScriptsAndIncludedSources() throws {

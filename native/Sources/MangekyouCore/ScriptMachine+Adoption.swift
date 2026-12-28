@@ -59,7 +59,8 @@ extension ScriptMachine {
 
     @discardableResult
     package mutating func adoptExperimentalSaveCandidate(
-        from task: ScriptMachine, directBufferBytes: ((ScriptLocation) throws -> Int)? = nil
+        from task: ScriptMachine, directBufferBytes: ((ScriptLocation) throws -> Int)? = nil,
+        menuReverbSlotSHA256: String? = nil, unfilteredSlotSHA256: String? = nil
     ) throws -> ExperimentalSaveAudio {
         guard retainExperimentalSaveCandidate, phase == .waitingForSystemTask,
               let rollback = systemLoadRollback, rollback.id == task.systemLoadTaskID,
@@ -67,8 +68,32 @@ extension ScriptMachine {
               let staged = task.savedExecutionCandidate else {
             throw ResourceError.rejected("saved_execution_candidate_unavailable")
         }
+        guard menuReverbSlotSHA256 == nil || unfilteredSlotSHA256 == nil else {
+            throw ResourceError.rejected("conflicting_verified_slot_profiles")
+        }
+        if let digest = menuReverbSlotSHA256 ?? unfilteredSlotSHA256 {
+            guard systemTaskEntryLabel.map(asciiLower) == "@@!load",
+                  task.verifiedDiskV11SHA256 == digest else {
+                throw ResourceError.rejected("verified_slot_identity_mismatch")
+            }
+        }
+        if unfilteredSlotSHA256 != nil {
+            guard let prefix = task.saveResumeBoundary?.statePrefix,
+                  prefix.ssndReferences.count == 32, staged.streamFilters.count == 32,
+                  staged.streamFilters.values.allSatisfy({ $0.isEmpty }),
+                  prefix.ssndReferences.allSatisfy({ ($0.streamChannel?.rawMode ?? 255) <= 3 }) else {
+                throw ResourceError.rejected("saved_unfiltered_stream_bank_unverified")
+            }
+            let verifiedSeeks = Set((task.saveResumeBoundary?.stagedStreamSeeks ?? [])
+                .filter { $0.status == .verified }.map(\.recordOffset))
+            guard prefix.ssndReferences.allSatisfy({ entry in
+                entry.streamChannel?.rawMode == 0 || verifiedSeeks.contains(entry.record.decodedOffset)
+            }) else {
+                throw ResourceError.rejected("saved_unfiltered_stream_seek_unverified")
+            }
+        }
         return try adoptSavedExecution(staged, boundary: task.saveResumeBoundary, capturedDisplay: task.savedCapturedDisplay,
-                                       directBufferBytes: directBufferBytes)
+                                       directBufferBytes: directBufferBytes, verifiedMenuReverb: menuReverbSlotSHA256 != nil)
     }
 
     package var stoppedAtStartupBackupLoad: Bool {
@@ -97,6 +122,42 @@ extension ScriptMachine {
 
     package var stoppedAtMemoryCheckpointLoad: Bool {
         phase == .stopped && pendingMemoryCheckpointRestore != nil && storage.linkedPrimaryPlayMode == nil
+    }
+
+    public enum FourthTitleInPlaceRestore: Sendable, Equatable {
+        case startupBackup, memoryCheckpoint
+    }
+
+    public var pendingFourthTitleInPlaceRestore: FourthTitleInPlaceRestore? {
+        if stoppedAtStartupBackupLoad { return .startupBackup }
+        if stoppedAtMemoryCheckpointLoad { return .memoryCheckpoint }
+        return nil
+    }
+
+    /// Stage the saved continuation without replacing the current machine on failure.
+    public mutating func resumeFourthTitleInPlaceSave() throws -> Int {
+        guard let request = pendingFourthTitleInPlaceRestore else {
+            throw ResourceError.rejected("in_place_save_restore_not_pending")
+        }
+        var staged = self
+        let audio = request == .startupBackup
+            ? try staged.adoptStartupBackupCandidate(directBufferBytes: nil)
+            : try staged.adoptMemoryCheckpointCandidate(directBufferBytes: nil)
+        guard audio.gaps.isEmpty else { throw ResourceError.rejected(audio.gaps[0].reason) }
+        self = staged
+        return audio.scheduledStreams + audio.scheduledDirectSounds
+    }
+
+    public mutating func declineFourthTitleInPlaceSave() throws {
+        guard pendingFourthTitleInPlaceRestore != nil else {
+            throw ResourceError.rejected("in_place_save_restore_not_pending")
+        }
+        try continueAfterFailedInPlaceSaveRestore()
+    }
+
+    package var researchEmbeddedSelectionSHA256: String? {
+        guard let index = storage.serializedMemoryCheckpointIndex(named: "SelectSaveData.svd") else { return nil }
+        return storage.serializedMemoryCheckpoints[index].stream.sha256Hex
     }
 
     package func stageResearchSelectionCheckpointRestore() throws -> (machine: ScriptMachine, sha256: String, boundary: ScriptLocation)? {
@@ -233,13 +294,14 @@ extension ScriptMachine {
 
     private mutating func adoptSavedExecution(
         _ staged: SavedExecutionCandidate, boundary: SaveResumeBoundary?, capturedDisplay: Data?,
-        directBufferBytes: ((ScriptLocation) throws -> Int)?, preserveTemporaryCheckpoints: Bool = false
+        directBufferBytes: ((ScriptLocation) throws -> Int)?, preserveTemporaryCheckpoints: Bool = false,
+        verifiedMenuReverb: Bool = false
     ) throws -> ExperimentalSaveAudio {
         try staged.storage.requireKnownSavedButtonStatesForAdoption()
         let verifiedFilters: Int
         if let saveImageFilterValidator {
             verifiedFilters = try staged.storage.validateSavedImageFilters(saveImageFilterValidator,
-                                                                                videoProfiles: researchVideoSaveProfiles)
+                videoProfiles: researchVideoSaveProfiles, resourceIdentity: saveImageResourceIdentityValidator)
         } else {
             try staged.storage.requireSupportedSavedImageFiltersForAdoption()
             verifiedFilters = 0
@@ -251,6 +313,9 @@ extension ScriptMachine {
             throw ResourceError.rejected("saved_standalone_video_clock_unverified")
         }
         var restored = try prepareSavedExecution(staged, maximumSteps: maximumSteps, retainFullTrace: retainFullTrace)
+        // Configuration.json and its research overlay are session settings, not V11 story-slot state.
+        restored.storage.copyConfigurationValues(from: storage)
+        try restoreFileLogRegistration(&restored, staged: staged)
         restored.storage.unknownStreamFieldsOnRestore = true
         for handle in Array(restored.storage.soundChannels.keys) where ScriptStorage.isStreamHandle(handle) {
             restored.storage.soundChannels[handle]?.requestedSourceNameKnown = false
@@ -321,6 +386,8 @@ extension ScriptMachine {
                 restored.savedAudioStarts.append(handle)
                 audio.scheduledDirectSounds += 1
             }
+            var logChains: [Int32: String] = [:]
+            var menuStreamDiagnostics: [String] = []
             for (index, record) in prefix.ssndReferences.enumerated() where record.streamChannel?.rawMode != 0 {
                 guard let stream = record.streamChannel, let seek = seeks[record.record.decodedOffset],
                       case .object(let handle) = try? restored.storage.readIndexed("snd", Int32(index)) else {
@@ -328,12 +395,30 @@ extension ScriptMachine {
                                             reason: "saved_stream_source_position_or_channel_unresolved"))
                     continue
                 }
-                guard let filter = staged.streamFilters[Int32(index)], filter.isEmpty else {
+                let filter = staged.streamFilters[Int32(index)]
+                let nonLoopChain = (stream.rawMode == 1 || stream.rawMode == 2) &&
+                    (stream.resumeRepeatCount ?? 0) == 0 &&
+                    ScriptStorage.matchesMenuReverb(index: index, name: staged.streamNames[Int32(index)],
+                                                    source: seek.source, filter: filter ?? "")
+                let loopChain = stream.rawMode == 3 && stream.resumeRepeatCount == -1 &&
+                    ScriptStorage.matchesMenuLoopReverb(index: index, name: staged.streamNames[Int32(index)],
+                                                        source: seek.source, filter: filter ?? "")
+                if verifiedMenuReverb {
+                    let nameHash = staged.streamNames[Int32(index)].map { Data($0.utf8).sha256Hex } ?? "none"
+                    let filterHash = filter.map { Data($0.utf8).sha256Hex } ?? "none"
+                    menuStreamDiagnostics.append("index=\(index):mode=\(stream.rawMode):repeats=\(stream.resumeRepeatCount.map(String.init) ?? "none"):source=\(seek.source.sourceSHA256):name=\(nameHash):filter=\(filterHash):match=\(nonLoopChain || loopChain)")
+                }
+                let diskChain = verifiedMenuReverb && (nonLoopChain || loopChain)
+                if preserveTemporaryCheckpoints || diskChain, saveWriteHeaderVersion == 11, allowLiveSoundFilterChainHandoff,
+                   let filter, ScriptStorage.isObservedLogReverb(filter),
+                   let name = staged.streamNames[Int32(index)], !name.isEmpty {
+                    logChains[Int32(index)] = filter
+                } else if filter != "" {
                     audio.gaps.append(.init(recordOffset: record.record.decodedOffset,
                                             reason: "saved_stream_filter_application_unverified"))
                     continue
                 }
-                // 0x5a053e and 0x5a0560 set volume and pan before the play gate.
+                // 0x5c39c4..0x5c3a06 set volume and pan after loading the stream.
                 restored.storage.soundChannels[handle] = .init(seekSecondsRequest: seek.seconds,
                     panRequest: (stream.resumePan, 0, 0), volume: stream.resumeVolume, resource: seek.source)
                 restored.storage.soundChannels[handle]?.requestedSourceNameKnown = false
@@ -359,8 +444,8 @@ extension ScriptMachine {
                 if let repeats = stream.resumeRepeatCount {
                     if repeats >= -1 {
                         restored.storage.soundChannels[handle]?.loopRequest = repeats
-                        // 0x5a0528–0x5a056a sets zero gain, requests a 2000 ms
-                        // transition to the stored gain, and restores pan immediately.
+                        // 0x5c39c4..0x5c39e4 sets zero gain, then requests a
+                        // 2000 ms transition to the stored gain.
                         restored.storage.soundChannels[handle]?.volumeDuration = 2000
                         restored.storage.soundChannels[handle]?.volumeLastDuration = 2000
                         restored.storage.soundChannels[handle]?.volumeChangePending = true
@@ -384,9 +469,13 @@ extension ScriptMachine {
                     }
                 }
             }
+            if verifiedMenuReverb && logChains.count != 1 {
+                let detail = menuStreamDiagnostics.prefix(8).joined(separator: ";")
+                throw ResourceError.rejected("menu_reverb_chain_not_verified:count=\(logChains.count):streams=\(detail)")
+            }
             audio.restoredStreamNames = restored.storage.stageSavedStreamNames(staged.streamNames)
             audio.unrestoredSavedStreamNames = min(32, prefix.ssndReferences.count) - audio.restoredStreamNames
-            audio.restoredStreamFilters = restored.storage.stageSavedStreamFilters(staged.streamFilters)
+            audio.restoredStreamFilters = restored.storage.stageSavedStreamFilters(staged.streamFilters, observedLogChains: logChains)
             audio.unrestoredSavedStreamFilters = min(32, prefix.ssndReferences.count) - audio.restoredStreamFilters
             let savedVolumeTypes = Dictionary(uniqueKeysWithValues: prefix.ssndReferences.prefix(32).enumerated().compactMap { index, entry in
                 entry.streamChannel.map { (Int32(index), $0.rawVolumeType) }
@@ -415,18 +504,43 @@ extension ScriptMachine {
         restored.systemDataSaveTarget = systemDataSaveTarget
         restored.saveSources = saveSources
         restored.saveHeaderTemplate = saveHeaderTemplate
+        restored.saveWriteHeaderVersion = saveWriteHeaderVersion
         restored.inferSaveStateSeed = inferSaveStateSeed
+        restored.inspectSaveRestoreBoundary = inspectSaveRestoreBoundary
         restored.retainExperimentalSaveCandidate = retainExperimentalSaveCandidate
+        restored.saveVisualJPEGCache = saveVisualJPEGCache
         restored.saveImageFilterValidator = saveImageFilterValidator
+        restored.saveImageResourceIdentityValidator = saveImageResourceIdentityValidator
         restored.researchVideoSaveProfiles = researchVideoSaveProfiles
         restored.allowLiveSoundSwapHandoff = allowLiveSoundSwapHandoff
+        restored.allowLiveSoundPositionQuery = allowLiveSoundPositionQuery
+        restored.allowLiveSoundFilterHandoff = allowLiveSoundFilterHandoff
+        restored.allowLiveSoundFilterChainHandoff = allowLiveSoundFilterChainHandoff
         restored.directSoundLockMilliseconds = directSoundLockMilliseconds
         restored.savedMotionUpdateThreshold = savedMotionUpdateThreshold
         // Explicit label-research options belong to the host session, not to
         // the serialized slot. Preserve them without enabling either by default.
         restored.allowLabelHistoryCandidate = allowLabelHistoryCandidate
         restored.observedReadDialogueKeys = observedReadDialogueKeys
+        // ?mp reads the host's last sample even outside a callback. Keep the
+        // sample across adoption, never the old callback's transient event.
+        restored.lastPointerPosition = lastPointerPosition
+        restored.researchEngineField98WriteCount = researchEngineField98WriteCount
+        restored.researchLastEngineField98Write = researchLastEngineField98Write
         restored.allowLabelProgressCandidate = allowLabelProgressCandidate
+        restored.researchLabelLogLineageEnabled = researchLabelLogLineageEnabled
+        restored.researchLabelLogLineageEpoch = researchLabelLogLineageEpoch + 1
+        restored.researchLabelLogLineageEvents = researchLabelLogLineageEvents
+        restored.researchLabelLogLineageEventsOmitted = researchLabelLogLineageEventsOmitted
+        if researchLabelLogLineageEnabled {
+            var restoredValuesByHash: [String: Int32] = [:]
+            for (key, value) in restored.storage.lineLogValues {
+                restoredValuesByHash[key.sha256Hex] = value
+            }
+            restored.researchLabelLogLineageLastWrites = researchLabelLogLineageLastWrites.filter {
+                restoredValuesByHash[$0.key] == $0.value.value
+            }
+        }
         restored.allowImageFileLogCandidate = allowImageFileLogCandidate
         restored.allowAudioFileLogCandidate = allowAudioFileLogCandidate
         restored.captureSourceVisits = captureSourceVisits

@@ -202,12 +202,30 @@ extension ScriptMachine {
                   key.isEmpty || step.storage.lineLogValues.count < 4096 || step.storage.lineLogValues[key] != nil else {
                 throw ResourceError.rejected("line_log_write_outside_profile")
             }
-            // 0x6be824 forwards the overwrite flag to TLabelLog.Add;
-            // 0x5b13ac ignores an empty string key.
-            if !key.isEmpty { step.storage.lineLogValues[key] = integer }
+            // This is the CLI's candidate line-log write. Native TLabelLog.Add
+            // key construction and overwrite behavior remain not_tested.
+            if researchLabelLogLineageEnabled {
+                let keySHA256 = key.sha256Hex
+                let previous = step.storage.lineLogValues[key]
+                let origin = researchLineLogValueOrigin(keySHA256: keySHA256, value: previous)
+                step.researchLineLogLineageEvents.append(.init(step: executedSteps + 1,
+                    kind: "explicit_s_write", outcome: key.isEmpty ? "empty_key_ignored" : "stored", location: record.location,
+                    callDepth: step.storage.frames.count,
+                    frames: researchLineLogFrames(from: labelHistoryProbe.frames),
+                    normalizedKeySHA256: keySHA256, previousValue: previous,
+                    valueAfterWrite: key.isEmpty ? previous : integer,
+                    valueSourceBefore: origin.source, valueSource: key.isEmpty ? origin.source : "explicit_s", sourceWriteStep: origin.step, sourceWriteEpoch: origin.epoch,
+                    applied: !key.isEmpty))
+            }
+            if !key.isEmpty {
+                recordResearchLabelWrite(key: key, previous: step.storage.lineLogValues[key], value: integer,
+                                         location: record.location, kind: "explicit_write")
+                step.storage.lineLogValues[key] = integer
+            }
             step.action = "line_log_integer_write_candidate"
         } else {
-            // 0x6be79d calls TLabelLog.Get, whose backend returns -1 for an absent key.
+            // This is the CLI's candidate line-log lookup. Native TLabelLog.Get
+            // key construction and absent-key behavior remain not_tested.
             step.storage.clearResultBindings()
             try step.storage.resultInteger(step.storage.lineLogValues[key] ?? -1)
             step.action = "line_log_integer_query_candidate"
