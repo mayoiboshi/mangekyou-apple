@@ -8,6 +8,11 @@ extension ScriptMachine {
             "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
     }
 
+    package static let firstConfigurationFontPreview =
+        "427c9c751aca19b3d1ff8cf3094b906fc2ac08518dd93b5db46b805a964cbbbc"
+    package static let firstConfigurationOpacityPreview =
+        "13d6339cce23637a3ede2a590102125a0ed53de6022b6ab495451d5468d771a9"
+
     var windowAutoIndex: Int32 { usesFirstTitleWindow ? 1 : 2 }
     var windowSkipIndex: Int32 { usesFirstTitleWindow ? 2 : 3 }
     var windowLoadIndex: Int32 { usesFirstTitleWindow ? 3 : 5 }

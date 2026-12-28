@@ -287,7 +287,11 @@ extension ScriptRecord {
         // 0x6c9778 forwards the string to 0x6782a8. The renderer at
         // 0x6794ee distinguishes text from bracketed directives.
         // Queue the supported text and directives for the future host.
-        let output = try ScriptStorage.MessageObject.parseOutput(text)
+        let firstPreview = location.sourceSHA256 == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487"
+            && location.lineNumber == 203 && text.hasPrefix("[f,0][s,20,20][p,10,-10][c,$FFFFFFFF][n,10]") ||
+            location.sourceSHA256 == "915835db552e4eb515a12a26a799ebc72737511cb129657191d7efca0a211872"
+            && location.lineNumber == 303 && text.hasPrefix("[f,0][s,28,28][p,16,3]")
+        let output = try ScriptStorage.MessageObject.parseOutput(text, firstFontPreview: firstPreview)
         // Preserve each output batch in script order for headless replay.
         // The original renderer drains output at 0x6789e8.
         guard var message = candidate.messages[handle] else {

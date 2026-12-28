@@ -62,7 +62,7 @@ extension ScriptMachine {
     package mutating func dispatchResearchWindowSkipButton(_ handle: UInt64) throws {
         guard researchWindowSkipButton == handle, storage.frames.count < maximumFrames,
               var repository else { throw ResourceError.rejected("window_skip_button_not_selectable") }
-        // The real layout binds SysButton[3] to this callback; MGFuncToLock
+        // The verified layout binds the Skip button here. MGFuncToLock
         // tests _lkSkip (0x80). The direct call is an injected research event.
         let callback = try repository.load(windowCallbackModule)
         let destination = try callback.label("@@!AVG_OnSysButton_Skip")

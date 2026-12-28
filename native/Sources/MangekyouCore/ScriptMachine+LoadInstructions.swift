@@ -4,6 +4,12 @@ extension ScriptMachine {
     mutating func loadScopedValue(_ step: inout ScriptStep, command: String) throws {
         let loadScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "l", loadScope.count == 1, let handle = loadScope.first,
+           step.storage.bars[handle] != nil, usesFirstTitleWindow,
+           record.location.sourceSHA256 == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487",
+           [100, 116, 152, 220, 230, 253, 276, 299, 322].contains(record.location.lineNumber) {
+            return try loadBarResources(&step, firstConfiguration: true)
+        }
         if command == "l", loadScope == [ScriptStorage.systemDataHandle] {
             guard record.fields.count <= 1 else { throw ResourceError.rejected("unsupported_command_arity") }
             var requested = ""

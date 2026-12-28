@@ -4,7 +4,13 @@ extension ScriptRecord {
     func buttonCheck(_ command: String, to candidate: inout ScriptStorage) throws -> String {
         let action: String
         let scope = try candidate.requireTableScope()
-        guard scope.count == 1, let handle = scope.first, candidate.buttons.contains(handle) else {
+        // The first settings page clears both sides of a radio group before
+        // marking the selected side. Queries still need exactly one object.
+        let pairedReset = command == "ck" && scope.count == 2 &&
+            location.sourceSHA256 == "915835db552e4eb515a12a26a799ebc72737511cb129657191d7efca0a211872" &&
+            [259, 263, 271, 283].contains(location.lineNumber)
+        guard scope.count == 1 || pairedReset, let handle = scope.first,
+              scope.allSatisfy({ candidate.buttons.contains($0) }) else {
             throw ResourceError.rejected("button_ck_requires_button_scope")
         }
         if command == "?ck" {
@@ -20,15 +26,17 @@ extension ScriptRecord {
         }
         try arity(1)
         let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_button_ck")
-        guard let integer = value.integer else {
+        guard let integer = value.integer, !pairedReset || integer == 0 else {
             throw ResourceError.rejected("button_ck_requires_integer")
         }
         // 0x67c774 stores the low byte and selects a button motion.
         let checkByte = UInt8(truncatingIfNeeded: integer)
-        candidate.buttonCheckVisual[handle] = checkByte
-        candidate.unknownSavedButtonChecks.remove(handle)
-        if checkByte == 0 { candidate.buttonActionSelectionUnknown.remove(handle) }
-        else { candidate.buttonActionSelectionUnknown.insert(handle) }
+        for target in scope {
+            candidate.buttonCheckVisual[target] = checkByte
+            candidate.unknownSavedButtonChecks.remove(target)
+            if checkByte == 0 { candidate.buttonActionSelectionUnknown.remove(target) }
+            else { candidate.buttonActionSelectionUnknown.insert(target) }
+        }
         action = "button_ck_state_candidate"
         return action
     }

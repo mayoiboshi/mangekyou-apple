@@ -400,7 +400,9 @@ extension ScriptMachine {
                   let placement = message.placement, placement.count >= 3 else { return nil }
             let anchor = visualAnchorOffset(handle, sampleTitlePlacement: sampleTitlePlacement)
             let isConfigurationPreview = resource.sourceSHA256 == Self.configurationFontPreviewDigest ||
-                resource.sourceSHA256 == Self.configurationOpacityPreviewDigest
+                resource.sourceSHA256 == Self.configurationOpacityPreviewDigest ||
+                resource.sourceSHA256 == Self.firstConfigurationFontPreview ||
+                resource.sourceSHA256 == Self.firstConfigurationOpacityPreview
             let alphaPending = storage.configMessageAlphaNeedsRendering && !isConfigurationPreview
             let unappliedReasons = transformReasons(anchor: anchor, transform: message.transform,
                 configAlphaPending: alphaPending, configDisplayPending: storage.configDisplayNeedsHostUpdate)
@@ -628,6 +630,7 @@ extension ScriptMachine {
             if let length = message.kinsokuWordLength, length != 0 { unhandledDirectives.insert("kwl") }
             var estimatedTracking: Int32 = 0
             var speedOverride: Int32?
+            var firstPreviewOrigin = SIMD2<Int64>.zero
             for operation in message.committedOutput {
                 switch operation {
                 case .text(let text):
@@ -640,6 +643,12 @@ extension ScriptMachine {
                                           colorARGB: colorARGB, fontName: currentFont, estimatedTracking: estimatedTracking,
                                           speedOverride: speedOverride))
                     }
+                case .directive("p", let position) where (position == [10, -10] || position == [16, 3]) && runs.isEmpty:
+                    firstPreviewOrigin = SIMD2(Int64(position[0]), Int64(position[1]))
+                case .directive("n", let operands) where firstPreviewOrigin == SIMD2(10, -10) && operands == [10] && runs.isEmpty:
+                    // The preview's explicit line advance resets X and brings
+                    // the first glyph back to Y=0. No empty text line is drawn.
+                    firstPreviewOrigin = .zero
                 case .directive("n", let operands):
                     runs.append(.init(text: "\n", width: width, height: height, ruby: nil, colorARGB: colorARGB, fontName: currentFont))
                     if !operands.isEmpty { unhandledDirectives.insert("n") }
@@ -690,7 +699,7 @@ extension ScriptMachine {
                     origin[1] -= (Int64(bounds[3]) + 1) / 2
                 }
                 canvasBounds = bounds.enumerated().map { index, endpoint in
-                    Int64(endpoint) + origin[index % 2]
+                    Int64(endpoint) + origin[index % 2] + (index < 2 ? firstPreviewOrigin[index] : 0)
                 }
             }
             var lineBreakCandidate = lineBreakReserve.map {

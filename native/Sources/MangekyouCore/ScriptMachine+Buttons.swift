@@ -46,7 +46,15 @@ extension ScriptMachine {
                 candidates[handle, default: []].append(.init(array: array, index: index))
             }
         }
-        // Do not guess which array a callback expects when an object is aliased.
+        // Select_Button is authoritative at the first title's own stop. A
+        // previously clicked button can also be referenced by a script local.
+        if usesFirstTitleWindow, titleButtonArrayName == "Select_Button" {
+            for (handle, index) in titleButtons {
+                let exact = StopCallbackButton(array: "select_button", index: index)
+                if candidates[handle]?.contains(exact) == true { candidates[handle] = [exact] }
+            }
+        }
+        // Do not infer a callback array from an otherwise ambiguous alias.
         return candidates.compactMapValues { matches in
             guard matches.count == 1, let button = matches.first else { return nil }
             if button.array == "sysbutton", button.index == windowSkipIndex, !allowsDialogueSkipAtCurrentWait { return nil }
