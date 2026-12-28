@@ -42,3 +42,9 @@ if localCLI && !useV11 {
     package.products.append(.executable(name: "mangekyou-script", targets: ["MangekyouScript"]))
     package.targets.append(.executableTarget(name: "MangekyouScript", dependencies: ["MangekyouCore", "MangekyouMedia"]))
 }
+
+if localCLI && !useV11 && ProcessInfo.processInfo.environment["MANGEKYOU_FAST03"] == "1" {
+    package.products.append(.executable(name: "fast03", targets: ["Fast03"]))
+    package.targets.append(.executableTarget(name: "Fast03", dependencies: ["MangekyouCore", "MangekyouMedia"],
+                                             path: "ResearchTools/Fast03"))
+}
