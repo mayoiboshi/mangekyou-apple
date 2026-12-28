@@ -3,6 +3,9 @@ import MangekyouCore
 import MangekyouMedia
 
 enum FirstTitleSurface: String {
+    case settingButtonLarge = "22b15e24b4d0d3cf55644d5cd0d7f210338c4313569f3cbb54d3d83f8a2f8833"
+    case settingButtonMedium = "bf8547f50008e98044460579a4441f2e964dd358ae5dc6c59fefcad1763e11e3"
+    case titleButton = "30599b278280cbbd4e04133cdd2ec241b3ed8996051abad0fd922b1112bdbcae"
     case shake = "76d21a2f8345fe8c66c1ce1416ac5a4a7d7735fd08a020d0ba22ca5e9d3b7cd6"
     case shakeShort = "9731d5495c293f7103b788a237aeeddf0cd39b83a622517fb6aa34c2f394a3e8"
     case shakeLong = "9f6e6c5ff41ed1667c73a6570298f148b3f9a5392d6f51881fff0b652e1fbbe1"
@@ -10,6 +13,7 @@ enum FirstTitleSurface: String {
 
     var sampleDuration: Int32? {
         switch self {
+        case .titleButton: 750
         case .eyeCatch: 10_500
         case .speedLines: .max
         case .zoomIn, .zoomOut, .zoomInAlt, .zoomOutAlt: 1_000

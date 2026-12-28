@@ -68,6 +68,10 @@ extension ScriptImageRecipe {
         guard next.time > key.time, time >= Double(key.time), time < Double(next.time) else { return }
         let strength: Int32?
         switch source {
+        case "560889ae7f880c375c63b258ee5afa650f52e079e991ea0f94a38be8b7187721":
+            guard (key.offset == 886 && key.opacity_mode_input == 4) ||
+                  (key.offset == 1210 && key.opacity_mode_input == 3) else { return }
+            strength = 100
         case "d001f9acfe3bd8a28cbfdf61023e82e202f851f219d79a7a0add7eb594c1ca30",
              "e83a4524503f31bf42c7ed2a3fa8f18d8d94200ce9744f70b6d8b5e4101d5c5f",
              "69ff50de5b06831cb341576bdb382af233b68435058ef2895943713fcdb438de":

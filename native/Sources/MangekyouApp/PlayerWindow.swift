@@ -295,6 +295,8 @@ private struct PlayerLayer: Sendable, Identifiable {
     var firstTimed = false
     var titleHoverMark: CGImage?
     var firstSelection = false
+    var firstTitleHit = false
+    var firstTitleEntering = false
     var fifthSelection = false
     var choiceTransition: FifthChoiceMotion? = nil
 
@@ -305,7 +307,11 @@ private struct PlayerLayer: Sendable, Identifiable {
     }
 
     func containsInteractivePoint(_ point: CGPoint) -> Bool {
-        guard opacity > 0, choiceTransition?.alpha != 0 else { return false }
+        guard opacity > 0, choiceTransition?.alpha != 0, !firstTitleEntering else { return false }
+        if firstTitleHit {
+            // The title button's type-6 key is 120 × 32, centered on placement.
+            return CGRect(x: CGFloat(x) - 60, y: CGFloat(y) - 16, width: 120, height: 32).contains(point)
+        }
         // SelectButton.b: the type-6 hit key is 570 × 50 inside 576 × 64.
         let box = bounds
         if firstSelection { return box.insetBy(dx: box.width * 6 / 576, dy: box.height * 10 / 64).contains(point) }
@@ -2136,9 +2142,11 @@ private actor PlayerSession {
 
     private func dialogueFrameTextures(_ layer: ScriptMachine.StaticImageLayer) throws -> [DialogueFrameTexture]? {
         let selectionTransition = layer.resource.rangeSHA256 == Self.selectionTransitionDigest
-        let opacityPreview = layer.resource.sourceSHA256 == ScriptMachine.configurationOpacityPreviewDigest ||
+        let opacityPreview = firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationOpacityPreview ||
+            layer.resource.sourceSHA256 == ScriptMachine.configurationOpacityPreviewDigest ||
             fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.opacityPreview
         let configurationPreview = opacityPreview ||
+            firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationFontPreview ||
             layer.resource.sourceSHA256 == ScriptMachine.configurationFontPreviewDigest ||
             fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.fontPreview
         let alphaOnly = fifthTitle != nil && layer.unappliedTransformReasons == ["config_message_alpha_pending"] &&
@@ -2196,7 +2204,7 @@ private actor PlayerSession {
             let pixelBounds = CGRect(x: bounds.minX.rounded(), y: bounds.minY.rounded(),
                                      width: bounds.width.rounded(), height: bounds.height.rounded())
             let previewAlpha: UInt8?
-            if opacityPreview && slot == 0 {
+            if opacityPreview && slot == (firstTitle ? 1 : 0) {
                 previewAlpha = machine.configurationMessageAlpha
             } else if fifthTitle != nil, layer.resource.sourceSHA256 == Self.dialogueFrameDigest,
                       texture.name == "*MesAlpha.png", let setting = machine.researchMessageAlphaSettings["MessageAlpha"] {
@@ -2399,6 +2407,54 @@ private actor PlayerSession {
                 textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false, isWindowControl: false)
         }
         switch surface {
+        case .settingButtonLarge, .settingButtonMedium:
+            guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil,
+                  let checked = layer.researchButtonChecked else {
+                throw ResourceError.rejected("first_settings_button_binding")
+            }
+            let on = try texture(1)
+            return still(checked ? on : try texture(0), x: layer.x, y: layer.y,
+                         anchor: (50, 50), hover: on)
+        case .titleButton:
+            // Display the selected page's own pair. The menu changes pages
+            // after 500 ms, while the type-6 hit key first appears at 750 ms.
+            guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil else {
+                throw ResourceError.rejected("first_title_label_binding")
+            }
+            let normal = try texture(0), hover = try texture(1)
+            // The accelerated menu probe has no idle display timer. At the
+            // input boundary use the entrance endpoint for presentation only.
+            let labelTime = accelerated && member == 0 && machine.phase == .waitingForEvent
+                ? max(ticks, 750) : ticks
+            let locked = member == 6
+            var result = still(normal, x: layer.x, y: layer.y, anchor: (50, 50),
+                               hover: locked ? nil : hover)
+            result.firstTimed = true
+            result.firstTitleHit = true
+            result.firstTitleEntering = locked || member == 1 || (member == 0 && labelTime < 750)
+            if member == 0 || member == 1 || locked {
+                let end: Int32 = member == 0 ? 750 : 500
+                if member == 1 && labelTime >= end { return nil }
+                guard let key = recipe.motionKeys(source, selectedMember: member, time: min(labelTime, end))?
+                        .first(where: { $0.type == 4 }),
+                      let alpha = recipe.composedOpacity(texture: key, states: []) else {
+                    throw ResourceError.rejected("first_title_label_motion")
+                }
+                let t = Float(min(labelTime, end)) / Float(end)
+                let scale: SIMD2<Float>
+                switch member {
+                case 0:
+                    let rest = pow(1 - t, 2.4)
+                    scale = SIMD2(100 + 300 * rest, 100 - 100 * rest)
+                case 1:
+                    scale = SIMD2(100 + 60 * pow(t, 2.4), 100)
+                default:
+                    scale = SIMD2(100 + 60 * pow(1 - t, 1.7), 100)
+                }
+                result.sampledScale = scale
+                result.opacity = UInt8((Int(layer.opacity) * Int(alpha) + 127) / 255)
+            }
+            return result
         case .shake, .shakeShort, .shakeLong:
             // The controller brackets an inactive sample bitmap with state
             // stack commands. Do not composite the embedded test texture.
@@ -3444,9 +3500,18 @@ private actor PlayerSession {
             case "@@!albummode", "@@!album": labels[handle] = "CG 鉴赏"
             case "@@!memorymode", "@@!replay": labels[handle] = "回想"
             case "@@!soundmode": labels[handle] = "音乐鉴赏"
+            case "@@!sound" where firstTitle: labels[handle] = "音乐鉴赏"
+            case "@@!back_title" where firstTitle: labels[handle] = "返回"
             case "@@!back": labels[handle] = "返回"
             default: break
             }
+        }
+        if FirstLocalLaunch.isChecking, firstTitle, !titleButtons.isEmpty {
+            let entries = layers.compactMap { layer -> String? in
+                guard let index = titleButtons[layer.id] else { return nil }
+                return "\(index)/\(layer.selectedMember ?? -1)/\(layer.motionElapsedTicks ?? -1)/\(layer.opacity)"
+            }
+            writeDisplayConfigurationTrace("player_first_menu_buttons=\(entries.sorted().joined(separator: ","))")
         }
         if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_BUTTONS"] == "1" {
             for handle in titleButtons.keys.sorted() where tracedTitleButtonDiagnosticHandles.insert(handle).inserted {
@@ -3627,8 +3692,8 @@ private actor PlayerSession {
         let track = try raster(bar.track, member: name)
         let thumb = try raster(knob, member: "メーターつまみ_off.png")
         var origin = bar.origin
-        if fifthTitle != nil {
-            // The V11 placement stores the start of the visible rail.
+        if firstTitle || fifthTitle != nil {
+            // Both layouts store the start of the visible rail.
             // Its texture also contains transparent margins and a shadow.
             guard track.width == Int(bar.trackSize.x), track.height == Int(bar.trackSize.y),
                   thumb.width == 32, thumb.height == 32,
@@ -3637,8 +3702,9 @@ private actor PlayerSession {
                   }), key.literalAnchorRatio?.x == 0, key.literalAnchorRatio?.y == 0,
                   let shift = recipe.axisAlignedState([key]), shift.scaleX == 1, shift.scaleY == 1,
                   let dx = Int32(exactly:shift.x), let dy = Int32(exactly:shift.y),
-                  dx == (bar.trackSize.x == 480 ? -10 : -8), dy == -11 else {
-                throw ResourceError.rejected("fifth_control_track_geometry")
+                  dx == (firstTitle ? (bar.trackSize.x == 480 ? -8 : -6) : (bar.trackSize.x == 480 ? -10 : -8)),
+                  dy == (firstTitle && bar.trackSize.x == 256 ? -10 : -11) else {
+                throw ResourceError.rejected("control_track_geometry")
             }
             origin = SIMD2(Int32(clamping:Int64(origin.x)+Int64(dx)), Int32(clamping:Int64(origin.y)+Int64(dy)))
         }
@@ -4284,8 +4350,12 @@ private actor PlayerSession {
     private func dialogBlackOpacity(_ layer: ScriptMachine.StaticImageLayer) -> UInt8? {
         let historyShade = fifthTitle != nil && layer.resource.sourceSHA256 ==
             "da37e8105ec5059b12fbc94c812a6e5b897891bcbf2e2a36275f080ee7484168"
-        guard layer.resource.sourceSHA256 == Self.dialogBlackDigest || historyShade,
-              let member = layer.selectedMember, let time = layer.motionElapsedTicks,
+        let firstBackdrop = firstTitle && layer.resource.sourceSHA256 ==
+            "1c77971ab0c6952b111e0109919b93d4461fe8d9e623edf646845c3c82bc0606" &&
+            layer.resource.sourceFile.hasPrefix("data7.pack/script/config/")
+        guard layer.resource.sourceSHA256 == Self.dialogBlackDigest || historyShade || firstBackdrop,
+              let member = layer.selectedMember ?? (firstBackdrop ? 0 : nil),
+              let time = layer.motionElapsedTicks ?? (firstBackdrop ? 0 : nil),
               let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: time),
               keys.count == 1, let key = keys.first, key.type == 1,
               let opacity = recipe.composedOpacity(texture: key, states: []) else { return nil }
@@ -4689,7 +4759,7 @@ private actor PlayerSession {
         var deadline = clock.now
         while true {
             try Task.checkCancellation()
-            if fifthTitle != nil, var task = systemLoadTask,
+            if firstTitle || fifthTitle != nil, var task = systemLoadTask,
                let sound = try FifthMenuSound(task, entry: systemLoadTaskEntryLabel) {
                 if sound.isVoice { await pauseStoryVoice(sound.channel) }
                 try await playMenuSound(sound, in: &task)
@@ -4840,6 +4910,11 @@ private actor PlayerSession {
         systemLoadTask = task
         let status = task.playbackStatus
         let wait = status.phase == .waiting ? task.clickWaitRemaining : nil
+        if FirstLocalLaunch.isChecking, let request = task.soundPlaybackRequest {
+            let channel = task.soundPlaybackChannel
+            writeDisplayConfigurationTrace(
+                "player_first_menu_sound entry=\(systemLoadTaskEntryLabel ?? "-") source=\(request.sourceFile) direct=\(channel.flatMap(ScriptMachine.directSoundChannelIndex) ?? -1) stream=\(channel.flatMap(ScriptMachine.streamSaveChannelIndex) ?? -1) loops=\(task.soundPlaybackRepeatCount) preserve=\(task.soundPlaybackPreservesPosition)")
+        }
         let reason = status.phase == .stopped && task.lastSaveWriteIssue == "system_data_changed_since_session_load"
             ? task.lastSaveWriteIssue : status.stopReason
         return SystemLoadStatus(steps: status.steps, reason: reason, location: status.currentLocation,
@@ -4911,7 +4986,7 @@ private actor PlayerSession {
 
     func finishCompletedSystemLoadTask() async throws -> Bool {
         guard let task = systemLoadTask, task.systemTaskExitRequested else { return false }
-        stopMenuPreview()
+        if !firstTitle { stopMenuPreview() }
         if task.completedLinkedLogJump {
             let assets = assets, decoder = ffmpeg
             var restored = machine
@@ -4940,7 +5015,7 @@ private actor PlayerSession {
             playbackIdentity = UUID()
             openingPresentationPending = false
             titleExitLayers.removeAll()
-        } else if isConfigurationTask, fifthTitle == nil {
+        } else if isConfigurationTask, fifthTitle == nil && !firstTitle {
             guard let configurationDirectory else {
                 throw ResourceError.rejected(configurationRestoreIssue ?? "player_configuration_directory_unavailable")
             }
@@ -5304,7 +5379,6 @@ private actor PlayerSession {
 
     private static let composedButtonRasterHashes: Set<String> = [
         // First-title buttons combine a type-4 raster with a type-6 hit region.
-        "30599b278280cbbd4e04133cdd2ec241b3ed8996051abad0fd922b1112bdbcae",
         "5d6b0bb46f7cb15e04705d2fc00b50d716119fcf72874f244efcf41c9bec2778",
         "5a5fefc836d3fe21cbedd8894500b6913bc4f9d2fb32d373229756a3dc241faf",
         titleButtonContainerDigest,
@@ -6456,7 +6530,7 @@ struct PlayerWindow: View {
                                             ForEach(state.stopCallbackButtons.keys.sorted(), id: \.self) { handle in
                                                 if let target = state.stopCallbackButtons[handle],
                                                    let layer = state.layers.last(where: { $0.id == handle }),
-                                                   layer.opacity > 0,
+                                                   layer.opacity > 0, !layer.firstTitleEntering,
                                                    !state.dialogueWindowHidden || !layer.isWindowControl,
                                                    !layer.isUpperDialogueMenu || upperDialogueMenuVisible(state) {
                                                     let hitBounds = layer.bounds.intersection(canvasBounds)
@@ -6465,11 +6539,14 @@ struct PlayerWindow: View {
                                                         let label: String = {
                                                             if let title = state.titleButtonLabels[handle] { return title }
                                                             switch target.array {
-                                                            case "screenbutton": return target.index == 1 ? "全屏模式" : "窗口模式"
-                                                            case "qualitybutton": return target.index == (state.fifth ? 0 : 1) ? "高画质" : "低画质"
+                                                            case "screenbutton": return target.index == (state.first ? 0 : 1) ? "全屏模式" : "窗口模式"
+                                                            case "qualitybutton": return target.index == (state.first || state.fifth ? 0 : 1) ? "高画质" : "低画质"
                                                             case "voicebutton": return "角色语音 \(target.index + 1)"
                                                             case "soundtestbutton": return "试听 \(target.index + 1)"
-                                                            case "button" where state.fifth && target.index == 0: return "返回"
+                                                            case "button" where (state.first || state.fifth) && target.index == 0: return "返回"
+                                                            case "button" where state.first && target.index == 1 &&
+                                                                state.status.currentLocation?.sourceFile.contains("/script/config/") == true:
+                                                                return "恢复默认设置"
                                                             case "button" where state.fifth && !state.isSystemLoadFrame:
                                                                 switch target.index {
                                                                 case 1: return "音乐鉴赏"
@@ -6495,7 +6572,7 @@ struct PlayerWindow: View {
                                                                     "CG 第 \(target.index + 1) 页"
                                                             case "font_configbutton": return "选择字体"
                                                             case "systembutton": return "系统信息"
-                                                            case "clickvoicebutton": return target.index == 0 ? "点击时停止语音" : "点击时继续语音"
+                                                            case "clickvoicebutton": return target.index == (state.first ? 1 : 0) ? "点击时停止语音" : "点击时继续语音"
                                                             case "voicestaybutton": return target.index == 0 ? "等待语音播放完毕" : "不等待语音播放完毕"
                                                             case "extendbutton" where state.fifth && state.isDialogueLogFrame:
                                                                 return "加载更早的对白"
@@ -6548,8 +6625,12 @@ struct PlayerWindow: View {
                                                                     "player_script_button_control_action=array:\(target.array) index:\(target.index) pointer:\(x),\(y)\n".utf8))
                                                             }
                                                             playButtonAudio(state.buttonSounds[handle]?[1])
-                                                            send(.scriptButtonClick(x: x, y: y,
-                                                                array: target.array, index: target.index))
+                                                            if state.first, let index = state.titleButtons[handle] {
+                                                                send(.canvasClick(x: x, y: y, titleButton: index))
+                                                            } else {
+                                                                send(.scriptButtonClick(x: x, y: y,
+                                                                    array: target.array, index: target.index))
+                                                            }
                                                         } label: {
                                                             Color.clear.contentShape(Rectangle())
                                                         }
@@ -6635,7 +6716,7 @@ struct PlayerWindow: View {
                                             send(.albumViewerKey(0x1001b))
                                             return .handled
                                         }
-                                        if state.fifth, !state.canStartFromTitle, !state.titleButtons.isEmpty,
+                                        if state.first || state.fifth, !state.canStartFromTitle, !state.titleButtons.isEmpty,
                                            let item = state.titleButtonLabels.first(where: { $0.value == "返回" }),
                                            let index = state.titleButtons[item.key],
                                            let layer = state.layers.first(where: { $0.id == item.key }) {
@@ -6643,7 +6724,7 @@ struct PlayerWindow: View {
                                                               titleButton: index))
                                             return .handled
                                         }
-                                        if state.fifth, !state.acceptsLoadEscape,
+                                        if state.first || state.fifth, !state.acceptsLoadEscape,
                                            let source = state.status.currentLocation?.sourceFile.lowercased(),
                                            ["/script/config/", "/script/memorymode/", "/script/albummode/", "/script/soundmode/"]
                                              .contains(where: source.contains),
@@ -9583,7 +9664,7 @@ struct PlayerWindow: View {
             }
             if next.canStartFromTitle || next.fifthTitleMenu,
                (next.fifth && titleMenuVisible == nil ||
-                (launch?.startAtTitle == true || launch?.openLoadMenu == true || launch?.checkTitleQuitResponse != nil) &&
+                (launch?.startAtTitle == true || launch?.openLoadMenu == true || launch?.checkTitleQuitResponse != nil || FirstLocalLaunch.checkSettings) &&
                     !startedFromLaunch && titleMenuVisible != true) {
                 titleMenuVisible = true
                 pending = next.fifth ? .titlePointer(x: 640, y: 660) : .titlePointer(x: 1100, y: 360)
@@ -9592,6 +9673,9 @@ struct PlayerWindow: View {
                 startedFromLaunch = true
                 let label = gate.stage == "options" ? "设置" : gate.stage == "files" ? "读取存档" : "退出"
                 pending = try await titlePress(next,label:label,kind:gate.manualPage ?? "quit")
+            } else if FirstLocalLaunch.checkSettings, next.first, next.canStartFromTitle, !startedFromLaunch {
+                startedFromLaunch = true
+                pending = try await titlePress(next, label: "设置", kind: "settings")
             } else if FirstLocalLaunch.isChecking, next.first, launch?.checkTitleQuitResponse != nil,
                       next.canStartFromTitle, !startedFromLaunch {
                 startedFromLaunch = true
@@ -11013,7 +11097,7 @@ struct PlayerWindow: View {
             #endif
             let firstSlotCheck = FirstLocalLaunch.isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1" &&
                 (launch?.checkDialogueSaveWrite == true || launch?.openLoadMenu == true)
-            let accelerated = firstSlotCheck || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
+            let accelerated = firstSlotCheck || FirstLocalLaunch.checkSettings || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
                 launch?.checkExperimentalSaveAdoption == true || launch?.checkQuickSave == true ||
                 launch?.checkQuickLoadConfirmation != nil || launch?.checkStartupBackupResponse != nil ||
                 (launch?.checkTitleQuitResponse != nil && !FifthLocalLaunch.selfCheck && FifthRoute.selected == nil) || launch?.checkAutosaveRecoveryResponse != nil ||

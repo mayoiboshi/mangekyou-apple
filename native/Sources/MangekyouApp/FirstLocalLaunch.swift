@@ -6,6 +6,7 @@ import MangekyouCore
 struct FirstLocalLaunch: Decodable {
     static let isBundled = Bundle.main.object(forInfoDictionaryKey: "MangekyouFirstPlayer") as? Bool == true
     static let isChecking = isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
+    static let checkSettings = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_SETTINGS"] == "1"
     static let displayName = "美少女万華鏡―呪われし伝説の少女―"
     let workspace: String
     let root: String
