@@ -37,14 +37,17 @@ struct PlayerMovie: Sendable {
 
     static func prepare(resource: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
                         embeddedRange: (offset: Int, length: Int, sha256: String)? = nil) async throws -> Self {
-        let mappings = ["-map", "0:v:0"] + (embeddedRange == nil ? ["-map", "0:a:0?"] : [])
+        let titleSound = ThirdDesktop.bundled && resource.sourceSHA256 == ThirdDesktop.mainTitle &&
+            embeddedRange?.sha256 == ThirdDesktop.introMovie
+        let includeAudio = embeddedRange == nil || titleSound
+        let mappings = ["-map", "0:v:0"] + (includeAudio ? ["-map", "0:a:0?"] : [])
         // The verified Chinese ending has backwards audio timestamps. Its
         // video timestamps and decoded audio sample count agree independently.
         let preservesEndingTiming = embeddedRange == nil &&
             resource.sourceSHA256 == "ba920c98e296e8f0d48ecd59141f81edc61f4eadad0509e69d63149d7e5fcb58"
         let inputOptions = preservesEndingTiming ? ["-copyts"] : []
         let audioFilter = preservesEndingTiming ? "asetpts=N/SR/TB" : "aresample=async=1"
-        let audio = embeddedRange == nil ? ["-af", audioFilter, "-c:a", "aac"] : []
+        let audio = includeAudio ? ["-af", audioFilter, "-c:a", "aac"] : []
         let videoTiming = preservesEndingTiming ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
         let output = ["-pix_fmt", "yuv420p"] + videoTiming + audio
         let movie: Self
@@ -152,6 +155,13 @@ struct PlayerMovie: Sendable {
                     }
                     let process = Process()
                     process.executableURL = ffmpeg
+                    if ThirdDesktop.bundled {
+                        let runtime = ffmpeg.deletingLastPathComponent().deletingLastPathComponent()
+                        let media = runtime.deletingLastPathComponent().deletingLastPathComponent()
+                        let libs = [runtime.appendingPathComponent("lib"), media.appendingPathComponent("x265/4.3/lib")]
+                        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                                               "DYLD_LIBRARY_PATH": libs.map(\.path).joined(separator: ":")]
+                    }
                     process.arguments = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "fd",
                                          "-fd", "0"] + inputOptions + ["-i", "fd:"] + options +
                         ["-t", String(durationLimit + 1), "-fs", String(byteLimit), movie.url.path]

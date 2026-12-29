@@ -73,14 +73,23 @@ struct PlayerCommands: Commands {
         }
     }
 
+    @ViewBuilder
     private func menuButton(_ item: PlayerMenuItem) -> some View {
-        Button(action: item.perform) {
+        let action = Button(action: item.perform) {
             if item.isSelected { Label(item.title, systemImage: "checkmark") }
             else { Text(item.title) }
         }
             .accessibilityIdentifier(item.id)
             .accessibilityAddTraits(item.isSelected ? .isSelected : [])
             .disabled(!item.enabled)
+        if ThirdDesktop.bundled && item.id == "player.windowSaveButton" {
+            action.keyboardShortcut("s", modifiers: .command)
+        } else if ThirdDesktop.bundled && (item.id == "player.windowLoadButton" ||
+                   item.id.hasPrefix("player.titleMenu.item.") && item.title == "读取存档") {
+            action.keyboardShortcut("l", modifiers: .command)
+        } else {
+            action
+        }
     }
 
     private func adjustVolume(by amount: Double) {

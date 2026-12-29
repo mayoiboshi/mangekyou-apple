@@ -141,7 +141,13 @@ private enum LibraryError: LocalizedError {
     private let launch: PlayerLaunch?
 
     init() {
-        let arguments = Array(CommandLine.arguments.dropFirst())
+        let arguments: [String]
+        do {
+            arguments = try ThirdDesktop.bundled ? ThirdDesktop.arguments() : Array(CommandLine.arguments.dropFirst())
+        } catch {
+            FileHandle.standardError.write(Data("third_player_setup_error=\(error)\n".utf8))
+            exit(64)
+        }
         launch = PlayerLaunch(arguments: arguments)
         if launch == nil, arguments.contains(where: { $0.hasPrefix("--") }) {
             let usage = "试玩启动参数无效。请提供绝对路径，并确认 ffmpeg 可执行。\n"
@@ -151,14 +157,14 @@ private enum LibraryError: LocalizedError {
     }
 
     var body: some Scene {
-        WindowGroup(launch == nil ? "游戏库" : "万華鏡") {
+        WindowGroup(ThirdDesktop.bundled ? ThirdDesktop.title : (launch == nil ? "游戏库" : "万華鏡")) {
             if let launch {
                 PlayerWindow(launch: launch, applicationExit: applicationExit)
             } else {
                 libraryView
             }
         }
-        .defaultSize(width: launch == nil ? 760 : 1280, height: launch == nil ? 480 : 800)
+        .defaultSize(width: launch == nil ? 760 : 1280, height: launch == nil ? 480 : (ThirdDesktop.bundled ? 720 : 800))
         .commands {
             PlayerCommands()
             CommandGroup(replacing: .newItem) {
