@@ -1503,6 +1503,165 @@ final class ScriptTests: XCTestCase {
         XCTAssertNil(machine.researchSceneOutputVisibility(try handle("UnknownMessage")))
         XCTAssertEqual(machine.researchSceneOutputVisibility(try handle("ViewerMessage")), true)
     }
+
+    func testActiveOutputMaskVisibilityDefaultsAndSwitching() throws {
+        func handle(_ name: String, in machine: ScriptMachine) throws -> UInt64 {
+            guard case .object(let value) = try machine.value(named: name) else {
+                throw ResourceError.rejected("fixture_object_missing")
+            }
+            return value
+        }
+        func makeFixture(sysTail: String) -> String {
+            #"""
+            \gvar,img,Gallery
+            \gvar,img,Viewer
+            \gvar,btn,DefaultButton
+            \gvar,btn,ViewerButton
+            \gvar,msg,UnknownMessage
+            \gvar,msg,ViewerMessage
+            \gvar,theora,MovieObj
+            \scp,Viewer
+            \out,$10000
+            \scp,ViewerButton
+            \out,$10000
+            \scp,ViewerMessage
+            \out,$10000
+            """# + "\n" + sysTail + "\n\\wait,1\n"
+        }
+
+        // Default sys \out (0xffffff): both 0xff defaults and $10000 objects are visible.
+        let defaultMachine = try run(makeFixture(sysTail: ""))
+        for name in ["Gallery", "Viewer", "DefaultButton", "ViewerButton", "UnknownMessage", "ViewerMessage", "MovieObj"] {
+            XCTAssertTrue(defaultMachine.isVisibleInActiveOutputMask(try handle(name, in: defaultMachine)), name)
+        }
+
+        // \scp,sys \out,$FFFF: 0xff defaults remain visible, $10000 viewer objects hidden.
+        let menuMachine = try run(makeFixture(sysTail: "\\scp,sys\n\\out,$FFFF"))
+        for name in ["Gallery", "DefaultButton", "UnknownMessage", "MovieObj"] {
+            XCTAssertTrue(menuMachine.isVisibleInActiveOutputMask(try handle(name, in: menuMachine)), name)
+        }
+        for name in ["Viewer", "ViewerButton", "ViewerMessage"] {
+            XCTAssertFalse(menuMachine.isVisibleInActiveOutputMask(try handle(name, in: menuMachine)), name)
+        }
+
+        // \scp,sys \out,$10000: 0xff defaults hidden, $10000 viewer objects visible.
+        let viewerMachine = try run(makeFixture(sysTail: "\\scp,sys\n\\out,$10000"))
+        for name in ["Gallery", "DefaultButton", "UnknownMessage", "MovieObj"] {
+            XCTAssertFalse(viewerMachine.isVisibleInActiveOutputMask(try handle(name, in: viewerMachine)), name)
+        }
+        for name in ["Viewer", "ViewerButton", "ViewerMessage"] {
+            XCTAssertTrue(viewerMachine.isVisibleInActiveOutputMask(try handle(name, in: viewerMachine)), name)
+        }
+
+        // Switching $10000 -> $FFFF -> no-arg \out reset (0xffffff) restores all objects.
+        let switchAndReset = try run(makeFixture(sysTail: "\\scp,sys\n\\out,$10000\n\\out,$FFFF\n\\out"))
+        for name in ["Gallery", "Viewer", "DefaultButton", "ViewerButton", "UnknownMessage", "ViewerMessage", "MovieObj"] {
+            XCTAssertTrue(switchAndReset.isVisibleInActiveOutputMask(try handle(name, in: switchAndReset)), name)
+        }
+    }
+
+    func testMessageEnableSelectsEnableMotionOnDisabledToEnabledEdge() throws {
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/owned-msg-enable-tests/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let box = Data([1, 2, 3])
+        try box.write(to: directory.appendingPathComponent("box.b"))
+        let trigger = Data("button-resource".utf8)
+        try trigger.write(to: directory.appendingPathComponent("trigger.b"))
+        let script = #"""
+        \gvar,btn,Trigger
+        \gvar,msg,Group[2]
+        \scp,Trigger
+        \l,"trigger.b"
+        \us,"@@OnTrigger"
+        \p,0,0,100
+        \e
+        \scp,Group[0]
+        \l,"box.b"
+        \p,10,20,100
+        \e
+        \scp,Group[1]
+        \l,"box.b"
+        \p,30,40,100
+        \stop,@@OnWait
+        @@OnTrigger
+        \scp,Group[0],Group[1]
+        \e
+        \wait,1
+        @@OnWait
+        \scp,inp
+        \gbc
+        \play
+        \ret
+        """#
+        let bytes = Data([0xef, 0xbb, 0xbf]) + Data(script.utf8)
+        let root = ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: bytes.sha256Hex)
+        let boxRef = ScriptModuleReference(logicalPath: "box.b", sourceFile: "box.b", sourceSHA256: box.sha256Hex)
+        let triggerRef = ScriptModuleReference(logicalPath: "trigger.b", sourceFile: "trigger.b", sourceSHA256: trigger.sha256Hex)
+        let repo = try ScriptRepository(directory: SafeDirectory(directory), catalog: ScriptModuleCatalog(entries: [root, boxRef, triggerRef]))
+        var machine = try ScriptMachine(program: ScriptProgram(ScriptDocument(data: bytes, relativePath: "root.s")),
+                                        allowExperimental: true, repository: repo,
+                                        imageLoader: { _ in (100, 50, 1) },
+                                        imageMotionNames: { $0.sourceFile == "box.b" ? ["*Enable"] : nil },
+                                        imageLayerFlags: { loc, idx in loc.sourceFile == "box.b" && idx == 0 ? [1, 1] : nil })
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waitingForEvent, machine.stopReason ?? "no stop reason")
+        XCTAssertEqual(machine.staticImageLayers.count { $0.resource.sourceFile == "box.b" }, 1)
+        let first = try XCTUnwrap(machine.staticImageLayers.first { $0.resource.sourceFile == "box.b" })
+        XCTAssertEqual(first.selectedMember, 0)
+        XCTAssertEqual(first.motionElapsedTicks, 0)
+
+        machine.advanceVisualClock(ticks: 150)
+        try machine.dispatchStopCallback(buttonIndex: 0, buttonArray: "Trigger")
+        try machine.run()
+        let layers = machine.staticImageLayers.filter { $0.resource.sourceFile == "box.b" }
+        XCTAssertEqual(layers.count, 2)
+        guard layers.count == 2 else { return }
+        // Group[0] was already enabled so its start tick stayed 0 (elapsed 150); Group[1] enabled at tick 150 (elapsed 0).
+        XCTAssertEqual(layers[0].selectedMember, 0)
+        XCTAssertEqual(layers[0].motionElapsedTicks, 150)
+        XCTAssertEqual(layers[1].selectedMember, 0)
+        XCTAssertEqual(layers[1].motionElapsedTicks, 0)
+    }
+
+    func testImageSlotClearTracksSentinelAndResetsOnRebindOrReload() throws {
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .resolvingSymlinksInPath()
+            .appendingPathComponent(".build/owned-li-clear-tests/\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pngData = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
+        try pngData.write(to: directory.appendingPathComponent("tex.png"))
+        let boxData = Data("abmp12\0\0\0\0\0\0\0\0\0\0".utf8)
+        try boxData.write(to: directory.appendingPathComponent("box.b"))
+        let boxRef = ScriptModuleReference(logicalPath: "box.b", sourceFile: "box.b", sourceSHA256: boxData.sha256Hex)
+        let texRef = ScriptModuleReference(logicalPath: "tex.png", sourceFile: "tex.png", sourceSHA256: pngData.sha256Hex)
+        func runSnippet(_ body: String) throws -> ScriptMachine {
+            let source = Data([0xef, 0xbb, 0xbf]) + Data(body.utf8)
+            let rootRef = ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: source.sha256Hex)
+            let snippetRepo = try ScriptRepository(directory: SafeDirectory(directory), catalog: ScriptModuleCatalog(entries: [rootRef, boxRef, texRef]))
+            var machine = try ScriptMachine(program: ScriptProgram(ScriptDocument(data: source, relativePath: "root.s")),
+                                            allowExperimental: true, repository: snippetRepo,
+                                            imageLoader: { _ in (16, 16, 1) })
+            try machine.run()
+            XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "")
+            return machine
+        }
+        let clearedEmpty = try runSnippet("\\gvar,img,I\n\\scp,I\n\\l,\"box.b\"\n\\p,0,0,1\n\\e\n\\li,0,\"\"\n\\wait,1\n")
+        XCTAssertEqual(clearedEmpty.staticImageLayers.first?.clearedBoundTextureSlots, [0])
+
+        let rebound = try runSnippet("\\gvar,img,I\n\\scp,I\n\\l,\"box.b\"\n\\p,0,0,1\n\\e\n\\li,0,\"\"\n\\li,0,\"tex.png\"\n\\wait,1\n")
+        XCTAssertEqual(rebound.staticImageLayers.first?.clearedBoundTextureSlots, [])
+        XCTAssertEqual(rebound.staticImageLayers.first?.boundTexture(at: 0)?.sourceFile, "tex.png")
+
+        let clearedSentinel = try runSnippet("\\gvar,img,I\n\\scp,I\n\\l,\"box.b\"\n\\p,0,0,1\n\\e\n\\li,0,\"tex.png\"\n\\li,0,\"@\"\n\\wait,1\n")
+        XCTAssertEqual(clearedSentinel.staticImageLayers.first?.clearedBoundTextureSlots, [0])
+        XCTAssertNil(clearedSentinel.staticImageLayers.first?.boundTexture(at: 0))
+
+        let reloaded = try runSnippet("\\gvar,img,I\n\\scp,I\n\\l,\"box.b\"\n\\p,0,0,1\n\\e\n\\li,0,\"@\"\n\\l,\"box.b\"\n\\wait,1\n")
+        XCTAssertEqual(reloaded.staticImageLayers.first?.clearedBoundTextureSlots, [])
+    }
     func testDeclaredListArrayHasIndependentElements() throws {
         let machine = try run(#"""
         \gvar,int,A,B
@@ -1664,6 +1823,77 @@ final class ScriptTests: XCTestCase {
         XCTAssertEqual(try storage.soundCategoryGain(sound), 128)
         sound.appliedVolumeType = 32
         XCTAssertThrowsError(try storage.soundCategoryGain(sound))
+    }
+
+    func testShortStreamEOFRecordsOnlyTheLiveFade() throws {
+        var machine = try run("\\wait,1\n")
+        let channel = ScriptStorage.soundHandle
+        machine.storage.soundChannels[channel] = .init(playing: true, playbackStartStep: 7,
+            volumeDuration: 2000, volumeDelay: 0, volumeChangePending: true, volume: 256)
+        let change = try XCTUnwrap(machine.takeSoundVolumeChanges()[channel])
+        XCTAssertFalse(machine.recordFinishingStreamVolume(channel: channel, playbackStartStep: 6,
+                                                          control: change, level: 72))
+        XCTAssertNil(machine.storage.soundChannels[channel]?.stoppedStreamVolumeBaseline)
+        XCTAssertTrue(machine.recordFinishingStreamVolume(channel: channel, playbackStartStep: 7,
+                                                         control: change, level: 72))
+        machine.acknowledgeSoundCompletion(channel: channel, playbackStartStep: 7)
+        XCTAssertFalse(machine.recordFinishingStreamVolume(channel: channel, playbackStartStep: 7,
+                                                          control: change, level: 250))
+        XCTAssertEqual(machine.storage.soundChannels[channel]?.stoppedStreamVolumeBaseline, 72)
+    }
+
+    func testDetachedStreamAcceptsOnlyItsOwnObservedLevel() throws {
+        var machine = try run("\\wait,1\n")
+        let c = ScriptStorage.soundHandle
+        machine.storage.soundChannels[c] = .init(playbackStartStep: 7, volumeDuration: 500,
+            volumeDelay: 0, volume: 256, requestedSourceName: "")
+        XCTAssertFalse(machine.recordDetachedStreamVolume(channel: c, playbackStartStep: 6, level: 20))
+        XCTAssertTrue(machine.recordDetachedStreamVolume(channel: c, playbackStartStep: 7, level: 90))
+        XCTAssertFalse(machine.recordDetachedStreamVolume(channel: c, playbackStartStep: 7, level: 120))
+        XCTAssertEqual(machine.storage.soundChannels[c]?.stoppedStreamVolumeBaseline, 90)
+    }
+
+    func testEmptyCrossfadeKeepsExplicitLevelAcrossChannelSwaps() throws {
+        let text = #"""
+        \scp,snd[0]
+        \l,""
+        \v,1,0
+        \v,256,3000
+        \swap,snd[0],snd[1]
+        \swap,snd[0],snd[1]
+        \l,""
+        \v,256,500
+        \wait,1
+        """#
+        var machine = try ScriptMachine(program: ScriptProgram(document(text)), allowExperimental: true)
+        let handle = ScriptStorage.soundHandle
+        machine.storage.soundChannels[handle] = .init(playing: true, playbackStartStep: 1,
+            volumeDuration: 3000, volumeDelay: 0, volume: 0)
+        try machine.run()
+        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "no wait")
+        let sound = try XCTUnwrap(machine.storage.soundChannels[handle])
+        XCTAssertEqual(sound.stoppedStreamVolumeBaseline, 1)
+        XCTAssertEqual(sound.volume, 256)
+        XCTAssertEqual(sound.volumeDuration, 500)
+        XCTAssertFalse(sound.playing)
+    }
+
+    func testFreshEmptyStreamRetainsBaselineUntilFirstLoad() throws {
+        let machine = try run(#"""
+        \scp,snd[6]
+        \l,""
+        \v,256,500
+        \l,""
+        \v,256,500
+        \wait,1
+        """#)
+        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "no wait")
+        let sound = try XCTUnwrap(machine.storage.soundChannels.values.first)
+        XCTAssertNil(sound.resource)
+        XCTAssertFalse(sound.playing)
+        XCTAssertEqual(sound.stoppedStreamVolumeBaseline, 256)
+        XCTAssertEqual(sound.volumeDuration, 500)
+        XCTAssertTrue(sound.volumeChangePending)
     }
 
     func testRepeatedStreamP2PreservesPlaybackAndPendingControl() throws {

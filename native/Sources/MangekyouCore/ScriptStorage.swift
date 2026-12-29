@@ -109,6 +109,8 @@ struct ScriptStorage: Sendable {
     var effectFillColor: UInt32?
     var effectCapturePriority: Int32?
     var effectField5F: UInt8?
+    var effectVolumeType: Int32?
+    var effectVolume: Int32?
     var fadeInMode: Int32?
     var fadeInDuration: Int32?
     var fadeInStartTick: Int64?
@@ -475,7 +477,7 @@ struct ScriptStorage: Sendable {
     @discardableResult mutating func declare(_ raw: String, category: String, type: String, count: Int = 1, validateAfter: Bool = true, explicitArray: Bool = false) throws -> Bool {
         guard (1...4096).contains(count) else { throw ResourceError.rejected("array_element_count_limit") }
         guard !["theora","timer"].contains(type) || count == 1 else { throw ResourceError.rejected("object_array_outside_profile") }
-        guard raw.utf8.count <= 4096, Self.isDecimalDeclarationName(raw,category: category,type: type) || raw.range(of: #"^#?[\p{L}_][\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
+        guard raw.utf8.count <= 4096, Self.isDecimalDeclarationName(raw,category: category,type: type) || raw.range(of: #"^(?:##?[\p{L}\p{N}_]|[\p{L}_])[\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
         else { throw ResourceError.rejected("non_scalar_declaration_name") }
         guard ["int","str","table","list","img","simg","theora","btn","sbtn","bar","obj","msg","timer"].contains(type) else { throw ResourceError.rejected("declaration_type_outside_profile") }
         guard category != "svar" || ["int","str"].contains(type) else { throw ResourceError.rejected("system_object_declaration_outside_profile") }
@@ -554,7 +556,10 @@ struct ScriptStorage: Sendable {
                 nextObject += 1
             case "theora":
                 guard movies.count < 32 else { throw ResourceError.rejected("movie_object_limit") }
-                value = .object(nextObject); movies[nextObject] = MovieObject(); nextObject += 1
+                value = .object(nextObject)
+                movies[nextObject] = MovieObject()
+                savedObjectBaseWords[nextObject] = 0
+                nextObject += 1
             default: throw ResourceError.rejected("declaration_type_outside_profile")
             }
             elements = Array(repeating: value,count: count)

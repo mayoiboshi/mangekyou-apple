@@ -28,7 +28,7 @@ extension ScriptMachine {
         if let checkpointScope, handle == checkpointScope.handle { return checkpointScope.rawValue }
         let isSaveableTimer = storage.timers[handle].map(Self.isSaveScopedTimer) ?? false
         guard storage.tables[handle] != nil || storage.lists[handle] != nil ||
-                  storage.images[handle] != nil || isSaveableTimer else {
+                  storage.images[handle] != nil || storage.movies[handle] != nil || isSaveableTimer else {
             if storage.timers[handle] != nil {
                 throw ResourceError.rejected("save_scope_active_timer_outside_profile")
             }
@@ -54,13 +54,28 @@ extension ScriptMachine {
         let matches = storage.global.filter { _, binding in
             binding.elements.count == 1 && binding.first == .object(handle)
         }
-        guard matches.count == 1, let key = matches.first?.key,
-              !storage.globalObjectAliases.contains(key), frame.locals[key] == nil,
-              let name = String(data: key, encoding: .utf8),
-              name.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else {
-            throw ResourceError.rejected("save_scope_table_identity_ambiguous")
+        let identifierPattern = #"^(?:#[a-z_0-9]+|[a-z_][a-z_0-9]*)$"#
+        if matches.count == 1, let key = matches.first?.key,
+           !storage.globalObjectAliases.contains(key), frame.locals[key] == nil,
+           let name = String(data: key, encoding: .utf8),
+           name.range(of: identifierPattern, options: .regularExpression) != nil {
+            return name
         }
-        return name
+        if matches.isEmpty {
+            let indexedMatches: [(key: Data, index: Int)] = storage.global.flatMap { key, binding -> [(key: Data, index: Int)] in
+                guard !storage.globalObjectAliases.contains(key), frame.locals[key] == nil,
+                      binding.elements.count > 1 else { return [] }
+                return binding.elements.indices.compactMap { idx in
+                    binding.elements[idx] == .object(handle) ? (key, idx) : nil
+                }
+            }
+            if indexedMatches.count == 1, let match = indexedMatches.first,
+               let name = String(data: match.key, encoding: .utf8),
+               name.range(of: identifierPattern, options: .regularExpression) != nil {
+                return "\(name)[\(match.index)]"
+            }
+        }
+        throw ResourceError.rejected("save_scope_table_identity_ambiguous")
     }
 
     static func restoredScope(_ name: String?, storage: ScriptStorage, frame: ScriptFrame,
@@ -79,7 +94,7 @@ extension ScriptMachine {
         if slotHeaderVersion == 11, loweredName.hasPrefix("0_") {
             let fields = loweredName.dropFirst(2).split(separator: ",", omittingEmptySubsequences: false)
             guard fields.count == 2, let index = Int32(fields[1]), index >= 0,
-                  String(fields[0]).range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else {
+                  String(fields[0]).range(of: #"^(?:#[a-z_0-9]+|[a-z_][a-z_0-9]*)$"#, options: .regularExpression) != nil else {
                 throw ResourceError.rejected("saved_v11_scope_reference_outside_profile")
             }
             let objectName = String(fields[0])
@@ -113,13 +128,31 @@ extension ScriptMachine {
         case "sys": return [ScriptStorage.systemHandle]
         case "rep": return [ScriptStorage.replacementHandle]
         default:
-            let key = Data(asciiLower(name).utf8)
+            if loweredName.hasSuffix("]") {
+                let parts = loweredName.split(separator: "[", maxSplits: 1, omittingEmptySubsequences: false)
+                if parts.count == 2, let index = Int(parts[1].dropLast()), index >= 0 {
+                    let key = Data(String(parts[0]).utf8)
+                    guard frame.locals[key] == nil, !storage.globalObjectAliases.contains(key),
+                          let binding = storage.global[key], binding.elements.count > 1,
+                          binding.elements.indices.contains(index),
+                          case .object(let handle) = binding.elements[index],
+                          storage.tables[handle] != nil || storage.lists[handle] != nil || storage.images[handle] != nil ||
+                              storage.movies[handle] != nil ||
+                              (storage.timers[handle].map(Self.isSaveScopedTimer) ?? false),
+                          try savedScopeName([handle], storage: storage, frame: frame) == loweredName else {
+                        throw ResourceError.rejected("saved_routine_scope_outside_profile")
+                    }
+                    return [handle]
+                }
+            }
+            let key = Data(loweredName.utf8)
             guard frame.locals[key] == nil, !storage.globalObjectAliases.contains(key),
                   let binding = storage.global[key], binding.elements.count == 1,
                   case .object(let handle) = binding.first,
                   storage.tables[handle] != nil || storage.lists[handle] != nil || storage.images[handle] != nil ||
+                      storage.movies[handle] != nil ||
                       (storage.timers[handle].map(Self.isSaveScopedTimer) ?? false),
-                  try savedScopeName([handle], storage: storage, frame: frame) == asciiLower(name) else {
+                  try savedScopeName([handle], storage: storage, frame: frame) == loweredName else {
                 throw ResourceError.rejected("saved_routine_scope_outside_profile")
             }
             return [handle]
@@ -258,7 +291,7 @@ extension ScriptMachine {
                 let callRecord = caller.document.records[destination - 1]
                 let prefix: String?
                 if callRecord.kind == .empty, let text = storage.noWordLineText,
-                   text == "\\subp," + (frame.entryLabel ?? ""), frame.parameterCount == nil {
+                   SaveReaderCursor.blankLinePrefixLabel(text) == frame.entryLabel, frame.parameterCount == nil {
                     prefix = text
                 } else if callRecord.command.map(asciiLower) == "sub" {
                     prefix = nil

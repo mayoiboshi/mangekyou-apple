@@ -10,7 +10,10 @@ extension ScriptMachine {
         if let anchor = program.labelProgressAnchors[pc],
            records[anchor].identifier?.hasPrefix("!") == true { return }
         let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
-        guard fields.count == 2, fields[0] == "\\subp" else {
+        let validSubp = fields.count == 2 && fields[0] == "\\subp"
+        let validSub = fields[0] == "\\sub" &&
+            (fields.count == 2 || (fields.count == 3 && (fields[2].isEmpty || asciiLower(String(fields[2])) == "self")))
+        guard validSubp || validSub else {
             throw ResourceError.rejected("blank_line_prefix_outside_profile")
         }
         let label = String(fields[1])
@@ -37,7 +40,9 @@ extension ScriptMachine {
             throw ResourceError.rejected("unsupported_record_\(record.kind.rawValue)")
         }
         let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
-        guard fields.count == 4, fields[0] == "\\subp", fields[2].isEmpty, fields[3].isEmpty,
+        guard fields.count == 4, (fields[0] == "\\subp" || fields[0] == "\\sub"),
+              fields[2].isEmpty || (fields[0] == "\\sub" && asciiLower(String(fields[2])) == "self"),
+              fields[3].isEmpty,
               let source = program.sources[Data(record.location.sourceFile.utf8)] else {
             throw ResourceError.rejected("text_prefix_outside_profile")
         }

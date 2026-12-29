@@ -403,4 +403,28 @@ extension ScriptImageRecipe {
         }
         return (SIMD2(size.width, size.height), alpha, additive)
     }
+
+    package func topLeftWhiteFlashPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8, additive: Bool)? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
+              container.rangeSHA256 == "10841de559b1b3288f24798c4743302a898bfc49eb2aa08806e82715416d244a",
+              key.type == 1, key.offset == 804, key.blend == 7, key.sampling == 0,
+              key.opacity_mode_input == 4, key.type1_color_inputs == [0, 0xffffff],
+              key.transform_fields?["0x84"] == 0, key.transform_fields?["0x88"] == 0,
+              key.transform_fields?["0x90"] == 1280, key.transform_fields?["0x94"] == 720,
+              key.literalAnchorRatio?.x == 0, key.literalAnchorRatio?.y == 0,
+              let alpha = key.sampledOpacity else { return nil }
+        return (SIMD2(1280, 720), alpha, true)
+    }
+
+    package func galleryDarkFillPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8, color: SIMD4<UInt8>)? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
+              container.rangeSHA256 == "1c77971ab0c6952b111e0109919b93d4461fe8d9e623edf646845c3c82bc0606",
+              key.type == 1, key.offset == 88, key.blend == 0, key.sampling == 0,
+              key.type1_color_inputs == [0, 4896],
+              key.transform_fields?["0x84"] == 0, key.transform_fields?["0x88"] == 0,
+              key.transform_fields?["0x90"] == 1280, key.transform_fields?["0x94"] == 720,
+              let alpha = key.sampledOpacity else { return nil }
+        // 0x001320 (4896) mapped in canvas (B, G, R, A) order matching TwoTexturePixel.scannerColors.
+        return (SIMD2(1280, 720), alpha, SIMD4(0x20, 0x13, 0x00, 255))
+    }
 }

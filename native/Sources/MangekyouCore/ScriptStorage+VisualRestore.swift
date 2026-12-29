@@ -487,7 +487,15 @@ extension ScriptStorage {
         var motionUpdateThreshold: Int32? = nil
         var boundTextures: [Int32: ScriptLocation] = [:]
         var boundTextureNames: [Int32: String] = [:]
+        var clearedBoundTextureSlots: Set<Int32> = []
         var standaloneVideoDuration: Int32? = nil
+    }
+
+    struct SavedTheoraResource: Sendable {
+        let location: ScriptLocation
+        let resourceName: String
+        let naturalSize: (Int32, Int32)
+        let durationTicks: Int32
     }
 
     mutating func stageSavedMessagePreviews(_ arrays: SaveVariableArrays, state: Data,
@@ -671,6 +679,64 @@ extension ScriptStorage {
         return count
     }
 
+    /// Rebuild `theora` movie objects, placement, playback clocks, and asset bindings.
+    mutating func stageSavedGlobalTheoraObjects(_ arrays: SaveVariableArrays, state: Data,
+                                               resources: [Int: SavedTheoraResource]) throws -> Int {
+        var staged = self
+        var count = 0
+        for record in arrays.records {
+            guard asciiLower(record.textFields[1]) == "theora",
+                  case .objectText(let elements) = record.values, !elements.isEmpty else { continue }
+            guard elements.count == 1,
+                  arrays.hasOwnedObjectReferences(record),
+                  let element = elements.first, let payload = element.theoraPayload,
+                  try staged.declare(record.textFields[0], category: "gvar", type: "theora", count: 1),
+                  let binding = staged.global[Data(asciiLower(record.textFields[0]).utf8)],
+                  binding.elements.count == 1,
+                  case .object(let handle) = binding.elements[0] else {
+                throw ResourceError.rejected("saved_theora_binding_outside_profile")
+            }
+            staged.savedObjectBaseWords[handle] = payload.baseRecordWord
+            var movie = MovieObject(initialized: true)
+            movie.placement = [payload.x, payload.y, payload.z]
+            movie.currentTimeTicks = payload.currentTimeTicks
+            movie.playing = payload.playing
+            movie.enabled = payload.enabled
+            movie.volume = payload.volume
+            movie.volumeTarget = payload.volumeType
+            movie.videoOnly = payload.videoOnly
+            movie.inputMask = payload.inputMask
+            movie.outputMask = payload.outputMask
+            movie.blendMode = payload.blendMode
+            movie.loop = payload.loop
+            movie.pendingLoop = payload.loop
+            movie.field125 = payload.field125
+            movie.textureFilter = payload.textureFilter == 0 ? nil : payload.textureFilter
+            if payload.filenameLength > 0 {
+                guard let resource = resources[payload.decodedOffset] else {
+                    throw ResourceError.rejected("saved_theora_resource_unresolved:object=\(payload.decodedOffset)")
+                }
+                movie.resource = resource.location
+                movie.resourceName = try payload.filenameString(in: state)
+                movie.naturalSize = resource.naturalSize
+                movie.size = (payload.width, payload.height)
+                movie.durationTicks = resource.durationTicks
+                if payload.playing {
+                    movie.remainingTicks = payload.loop
+                        ? 0
+                        : max(0, resource.durationTicks - max(0, payload.currentTimeTicks))
+                }
+            } else if payload.enabled || payload.playing {
+                throw ResourceError.rejected("saved_theora_active_without_filename:object=\(payload.decodedOffset)")
+            }
+            staged.movies[handle] = movie
+            count += 1
+        }
+        try staged.validate()
+        self = staged
+        return count
+    }
+
     mutating func stageSavedGlobalImageIdentities(_ arrays: SaveVariableArrays,
                                                   resources: [Int: SavedImageResource] = [:],
                                                   savedState: Data? = nil,
@@ -834,6 +900,7 @@ extension ScriptStorage {
                     staged.images[handle]?.resourceName = resource.resourceName
                     staged.images[handle]?.boundImages = resource.boundTextures
                     staged.images[handle]?.boundImageNames = resource.boundTextureNames
+                    staged.images[handle]?.clearedBoundImages = resource.clearedBoundTextureSlots
                     staged.images[handle]?.width = resource.width > 0 ? resource.width : nil
                     staged.images[handle]?.height = resource.height > 0 ? resource.height : nil
                     staged.images[handle]?.memberCount = resource.memberCount

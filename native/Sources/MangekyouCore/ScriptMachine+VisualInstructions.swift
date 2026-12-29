@@ -4,7 +4,7 @@ extension ScriptMachine {
     mutating func configureFade(_ step: inout ScriptStep, command: String) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        if command != "fdi" || !(3...5).contains(record.fields.count) { try record.arity(command == "fdp" ? 5 : 2) }
+        if (command != "fdi" && command != "fdo") || !(3...5).contains(record.fields.count) { try record.arity(command == "fdp" ? 5 : 2) }
         guard entryScope == [ScriptStorage.effectHandle] else {
             throw ResourceError.rejected("effect_scope_required")
         }
@@ -26,7 +26,7 @@ extension ScriptMachine {
             step.action = "effect_fade_timing_candidate"
             return
         }
-        guard (mode == 0 || mode == 4), (0...60_000).contains(duration) else {
+        guard (command == "fdo" ? mode == 0 : (mode == 0 || mode == 4)), (0...60_000).contains(duration) else {
             throw ResourceError.rejected("fade_in_mode_or_duration_outside_profile")
         }
         step.storage.fadeInRule = nil
@@ -61,7 +61,7 @@ extension ScriptMachine {
         step.storage.fadeInMode = mode
         step.storage.fadeInDuration = duration
         step.storage.fadeInStartTick = step.storage.visualTicks
-        step.action = "effect_fade_in_request_candidate"
+        step.action = command == "fdo" ? "effect_fade_out_request_candidate" : "effect_fade_in_request_candidate"
     }
 
     mutating func captureEffect(_ step: inout ScriptStep) throws {
@@ -220,6 +220,33 @@ extension ScriptMachine {
         step.storage.clearResultBindings()
         try step.storage.resultInteger(motionIndex(name, in: names))
         step.action = names.isEmpty ? "image_empty_member_index_candidate" : "image_named_member_index_candidate"
+    }
+
+    mutating func loadImageMemo(_ step: inout ScriptStep) throws {
+        let entryScope = try step.storage.requireTableScope()
+        try step.record.arity(1)
+        guard entryScope.count == 1,
+              let handle = entryScope.first,
+              let image = step.storage.images[handle] else {
+            throw ResourceError.rejected("image_memo_requires_image_scope")
+        }
+        let targetValue = try step.record.readOperand(0, in: step.storage, rejectingMutation: "mutating_image_memo_operand")
+        guard case .object(let listHandle) = targetValue,
+              step.storage.lists[listHandle] != nil else {
+            throw ResourceError.rejected("image_memo_requires_list_target")
+        }
+        var target = ScriptStringList()
+        if let resource = image.resource {
+            guard let lines = imageMemoLines?(resource) else {
+                throw ResourceError.rejected("image_memo_metadata_required")
+            }
+            for line in lines {
+                try target.append(line, at: step.record.location)
+            }
+        }
+        step.storage.lists[listHandle] = target
+        try step.storage.validate()
+        step.action = "image_memo_list_load_candidate"
     }
 
     mutating func writeExtendedValue(_ step: inout ScriptStep) throws {

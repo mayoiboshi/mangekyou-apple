@@ -167,16 +167,14 @@ extension ScriptMachine {
            returnIndex > 0, records[returnIndex - 1].kind == .empty,
            caller.ancestors[returnIndex] == storage.frames.last?.controls,
            caller.ancestors[returnIndex - 1] == storage.frames.last?.controls,
-           let prefix = storage.noWordLineText, prefix.hasPrefix("\\subp,@@") {
-            let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
+           let prefix = storage.noWordLineText, let label = SaveReaderCursor.blankLinePrefixLabel(prefix) {
             let blankIndex = returnIndex - 1
             let internalLabel = caller.labelProgressAnchors[blankIndex].flatMap {
                 records[$0].identifier
             }?.hasPrefix("!") == true
-            guard fields.count == 2, !internalLabel else {
+            guard !internalLabel else {
                 throw ResourceError.rejected("saved_blank_call_prefix_not_matched")
             }
-            let label = String(fields[1])
             let labelKey = Data(asciiLower(label).utf8)
             guard !storage.frames.contains(where: {
                 $0.entryLabel.map { Data(asciiLower($0).utf8) == labelKey } ?? false

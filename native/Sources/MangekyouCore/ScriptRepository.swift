@@ -728,7 +728,9 @@ public struct ScriptRepository: Sendable {
             guard state.records <= 200_000 else { throw ResourceError.rejected("include_expanded_record_limit") }
             output.append(record)
             guard record.kind == .include else { continue }
-            var path = (record.identifier ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            // QLIE include directives (e.g. Title 01 avgsystem.s:12 `AvgSystem_ImageObj\tect.s`) ignore ASCII tabs.
+            var path = String((record.identifier ?? "").unicodeScalars.filter { $0.value != 9 })
+                .trimmingCharacters(in: CharacterSet(charactersIn: " "))
             let once = path.hasPrefix("!")
             if once { path.removeFirst() }
             guard !path.isEmpty, !path.contains("//"), !path.contains("\"") else { throw ResourceError.rejected("include_path_shape_outside_profile") }

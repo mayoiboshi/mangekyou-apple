@@ -29,6 +29,7 @@ extension ScriptMachine {
         public package(set) var researchButtonChecked: Bool? = nil
         package var researchButtonLocked: Bool? = nil
         package var boundTextureLocations: [Int32: ScriptLocation] = [:]
+        package var clearedBoundTextureSlots: Set<Int32> = []
         package var boundTextureNames: [Int32: String] = [:]
 
         public func boundTexture(at slot: Int32) -> ScriptLocation? { boundTextureLocations[slot] }
@@ -95,7 +96,23 @@ extension ScriptMachine {
         if let image = storage.images[handle] { mask = image.outputMask ?? 0xff }
         else if storage.buttons.contains(handle) { mask = storage.buttonOutputMasks[handle] ?? 0xff }
         else if let message = storage.messages[handle], let explicit = message.outputMask { mask = explicit }
+        else if let movie = storage.movies[handle] { mask = movie.outputMask }
         else { return nil }
+        return (mask & output) != 0
+    }
+
+    /// Active draw-group visibility for this script thread's own object manager
+    /// (`TImoScript` +0x255 at 0x529497 -> 0x523948). Image/message/button/theora
+    /// objects all initialize `outputMask` to `0xff` (`0x4febd5`, `0x503c02`,
+    /// `0x504171`, `0x51340c`) and skip rendering when `(mask & output) == 0`.
+    public func isVisibleInActiveOutputMask(_ handle: UInt64) -> Bool {
+        let output = storage.systemOutputMask
+        let mask: Int32
+        if let image = storage.images[handle] { mask = image.outputMask ?? 0xff }
+        else if storage.buttons.contains(handle) { mask = storage.buttonOutputMasks[handle] ?? 0xff }
+        else if let message = storage.messages[handle] { mask = message.outputMask ?? 0xff }
+        else if let movie = storage.movies[handle] { mask = movie.outputMask }
+        else { return true }
         return (mask & output) != 0
     }
 
@@ -324,6 +341,7 @@ extension ScriptMachine {
                                     isTheoraResource: image.isTheoraResource, researchVideoLayerTicks: researchVideoLayerTicks,
                                     standaloneVideoLayerTicks: image.standaloneVideoLayerTick(at: storage.visualTicks),
                                     boundTextureLocations: image.boundImages,
+                                    clearedBoundTextureSlots: image.clearedBoundImages,
                                     boundTextureNames: image.boundImageNames,
                                     savedLayerTimeCandidate: (executedSteps == 0 ||
                                         (resource.sourceSHA256 == "89f5846d3ab5b70e012456b625a27ddd9ae3146376651881b2d01082276e57e9" &&
@@ -382,7 +400,9 @@ extension ScriptMachine {
                   let placement = message.placement, placement.count >= 3 else { return nil }
             let anchor = visualAnchorOffset(handle, sampleTitlePlacement: sampleTitlePlacement)
             let isConfigurationPreview = resource.sourceSHA256 == Self.configurationFontPreviewDigest ||
-                resource.sourceSHA256 == Self.configurationOpacityPreviewDigest
+                resource.sourceSHA256 == Self.configurationOpacityPreviewDigest ||
+                resource.sourceSHA256 == Self.firstConfigurationFontPreview ||
+                resource.sourceSHA256 == Self.firstConfigurationOpacityPreview
             let alphaPending = storage.configMessageAlphaNeedsRendering && !isConfigurationPreview
             let unappliedReasons = transformReasons(anchor: anchor, transform: message.transform,
                 configAlphaPending: alphaPending, configDisplayPending: storage.configDisplayNeedsHostUpdate)
@@ -400,7 +420,42 @@ extension ScriptMachine {
                                     unappliedTransformReasons: unappliedReasons, drawChannel: message.drawChannel,
                                     boundTextureLocations: message.backgroundBoundImages)
         }
-        return (images + buttons + backgrounds).sorted { ($0.priority, $0.id) < ($1.priority, $1.id) }
+        let movies: [StaticImageLayer] = storage.movies.compactMap { handle, movie in
+            guard movie.enabled, let resource = movie.resource,
+                  let placement = movie.placement, placement.count >= 2 else { return nil }
+            let anchor = visualAnchorOffset(handle, sampleTitlePlacement: sampleTitlePlacement)
+            let clampedTicks: Int32
+            if let duration = movie.durationTicks, duration > 0 {
+                clampedTicks = movie.loop
+                    ? ((movie.currentTimeTicks % duration) + duration) % duration
+                    : min(max(0, movie.currentTimeTicks), duration - 1)
+            } else {
+                clampedTicks = max(0, movie.currentTimeTicks)
+            }
+            let resized = movie.size != nil && movie.naturalSize != nil &&
+                (movie.size!.0 != movie.naturalSize!.0 || movie.size!.1 != movie.naturalSize!.1)
+            var reasons: [String] = []
+            if anchor.unappliedTransform { reasons.append("movie_anchor") }
+            if movie.blendMode != 0 { reasons.append("movie_blend") }
+            if resized { reasons.append("movie_resize") }
+            if storage.configDisplayNeedsHostUpdate { reasons.append("movie_display_configuration") }
+            return StaticImageLayer(id: handle, resource: resource,
+                                    x: Int32(clamping: Int64(placement[0]) + anchor.x),
+                                    y: Int32(clamping: Int64(placement[1]) + anchor.y),
+                                    priority: Int32(clamping: Int64(placement.count >= 3 ? placement[2] : 0) + anchor.priority),
+                                    selectedMember: 0,
+                                    motionElapsedTicks: clampedTicks,
+                                    motionIsAdvancing: movie.playing, opacity: 255,
+                                    scaleXPercent: 100, scaleYPercent: 100, hoverResource: nil,
+                                    boundRasterPreview: nil,
+                                    hasExplicitAlignment: false, alignmentXPercent: 0, alignmentYPercent: 0,
+                                    textureFilter: movie.textureFilter.map(Int32.init),
+                                    unappliedTransform: !reasons.isEmpty, unappliedTransformReasons: reasons,
+                                    drawChannel: nil,
+                                    isTheoraResource: true,
+                                    standaloneVideoLayerTicks: clampedTicks)
+        }
+        return (images + buttons + backgrounds + movies).sorted { ($0.priority, $0.id) < ($1.priority, $1.id) }
     }
 
     public struct MessageTextLayer: Sendable {
@@ -575,6 +630,7 @@ extension ScriptMachine {
             if let length = message.kinsokuWordLength, length != 0 { unhandledDirectives.insert("kwl") }
             var estimatedTracking: Int32 = 0
             var speedOverride: Int32?
+            var firstPreviewOrigin = SIMD2<Int64>.zero
             for operation in message.committedOutput {
                 switch operation {
                 case .text(let text):
@@ -587,6 +643,12 @@ extension ScriptMachine {
                                           colorARGB: colorARGB, fontName: currentFont, estimatedTracking: estimatedTracking,
                                           speedOverride: speedOverride))
                     }
+                case .directive("p", let position) where (position == [10, -10] || position == [16, 3]) && runs.isEmpty:
+                    firstPreviewOrigin = SIMD2(Int64(position[0]), Int64(position[1]))
+                case .directive("n", let operands) where firstPreviewOrigin == SIMD2(10, -10) && operands == [10] && runs.isEmpty:
+                    // The preview's explicit line advance resets X and brings
+                    // the first glyph back to Y=0. No empty text line is drawn.
+                    firstPreviewOrigin = .zero
                 case .directive("n", let operands):
                     runs.append(.init(text: "\n", width: width, height: height, ruby: nil, colorARGB: colorARGB, fontName: currentFont))
                     if !operands.isEmpty { unhandledDirectives.insert("n") }
@@ -637,7 +699,7 @@ extension ScriptMachine {
                     origin[1] -= (Int64(bounds[3]) + 1) / 2
                 }
                 canvasBounds = bounds.enumerated().map { index, endpoint in
-                    Int64(endpoint) + origin[index % 2]
+                    Int64(endpoint) + origin[index % 2] + (index < 2 ? firstPreviewOrigin[index] : 0)
                 }
             }
             var lineBreakCandidate = lineBreakReserve.map {
@@ -720,6 +782,41 @@ extension ScriptMachine {
     package var hasVisibleMessageSurface: Bool { storage.messages.values.contains(where: \.enabled) }
 
     public var committedMessageText: [String] { messageTextLayers.map(\.text) }
+
+    public struct TheoraObjectSnapshot: Encodable, Sendable, Equatable {
+        public let id: UInt64
+        public let name: String?
+        public let sourceFile: String?
+        public let enabled: Bool
+        public let playing: Bool
+        public let loop: Bool
+        public let currentTimeTicks: Int32
+        public let durationTicks: Int32?
+        public let placement: [Int32]?
+    }
+
+    public var theoraObjectSnapshots: [TheoraObjectSnapshot] {
+        storage.movies.keys.sorted().compactMap { handle -> TheoraObjectSnapshot? in
+            guard let movie = storage.movies[handle] else { return nil }
+            let matches = storage.global.compactMap { key, binding -> String? in
+                guard !storage.globalObjectAliases.contains(key),
+                      binding.elements.count == 1,
+                      binding.elements[0] == .object(handle) else { return nil }
+                return String(data: key, encoding: .utf8)
+            }
+            let name = matches.count == 1 ? matches[0] : nil
+            return TheoraObjectSnapshot(
+                id: handle,
+                name: name,
+                sourceFile: movie.resource?.sourceFile,
+                enabled: movie.enabled,
+                playing: movie.playing,
+                loop: movie.loop,
+                currentTimeTicks: movie.currentTimeTicks,
+                durationTicks: movie.durationTicks,
+                placement: movie.placement)
+        }
+    }
 }
 
 extension ScriptMachine {

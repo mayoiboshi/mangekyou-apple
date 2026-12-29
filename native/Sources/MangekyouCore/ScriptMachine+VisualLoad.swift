@@ -56,6 +56,7 @@ extension ScriptMachine {
             image.resourceLoadLocation = nil
             image.boundImages.removeAll()
             image.boundImageNames.removeAll()
+            image.clearedBoundImages.removeAll()
             image.hasExtendedContainerMetadata = false
             image.extendedDefaultsPrepared = false
             image.extendedScalarValues.removeAll()
@@ -177,6 +178,7 @@ extension ScriptMachine {
             image.resourceLoadLocation = record.location
             image.boundImages.removeAll()
             image.boundImageNames.removeAll()
+            image.clearedBoundImages.removeAll()
             // A decoded standalone image has no ABMP extended data table.
             let wasMotionContainer = image.hasExtendedContainerMetadata
             image.hasExtendedContainerMetadata = data.starts(with: Data("abmp12".utf8))

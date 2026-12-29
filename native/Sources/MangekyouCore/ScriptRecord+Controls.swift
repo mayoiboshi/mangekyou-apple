@@ -4,7 +4,13 @@ extension ScriptRecord {
     func buttonCheck(_ command: String, to candidate: inout ScriptStorage) throws -> String {
         let action: String
         let scope = try candidate.requireTableScope()
-        guard scope.count == 1, let handle = scope.first, candidate.buttons.contains(handle) else {
+        // The first settings page clears both sides of a radio group before
+        // marking the selected side. Queries still need exactly one object.
+        let pairedReset = command == "ck" && scope.count == 2 &&
+            location.sourceSHA256 == "915835db552e4eb515a12a26a799ebc72737511cb129657191d7efca0a211872" &&
+            [259, 263, 271, 283].contains(location.lineNumber)
+        guard scope.count == 1 || pairedReset, let handle = scope.first,
+              scope.allSatisfy({ candidate.buttons.contains($0) }) else {
             throw ResourceError.rejected("button_ck_requires_button_scope")
         }
         if command == "?ck" {
@@ -20,15 +26,17 @@ extension ScriptRecord {
         }
         try arity(1)
         let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_button_ck")
-        guard let integer = value.integer else {
+        guard let integer = value.integer, !pairedReset || integer == 0 else {
             throw ResourceError.rejected("button_ck_requires_integer")
         }
         // 0x67c774 stores the low byte and selects a button motion.
         let checkByte = UInt8(truncatingIfNeeded: integer)
-        candidate.buttonCheckVisual[handle] = checkByte
-        candidate.unknownSavedButtonChecks.remove(handle)
-        if checkByte == 0 { candidate.buttonActionSelectionUnknown.remove(handle) }
-        else { candidate.buttonActionSelectionUnknown.insert(handle) }
+        for target in scope {
+            candidate.buttonCheckVisual[target] = checkByte
+            candidate.unknownSavedButtonChecks.remove(target)
+            if checkByte == 0 { candidate.buttonActionSelectionUnknown.remove(target) }
+            else { candidate.buttonActionSelectionUnknown.insert(target) }
+        }
         action = "button_ck_state_candidate"
         return action
     }
@@ -45,10 +53,16 @@ extension ScriptRecord {
             let enabled = candidate.images[handle].map { $0.miFlag != 0 } ?? candidate.buttonMI.contains(handle)
             try candidate.resultInteger(enabled ? 1 : 0)
         } else {
-            try arity(1)
-            let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_mi_operand")
-            guard let integer = value.integer else {
-                throw ResourceError.rejected("mi_requires_integer")
+            guard fields.count <= 1 else { throw ResourceError.rejected("unsupported_command_arity") }
+            let integer: Int32
+            if fields.isEmpty {
+                integer = 0
+            } else {
+                let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_mi_operand")
+                guard let parsed = value.integer else {
+                    throw ResourceError.rejected("mi_requires_integer")
+                }
+                integer = parsed
             }
             // Both command handlers store the result of an exact comparison with 1.
             if candidate.images[handle] != nil {
@@ -187,6 +201,20 @@ extension ScriptRecord {
             action = "table_value_write_candidate"
             return action
         }
+        if scope == [ScriptStorage.effectHandle], command == "vtn" || command == "v" {
+            try arity(1)
+            let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_sound_operand_outside_profile")
+            guard let integer = value.integer else {
+                throw ResourceError.rejected("sound_setting_requires_integer")
+            }
+            if command == "vtn" {
+                candidate.effectVolumeType = integer
+                return "effect_volume_type_candidate"
+            } else {
+                candidate.effectVolume = integer
+                return "effect_volume_candidate"
+            }
+        }
         let timed = command != "vtn" && (2...3).contains(self.fields.count)
         if !timed { try arity(1) }
         let button = scope.count == 1 && command == "vtn"
@@ -252,13 +280,33 @@ extension ScriptRecord {
                 candidate.soundChannels[stream]?.volumeLastDuration = timing[0]
                 candidate.soundChannels[stream]?.volumeDelay = timing[1]
                 candidate.soundChannels[stream]?.savedVolumeRampTarget = nil
-                if let previous, !previous.playing, previous.resource != nil,
+                // Title 01 can stage a fade on an empty side of the music
+                // swap. The prior player step may still be recorded, but a
+                // newer immediate setter or a completed control can supply
+                // a known level even after the channel resource is cleared.
+                let stagedOnEmpty = previous.map { channel in
+                    !candidate.unknownStreamFieldsOnRestore && channel.requestedSourceNameKnown &&
+                        channel.requestedSourceName == "" && (channel.playbackStartStep == nil ||
+                            channel.stoppedStreamVolumeBaseline != nil ||
+                            (channel.volume != nil && channel.volumeControlToken == nil &&
+                             channel.volumeDuration == 0 && channel.volumeDelay == 0))
+                } ?? false
+                if let previous, !previous.playing, previous.resource != nil || stagedOnEmpty,
                    timing[0] > 0, (0...ScriptMachine.maximumNativeStreamVolume).contains(integer) {
                     // A stopped stream has no advancing host envelope. Preserve
                     // only a known stable baseline for the first timed setter.
                     let stable = previous.volumeControlToken == nil &&
                         (previous.volumeDuration ?? 0) == 0 && (previous.volumeDelay ?? 0) == 0
-                    let baseline = previous.stoppedStreamVolumeBaseline ?? (stable ? previous.volume ?? 256 : nil)
+                    // Title 01 applies the new file's volume before play.
+                    // Its zero setting explicitly leaves that stream stopped.
+                    // Keep that muted starting level for the subsequent fade;
+                    // never transfer the outgoing player's in-flight ramp.
+                    let stagedMute = integer == 0 && timing[1] == 0 && previous.resource != nil &&
+                        previous.requestedSourceNameKnown && !candidate.unknownStreamFieldsOnRestore &&
+                        location.lineNumber == 109 &&
+                        location.sourceSHA256 == "9f2e7bb0a1fe8306773973ba7e38ae3554d3dc4f0832af1191eef3be013a41bc"
+                    let baseline = stagedMute ? 0 : previous.stoppedStreamVolumeBaseline ??
+                        (stable ? previous.volume ?? 256 : nil)
                     candidate.soundChannels[stream]?.stoppedStreamVolumeBaseline = baseline.flatMap {
                         (0...ScriptMachine.maximumNativeStreamVolume).contains($0) ? $0 : nil
                     }

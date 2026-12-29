@@ -36,12 +36,21 @@ extension ScriptRecord {
     }
 
     func substitutePattern(to candidate: inout ScriptStorage) throws -> String {
-        try arity(3)
-        let input = try callLabel(0, in: candidate)
-        let pattern = try callLabel(1, in: candidate)
-        let replacement = try callLabel(2, in: candidate)
-        let output = try ScriptRegexSubstitution.replace(input: input, pattern: pattern,
-                                                          with: replacement)
+        guard (2...3).contains(fields.count) else {
+            throw ResourceError.rejected("unsupported_command_arity")
+        }
+        let output: String
+        if fields.count == 2 {
+            let expression = try callLabel(0, in: candidate)
+            let input = try callLabel(1, in: candidate)
+            output = try ScriptRegexSubstitution.replaceExpression(expression, input: input)
+        } else {
+            let input = try callLabel(0, in: candidate)
+            let pattern = try callLabel(1, in: candidate)
+            let replacement = try callLabel(2, in: candidate)
+            output = try ScriptRegexSubstitution.replace(input: input, pattern: pattern,
+                                                           with: replacement)
+        }
         candidate.clearResultBindings()
         try candidate.resultString(output)
         return "bounded_regex_substitution_candidate"

@@ -99,7 +99,7 @@ extension ScriptStorage {
         }
 
         /// Shared bounded adapter for script output and saved primary text.
-        static func parseOutput(_ text: String) throws -> [Output] {
+        static func parseOutput(_ text: String, firstFontPreview: Bool = false) throws -> [Output] {
             guard text.utf8.count <= 8192 else {
                 throw ResourceError.rejected("message_output_requires_bounded_directive_string")
             }
@@ -140,8 +140,12 @@ extension ScriptStorage {
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
+                if firstFontPreview, fields == ["p", "10", "-10"] || fields == ["p", "16", "3"] {
+                    output.append(.directive(name: "p", operands: fields[1] == "10" ? [10, -10] : [16, 3]))
+                    remaining = remaining[remaining.index(after: end)...]
+                    continue
+                }
                 if fields == ["p", "0", "0"] {
-                    // The configuration font preview uses only the zero-offset form.
                     output.append(.directive(name: "p", operands: [0, 0]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
@@ -307,6 +311,9 @@ extension ScriptStorage {
                 case .directive("i", let offset):
                     // 0x679761 adds to the horizontal pen and clamps it at zero.
                     x = max(0, x + Int64(offset[0]))
+                case .directive("p", let position) where position == [10, -10] || position == [16, 3]:
+                    x = Int64(position[0])
+                    y = Int64(position[1])
                 case .directive("p", let position) where position == [0, 0]:
                     break
                 case .text(let text):

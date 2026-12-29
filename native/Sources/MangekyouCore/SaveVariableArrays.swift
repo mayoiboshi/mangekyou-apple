@@ -43,6 +43,7 @@ package struct SaveVariableArrays {
         let imagePayloads: [ImagePayload]
         let messagePayloads: [MessagePayload]
         let timerPayloads: [TimerPayload]
+        let theoraPayloads: [TheoraPayload]
         package let nextDecodedOffset: Int
         package let indexed: IndexedSummary
     }
@@ -136,6 +137,7 @@ package struct SaveVariableArrays {
         var imagePayloads: [ImagePayload] = []
         var messagePayloads: [MessagePayload] = []
         var timerPayloads: [TimerPayload] = []
+        var theoraPayloads: [TheoraPayload] = []
         for record in records {
             switch record.values {
             case .integers: integerCount += 1
@@ -146,11 +148,12 @@ package struct SaveVariableArrays {
                 imagePayloads += elements.compactMap(\.imagePayload)
                 messagePayloads += elements.compactMap(\.messagePayload)
                 timerPayloads += elements.compactMap(\.timerPayload)
+                theoraPayloads += elements.compactMap(\.theoraPayload)
             case .absent: absentCount += 1
             }
         }
         return Summary(decodedOffset: offset, integerArrayCount: integerCount,
-                       stringArrayCount: stringCount, objectArrayCount: objectCount, absentValueCount: absentCount, buttonPayloads: buttonPayloads, imagePayloads: imagePayloads, messagePayloads: messagePayloads, timerPayloads: timerPayloads,
+                       stringArrayCount: stringCount, objectArrayCount: objectCount, absentValueCount: absentCount, buttonPayloads: buttonPayloads, imagePayloads: imagePayloads, messagePayloads: messagePayloads, timerPayloads: timerPayloads, theoraPayloads: theoraPayloads,
                        nextDecodedOffset: nextDecodedOffset,
                        indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset,
                                                        inspectVersion11: inspectVersion11, visit: visitIndexedGroup))
@@ -253,7 +256,7 @@ package struct SaveVariableArrays {
                 let isMessage = objectType == "msg"
                 let isVersion11Builtin = inspectVersion11 && Self.version11BuiltinObjectTypes.contains(objectType)
                 let isVersion11Pool = inspectVersion11 && objectType == "ppngpool"
-                guard length == 0 || !hasObjectPayload || objectType == "list" || objectType == "table" || isButton || isImage || isMessage || objectType == "timer" || isVersion11Builtin || isVersion11Pool else {
+                guard length == 0 || !hasObjectPayload || objectType == "list" || objectType == "table" || isButton || isImage || isMessage || objectType == "timer" || objectType == "theora" || isVersion11Builtin || isVersion11Pool else {
                     if inspectVersion11 {
                         throw ResourceError.rejected("object_callback_payload_unparsed:offset=\(start)")
                     }
@@ -304,6 +307,54 @@ package struct SaveVariableArrays {
                                     updateMask: UInt32(bitPattern: timerWord(13)),
                                     secondaryUpdateMask: UInt32(bitPattern: timerWord(17)), rawUpdateMode: timerWord(21),
                                     callbackStrings: callbackStrings, nextDecodedOffset: offset))
+                        }
+                        if objectType == "theora" {
+                            guard try take(4).elementsEqual("objd".utf8), try integer() == 1 else {
+                                throw ResourceError.rejected("unsupported_saved_theora_object_header")
+                            }
+                            let baseRecordWord = try integer()
+                            let fixedOffset = offset
+                            let fixed = try take(0x141)
+                            func theoraWord(_ rel: Int) -> Int32 {
+                                fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: rel, as: Int32.self)) }
+                            }
+                            func theoraByte(_ rel: Int) -> UInt8 {
+                                fixed[fixed.startIndex + rel]
+                            }
+                            let version = theoraWord(0x00)
+                            let filenameLength = theoraByte(0x18)
+                            let playingByte = theoraByte(0x9c)
+                            let enabledByte = theoraByte(0x9d)
+                            let videoOnlyByte = theoraByte(0xa6)
+                            let blendMode = theoraWord(0xaf)
+                            let loopByte = theoraByte(0xb3)
+                            let syncSoundChannel = theoraWord(0xb4)
+                            let syncToSound = theoraByte(0xb8)
+                            let syncOffset = theoraWord(0xb9)
+                            let syncLoopLength = theoraWord(0xbd)
+                            let field125Byte = theoraByte(0xc1)
+                            let textureFilter = theoraByte(0xc2)
+                            let trailingZeros = fixed[(fixed.startIndex + 0xc3)..<fixed.endIndex].allSatisfy { $0 == 0 }
+                            guard version == 0, filenameLength <= 127, playingByte <= 1, enabledByte <= 1,
+                                  videoOnlyByte <= 1, blendMode == 0, loopByte <= 1,
+                                  syncSoundChannel == 0, syncToSound == 0, syncOffset == 0, syncLoopLength == 0,
+                                  field125Byte <= 1, trailingZeros else {
+                                throw ResourceError.rejected("unsupported_saved_theora_payload")
+                            }
+                            return ObjectElement(reference: reference, payload: nil, buttonPayload: nil, imagePayload: nil,
+                                theoraPayload: .init(decodedOffset: objectOffset,
+                                    baseRecordWord: baseRecordWord,
+                                    fixedRecord: .init(decodedOffset: fixedOffset, length: fixed.count, sha256: Data(fixed).sha256Hex),
+                                    x: theoraWord(0x04), y: theoraWord(0x08), z: theoraWord(0x0c),
+                                    width: theoraWord(0x10), height: theoraWord(0x14),
+                                    filenameOffset: fixedOffset + 0x19, filenameLength: Int(filenameLength),
+                                    currentTimeTicks: theoraWord(0x98),
+                                    playing: playingByte != 0, enabled: enabledByte != 0,
+                                    volume: theoraWord(0x9e), volumeType: theoraWord(0xa2),
+                                    videoOnly: videoOnlyByte != 0,
+                                    inputMask: theoraWord(0xa7), outputMask: theoraWord(0xab), blendMode: blendMode,
+                                    loop: loopByte != 0, field125: field125Byte != 0,
+                                    textureFilter: textureFilter, nextDecodedOffset: offset))
                         }
                         if isButton || isImage || isMessage {
                             guard try take(4).elementsEqual("objd".utf8), try integer() == 1 else {

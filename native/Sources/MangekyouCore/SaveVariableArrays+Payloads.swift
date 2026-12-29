@@ -15,6 +15,7 @@ extension SaveVariableArrays {
         let imagePayload: ImagePayload?
         var timerPayload: TimerPayload? = nil
         var messagePayload: MessagePayload? = nil
+        var theoraPayload: TheoraPayload? = nil
         var builtinBaseWord: Int32? = nil
     }
 
@@ -40,6 +41,47 @@ extension SaveVariableArrays {
             enabledByte == 1 && interval > 0 && elapsed >= 0 && elapsed < interval &&
                 updateMask == 0xff && secondaryUpdateMask == 0xff && rawUpdateMode == 0 &&
                 callbackStrings.count == 2 && callbackStrings[0].length > 0
+        }
+    }
+
+    struct TheoraPayload: Encodable, Sendable {
+        let decodedOffset: Int
+        let baseRecordWord: Int32
+        let fixedRecord: SaveReaderCursor.Reference
+        let x: Int32
+        let y: Int32
+        let z: Int32
+        let width: Int32
+        let height: Int32
+        let filenameOffset: Int
+        let filenameLength: Int
+        let currentTimeTicks: Int32
+        let playing: Bool
+        let enabled: Bool
+        let volume: Int32
+        let volumeType: Int32
+        let videoOnly: Bool
+        let inputMask: Int32
+        let outputMask: Int32
+        let blendMode: Int32
+        let loop: Bool
+        let field125: Bool
+        let textureFilter: UInt8
+        let nextDecodedOffset: Int
+
+        func filenameString(in state: Data) throws -> String {
+            guard filenameLength > 0 else { return "" }
+            let lower = state.startIndex + filenameOffset
+            let upper = lower + filenameLength
+            guard lower >= state.startIndex, upper <= state.endIndex else {
+                throw ResourceError.rejected("saved_theora_filename_bounds")
+            }
+            let slice = Data(state[lower..<upper])
+            let dosJapanese = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+            guard let name = String(data: slice, encoding: dosJapanese) else {
+                throw ResourceError.rejected("saved_theora_filename_invalid")
+            }
+            return name
         }
     }
 

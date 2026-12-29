@@ -212,7 +212,8 @@ extension ScriptMachine {
                     decodeMovie: savedMovieDecodeHandler, decodeSound: savedSoundDecodeHandler, clickAfterMovie: clickAfterSavedMovie, dialogueClicks: savedDialogueClicks, autoWaitClicks: savedAutoWaitClicks, limit: savedReplayStepLimit, compact: compactSavedReplay,
                     imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
                     imageExtendedValues: imageExtendedValues,
-                    imageMotionNames: imageMotionNames)
+                    imageMotionNames: imageMotionNames,
+                    imageMemoLines: imageMemoLines)
                 if compactSavedReplay { continuation?.retainRecentSteps() }
                 saveResumeBoundary?.isolatedContinuation = continuation
             } catch {
@@ -307,7 +308,8 @@ extension ScriptMachine {
                     decodeMovie: savedMovieDecodeHandler, decodeSound: savedSoundDecodeHandler, clickAfterMovie: clickAfterSavedMovie, dialogueClicks: savedDialogueClicks, autoWaitClicks: savedAutoWaitClicks, limit: savedReplayStepLimit, compact: compactSavedReplay,
                     imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
                     imageExtendedValues: imageExtendedValues,
-                    imageMotionNames: imageMotionNames)
+                    imageMotionNames: imageMotionNames,
+                    imageMemoLines: imageMemoLines)
                 saveResumeBoundary?.isolatedCalculation = continuation?.steps.first.flatMap {
                     $0.command.map(asciiLower) == "cal" ? $0 : nil
                 }

@@ -8,6 +8,7 @@ extension ScriptMachine {
         imageMemberLookup: (@Sendable (ScriptLocation, String) throws -> (offset: Int, length: Int, sha256: String)?)?,
         imageExtendedValues: (@Sendable (ScriptLocation) -> [Int: Int32]?)?,
         imageMotionNames: (@Sendable (ScriptLocation) -> [String]?)?,
+        imageMemoLines: (@Sendable (ScriptLocation) -> [String]?)? = nil,
         imageLayerFlags: (@Sendable (ScriptLocation, Int32) -> [UInt8]?)? = nil,
         imageLayerClockAdvance: (@Sendable (ScriptLocation, Int32, [Int32], [Int32], Float)
             -> (times: [Int32], auxiliary: [Int32])?)? = nil,
@@ -23,7 +24,8 @@ extension ScriptMachine {
         var machine = try ScriptMachine(program: program, allowExperimental: true, maximumSteps: maximumSteps,
                                         maximumFrames: maximumFrames, repository: repository, imageLoader: imageLoader,
                                         imageMemberLookup: imageMemberLookup, imageExtendedValues: imageExtendedValues,
-                                        imageMotionNames: imageMotionNames, imageLayerFlags: imageLayerFlags,
+                                        imageMotionNames: imageMotionNames, imageMemoLines: imageMemoLines,
+                                        imageLayerFlags: imageLayerFlags,
                                         imageLayerClockAdvance: imageLayerClockAdvance,
                                         saveTextureJPEGEncoder: saveTextureJPEGEncoder,
                                         retainFullTrace: retainFullTrace)
@@ -63,6 +65,7 @@ extension ScriptMachine {
                                        imageMemberLookup: (@Sendable (ScriptLocation, String) throws -> (offset: Int, length: Int, sha256: String)?)? = nil,
                                        imageExtendedValues: (@Sendable (ScriptLocation) -> [Int: Int32]?)? = nil,
                                        imageMotionNames: (@Sendable (ScriptLocation) -> [String]?)? = nil,
+                                       imageMemoLines: (@Sendable (ScriptLocation) -> [String]?)? = nil,
                                        imageLayerFlags: (@Sendable (ScriptLocation, Int32) -> [UInt8]?)? = nil,
                                        imageLayerClockAdvance: (@Sendable (ScriptLocation, Int32, [Int32], [Int32], Float)
                                            -> (times: [Int32], auxiliary: [Int32])?)? = nil) throws -> SavedCalculationContinuation? {
@@ -73,6 +76,7 @@ extension ScriptMachine {
             wait: savedWait, stopLabel: savedStopLabel, maximumSteps: limit, retainFullTrace: !compact,
             imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
             imageExtendedValues: imageExtendedValues, imageMotionNames: imageMotionNames,
+            imageMemoLines: imageMemoLines,
             imageLayerFlags: imageLayerFlags, imageLayerClockAdvance: imageLayerClockAdvance
         ) else { return nil }
 

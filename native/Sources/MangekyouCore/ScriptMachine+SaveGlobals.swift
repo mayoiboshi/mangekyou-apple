@@ -38,7 +38,8 @@ extension ScriptMachine {
             let imageArray = handles.allSatisfy({ storage.images[$0] != nil })
             let buttonArray = handles.allSatisfy({ storage.buttons.contains($0) })
             let messageArray = handles.allSatisfy({ storage.messages[$0] != nil })
-            guard imageArray || buttonArray || messageArray else { continue }
+            let movieArray = handles.count == 1 && handles.allSatisfy({ storage.movies[$0] != nil })
+            guard imageArray || buttonArray || messageArray || movieArray else { continue }
             do {
                 for handle in handles where encodedObjectPayloads[handle] == nil {
                     if imageArray {
@@ -53,11 +54,14 @@ extension ScriptMachine {
                             handle: handle, storage: storage, repository: repositoryForPreparation,
                             jpegEncoder: saveTextureJPEGEncoder, jpegCache: saveVisualJPEGCache,
                             identityChecks: identityChecks)
-                    } else {
+                    } else if messageArray {
                         encodedObjectPayloads[handle] = try SaveVisualObjectEncoder.encodeMessageObjectPayload(
                             handle: handle, storage: storage, repository: repositoryForPreparation,
                             jpegEncoder: saveTextureJPEGEncoder, jpegCache: saveVisualJPEGCache,
                             identityChecks: identityChecks)
+                    } else {
+                        encodedObjectPayloads[handle] = try SaveVisualObjectEncoder.encodeTheoraObjectPayload(
+                            handle: handle, storage: storage)
                     }
                 }
             } catch {
@@ -124,6 +128,7 @@ extension ScriptMachine {
                         return "button"
                     }
                     if storage.messages[handle] != nil { return "message" }
+                    if storage.movies[handle] != nil { return "theora" }
                     if storage.tables[handle] != nil { return "table" }
                     if storage.lists[handle] != nil { return "list" }
                     if storage.timers[handle] != nil { return "timer" }
@@ -228,6 +233,7 @@ extension ScriptMachine {
                     if storage.buttons.contains(handle) { return "button" }
                     if storage.images[handle] != nil { return "image" }
                     if storage.messages[handle] != nil { return "message" }
+                    if storage.movies[handle] != nil { return "theora" }
                     if storage.tables[handle] != nil { return "table" }
                     if storage.lists[handle] != nil { return "list" }
                     if storage.timers[handle] != nil { return "timer" }

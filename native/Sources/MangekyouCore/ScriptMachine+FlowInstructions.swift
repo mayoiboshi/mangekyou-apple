@@ -153,8 +153,9 @@ extension ScriptMachine {
             throw ResourceError.rejected("go_requires_module_path")
         }
         defer { step.repository = activeRepository }
-        pendingModuleCandidates = try activeRepository.catalog.variants(for: path)
-        step.nextProgram = try activeRepository.load(path)
+        let logical = try activeRepository.catalog.resourcePath(path, currentSourceFile: record.location.sourceFile)
+        pendingModuleCandidates = try activeRepository.catalog.variants(for: logical)
+        step.nextProgram = try activeRepository.load(logical)
         step.next = try step.nextProgram.label(step.callLabel())
         guard step.nextProgram.ancestors[step.next].isEmpty else {
             throw ResourceError.rejected("go_target_inside_control_block")
@@ -189,8 +190,9 @@ extension ScriptMachine {
             if asciiLower(file) != "self" {
                 guard var activeRepository = step.repository else { throw ResourceError.rejected("module_catalog_required") }
                 defer { step.repository = activeRepository }
-                pendingModuleCandidates = try activeRepository.catalog.variants(for: file)
-                step.nextProgram = try activeRepository.load(file)
+                let logical = try activeRepository.catalog.resourcePath(file, currentSourceFile: record.location.sourceFile)
+                pendingModuleCandidates = try activeRepository.catalog.variants(for: logical)
+                step.nextProgram = try activeRepository.load(logical)
             }
         }
         let label = try step.callLabel()
@@ -243,7 +245,7 @@ extension ScriptMachine {
             }
             var unboundCallNameStringFallbacks = 0
             for (slot, raw) in arguments.enumerated() {
-                if raw.isEmpty { continue }
+                if raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).isEmpty { continue }
                 let expression = try ScriptExpression.parseCallArgument(raw)
                 let value: ScriptValue
                 do {
@@ -261,11 +263,12 @@ extension ScriptMachine {
                     // Preserve only a bare unresolved identifier as a string candidate;
                     // compound expressions and other unknown names still stop.
                     guard case .name = expression,
-                          raw.range(of: #"^[A-Za-z_][A-Za-z0-9_]*$"#,
+                          raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+                             .range(of: #"^[\p{L}_][\p{L}\p{N}_]*$"#,
                                     options: .regularExpression) != nil else {
                         throw ResourceError.unboundScalarNameSHA256(digest)
                     }
-                    value = .string(raw)
+                    value = .string(raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t")))
                     unboundCallNameStringFallbacks += 1
                 }
                 switch value {
@@ -319,10 +322,16 @@ extension ScriptMachine {
                 step.storage.frames[frame].controls = destinationScopes
                 step.action = "local_jump"
             } else {
-                guard step.storage.frames.last?.controls.isEmpty == true, step.nextProgram.ancestors[destination].isEmpty else {
+                guard step.nextProgram.ancestors[destination].isEmpty else {
                     throw ResourceError.rejected("jump_crosses_control_scope")
                 }
-                step.storage.frames[step.storage.frames.count-1].entryLabel = label
+                let frame = step.storage.frames.count - 1
+                for exited in step.storage.frames[frame].controls {
+                    step.storage.frames[frame].forPlans.removeValue(forKey: exited)
+                    step.storage.frames[frame].ifConditions.removeValue(forKey: exited)
+                }
+                step.storage.frames[frame].controls = []
+                step.storage.frames[frame].entryLabel = label
                 step.action = "module_jump_candidate"
             }
         }

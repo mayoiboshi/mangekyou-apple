@@ -44,6 +44,11 @@ extension ScriptMachine {
         "c92a80445f881fd2434e3bb9477b7df29a3947e1b2f14a04670c3ab8af6f6b81": 256
     ]
 
+    private static let firstConfigurationTracks: [String: Int32] = [
+        "d9686693ae89737a1f9a4f8a0d0dd62fccbfc422a19d4cd42263f8380daefd92": 480,
+        "a6e2cf49ea273bdce90689b34f68f2c1bdf2e6b784c3f43f3d36e6644de12a4f": 256
+    ]
+
     private static let configurationBarCallbacks: Set<String> = [
         "@@!autospeed", "@@!bgmvolume", "@@!mastervolume", "@@!movievolume",
         "@@!sevolume", "@@!syssevolume", "@@!windowalpha", "@@!textspeed", "@@!voicevolume"
@@ -72,8 +77,12 @@ extension ScriptMachine {
                   bar.resources.count == 3, let track = bar.resources[1],
                   bar.maximum > 0 else { return nil }
             let knob = bar.resources[0]
-            let isConfiguration = knob?.sourceSHA256 == Self.configurationBarKnob &&
-                Self.configurationBarTracks[track.sourceSHA256] == size.x && size.y == 32 &&
+            let standard = knob?.sourceSHA256 == Self.configurationBarKnob &&
+                Self.configurationBarTracks[track.sourceSHA256] == size.x
+            let first = knob?.sourceSHA256 == "b0b2fa43b568b49fbcabfe8e0d9ce24ab07ad8e326ef8e5e3c75f9e9f1e89248" &&
+                Self.firstConfigurationTracks[track.sourceSHA256] == size.x &&
+                bar.resourceLoadMode == 0 && bar.resources[2] == nil && bar.maximum == 20 && usesFirstTitleWindow
+            let isConfiguration = (standard || first) && size.y == 32 &&
                 Self.configurationBarCallbacks.contains(asciiLower(callback))
             guard isConfiguration || SoundmodeBarPointerCandidate.supports(callback: callback,
                 trackSHA256: track.sourceSHA256, trackSize: size) else { return nil }

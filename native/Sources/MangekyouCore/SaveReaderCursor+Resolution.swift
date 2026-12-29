@@ -136,8 +136,7 @@ extension SaveReaderCursor {
                 lineTagExpansions[Data(asciiLower(key).utf8)] = fields
             }
         }
-        if let prefix = emptyLineText, prefix.hasPrefix("\\subp,@@"),
-           prefix.split(separator: ",", omittingEmptySubsequences: false).count == 2,
+        if let prefix = emptyLineText, SaveReaderCursor.blankLinePrefixLabel(prefix) != nil,
            Int(block.rawValueAt3C) == prefix.utf16.count,
            let start = try? resolvePosition(anchor: resolved.location, source: source,
                relativeLine: block.rawValueAt38, utf16Position: 0, lineBuffer: nil) {
@@ -406,5 +405,14 @@ extension SaveReaderCursor {
         let program = try repository.load(path)
         let index = try program.label(name.hasPrefix("@@") ? name : "@@" + name)
         return (program.document.records[index].location, program)
+    }
+
+    static func blankLinePrefixLabel(_ prefix: String) -> String? {
+        let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
+        let validSubp = fields.count == 2 && fields[0] == "\\subp"
+        let validSub = fields[0] == "\\sub" &&
+            (fields.count == 2 || (fields.count == 3 && (fields[2].isEmpty || asciiLower(String(fields[2])) == "self")))
+        guard validSubp || validSub, fields[1].hasPrefix("@@") else { return nil }
+        return String(fields[1])
     }
 }

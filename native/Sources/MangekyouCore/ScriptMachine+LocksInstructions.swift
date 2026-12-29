@@ -1,6 +1,10 @@
 import Foundation
 
 extension ScriptMachine {
+    package mutating func initializeFreshFileLogLockIfUnset() {
+        if storage.fileLogLocked == nil { storage.fileLogLocked = false }
+    }
+
     mutating func setCustomLock(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record

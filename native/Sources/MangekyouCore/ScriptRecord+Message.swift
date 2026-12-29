@@ -12,7 +12,13 @@ extension ScriptRecord {
             throw ResourceError.rejected("message_geometry_requires_message_scope")
         }
         let shortBounds = command == "ts" && self.fields.count == 2
-        try arity(command == "ts" && !button && !shortBounds ? 4 : 2)
+        if command == "ts" {
+            guard [2, 4].contains(self.fields.count) else {
+                throw ResourceError.rejected("unsupported_command_arity")
+            }
+        } else {
+            try arity(2)
+        }
         let values: [Int32] = try self.fields.indices.map { slot in
             let value = try readOperand(slot, in: candidate, rejectingMutation: "mutating_message_operand_outside_profile")
             guard let integer = value.integer else {
@@ -24,12 +30,23 @@ extension ScriptRecord {
             if candidate.savedButtonTextOpaque[handle] != nil {
                 candidate.dirtySavedButtonText.insert(handle)
             }
-            // The missing third slot at 0x6c9209 selects the
-            // zero-origin form with two far endpoints.
-            candidate.buttonTextBounds[handle] = [
-                min(0, values[0]), min(0, values[1]),
-                min(4096, max(0, values[0])), min(4096, max(0, values[1]))
-            ]
+            if shortBounds {
+                // The missing third slot at 0x6c9209 selects the
+                // zero-origin form with two far endpoints.
+                candidate.buttonTextBounds[handle] = [
+                    min(0, values[0]), min(0, values[1]),
+                    min(4096, max(0, values[0])), min(4096, max(0, values[1]))
+                ]
+            } else {
+                guard values[2] >= values[0], values[3] >= values[1] else {
+                    return "button_reversed_text_bounds_ignored_candidate"
+                }
+                candidate.buttonTextBounds[handle] = [
+                    values[0], values[1],
+                    Int32(min(Int64(values[2]), Int64(values[0]) + 4096)),
+                    Int32(min(Int64(values[3]), Int64(values[1]) + 4096))
+                ]
+            }
             candidate.buttonText[handle] = .init()
             action = "button_text_bounds_candidate"
             return action
@@ -270,7 +287,11 @@ extension ScriptRecord {
         // 0x6c9778 forwards the string to 0x6782a8. The renderer at
         // 0x6794ee distinguishes text from bracketed directives.
         // Queue the supported text and directives for the future host.
-        let output = try ScriptStorage.MessageObject.parseOutput(text)
+        let firstPreview = location.sourceSHA256 == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487"
+            && location.lineNumber == 203 && text.hasPrefix("[f,0][s,20,20][p,10,-10][c,$FFFFFFFF][n,10]") ||
+            location.sourceSHA256 == "915835db552e4eb515a12a26a799ebc72737511cb129657191d7efca0a211872"
+            && location.lineNumber == 303 && text.hasPrefix("[f,0][s,28,28][p,16,3]")
+        let output = try ScriptStorage.MessageObject.parseOutput(text, firstFontPreview: firstPreview)
         // Preserve each output batch in script order for headless replay.
         // The original renderer drains output at 0x6789e8.
         guard var message = candidate.messages[handle] else {

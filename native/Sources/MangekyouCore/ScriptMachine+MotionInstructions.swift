@@ -124,7 +124,7 @@ extension ScriptMachine {
         if entryScope.count == 1,
            let handle = entryScope.first,
            var image = step.storage.images[handle] {
-            guard (6...7).contains(record.fields.count) else {
+            guard (5...7).contains(record.fields.count) else {
                 throw ResourceError.rejected("unsupported_command_arity")
             }
             let values = try record.fields.indices.map { slot -> Int32 in
@@ -132,7 +132,7 @@ extension ScriptMachine {
                 guard let integer = value.integer else { throw ResourceError.rejected("image_operand_requires_integer") }
                 return integer
             }
-            let duration = values[5], loop: Int32 = values.count == 7 ? values[6] : 0
+            let duration: Int32 = values.count >= 6 ? values[5] : 0, loop: Int32 = values.count == 7 ? values[6] : 0
             guard duration >= 0, loop == 0 else {
                 throw ResourceError.rejected("extended_placement_timing_outside_profile")
             }
@@ -342,11 +342,25 @@ extension ScriptMachine {
             return
         }
         if command == "p", let handle = entryScope.first,
-           entryScope.count == 1, let movie = step.storage.movies[handle] {
-            try record.arity(0)
-            guard movie.enabled, let resource = movie.resource, let placement = movie.placement, let size = movie.size else {
+           entryScope.count == 1, var movie = step.storage.movies[handle] {
+            guard record.fields.count <= 1 else {
+                throw ResourceError.rejected("theora_play_shape_outside_profile")
+            }
+            var loop = false
+            if record.fields.count == 1 {
+                let flag = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_movie_operand_outside_profile").integer
+                guard flag == 0 || flag == 1 else {
+                    throw ResourceError.rejected("theora_play_shape_outside_profile")
+                }
+                loop = flag == 1
+            }
+            // Title 01 0x534952 -> 0x513824 sets playing (+0x100) and loop (+0x117)
+            // without requiring the draw gate (+0x101, toggled by \d/\e).
+            guard let resource = movie.resource, let placement = movie.placement, let size = movie.size else {
                 throw ResourceError.rejected("movie_playback_requires_prepared_movie")
             }
+            movie.pendingLoop = loop
+            step.storage.movies[handle] = movie
             // The movie audio callback multiplies by the selected
             // configuration volume, unless that slot is muted.
             let effectiveVolume = try step.storage.effectiveMovieVolume(movie)

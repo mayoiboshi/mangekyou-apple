@@ -53,11 +53,13 @@ extension ScriptMachine {
             step.action = try record.queryMessageOutput(to: &step.storage)
         case "mc":
             step.action = try record.flushMessageOutput(to: &step.storage)
+        case "o" where entryScope == [ScriptStorage.dialogueLogHandle]:
+            try initializeObject(&step, command: command)
         case "o", "n":
             step.action = try record.outputMessage(command, to: &step.storage)
         case "?in", "?out", "dc", "bg", "in", "out", "ps":
             step.action = try record.configureDrawing(command, to: &step.storage)
-        case "fdi", "fdm", "fdp":
+        case "fdi", "fdo", "fdm", "fdp":
             try configureFade(&step, command: command)
         case "c":
             try captureEffect(&step)
@@ -78,7 +80,8 @@ extension ScriptMachine {
         case "s" where entryScope == [ScriptStorage.saveDataHandle]:
             try requestSlotWrite(&step)
         case "s" where entryScope != [ScriptStorage.saveDataHandle],
-             "?g" where entryScope != [ScriptStorage.saveDataHandle]:
+             "?g" where entryScope != [ScriptStorage.saveDataHandle],
+             "?o" where entryScope == [ScriptStorage.dialogueLogHandle]:
             try storeScopedValue(&step, command: command)
         case "?k2":
             try queryLabelRead(&step)
@@ -136,7 +139,7 @@ extension ScriptMachine {
             try resumeCallback(&step)
         case "?wh":
             try queryDimensions(&step)
-        case "?mp":
+        case "?mp", "mp":
             try queryPointer(&step)
         case "?swp":
             try queryWindowPosition(&step)
@@ -270,6 +273,8 @@ extension ScriptMachine {
             try queryMemberName(&step)
         case "midx":
             try selectMember(&step)
+        case "mem":
+            try loadImageMemo(&step)
         case "exv":
             try writeExtendedValue(&step)
         case "exr":

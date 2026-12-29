@@ -154,6 +154,7 @@ extension ScriptMachine {
         var buttonContainers: [String: Data] = [:]
         var savedButtonSounds: [Int: [Int32: ScriptLocation]] = [:]
         var savedVisualResources: [Int: ScriptStorage.SavedImageResource] = [:]
+        var savedTheoraResources: [Int: ScriptStorage.SavedTheoraResource] = [:]
         if !summary.buttonPayloads.isEmpty || !summary.imagePayloads.isEmpty || !summary.messagePayloads.isEmpty {
             var remaining = 32 * 1024 * 1024
             var remainingVideoBytes = ScriptMovieHeader.standaloneVideoByteLimit
@@ -250,13 +251,24 @@ extension ScriptMachine {
                     return try catalog.relativeResourcePath(path, currentSourceFile: source)
                 }
                 var soundChecks: [SaveResumeBoundary.SavedTextureBindingCheck] = []
+                var resolvedButtonSoundCache: [String: ScriptLocation] = [:]
                 for button in summary.buttonPayloads {
-                    for (slot, name) in button.soundNames.prefix(2).enumerated() where name.length > 0 {
+                    for (slot, name) in button.soundNames.prefix(32).enumerated() where name.length > 0 {
                         let offset = button.decodedOffset
-                        guard name.length <= 8192, remaining > 0,
+                        guard name.length <= 8192,
                               let path = try? name.utf16Text(in: state),
                               var repository = step.repository,
-                              let logical = try? soundPath(path, catalog: repository.catalog),
+                              let logical = try? soundPath(path, catalog: repository.catalog) else {
+                            soundChecks.append(.init(objectOffset: offset, slot: slot,
+                                status: .unsupported, issue: "saved_button_sound_source_unresolved"))
+                            continue
+                        }
+                        if let cached = resolvedButtonSoundCache[logical] {
+                            savedButtonSounds[offset, default: [:]][Int32(slot)] = cached
+                            soundChecks.append(.init(objectOffset: offset, slot: slot, status: .inferred, issue: nil))
+                            continue
+                        }
+                        guard remaining > 0,
                               let (reference, bytes) = try? repository.readResource(logical,
                                 byteLimit: min(remaining, 8 * 1024 * 1024)) else {
                             soundChecks.append(.init(objectOffset: offset, slot: slot,
@@ -264,14 +276,17 @@ extension ScriptMachine {
                             continue
                         }
                         remaining -= bytes.count
-                        guard bytes.count >= 12, bytes.prefix(4) == Data("RIFF".utf8),
-                              bytes.dropFirst(8).prefix(4) == Data("WAVE".utf8) else {
+                        let isWave = bytes.count >= 12 && bytes.prefix(4) == Data("RIFF".utf8) &&
+                            bytes.dropFirst(8).prefix(4) == Data("WAVE".utf8)
+                        let isVorbis = (try? ScriptMovieHeader.validateVorbis(bytes)) != nil
+                        guard isWave || isVorbis else {
                             soundChecks.append(.init(objectOffset: offset, slot: slot,
                                 status: .unsupported, issue: "saved_button_sound_requires_wave"))
                             continue
                         }
-                        savedButtonSounds[offset, default: [:]][Int32(slot)] =
-                            reference.wholeFileLocation(byteLength: bytes.count)
+                        let location = reference.wholeFileLocation(byteLength: bytes.count)
+                        resolvedButtonSoundCache[logical] = location
+                        savedButtonSounds[offset, default: [:]][Int32(slot)] = location
                         soundChecks.append(.init(objectOffset: offset, slot: slot, status: .inferred, issue: nil))
                     }
                 }
@@ -343,6 +358,7 @@ extension ScriptMachine {
                         })
                     } +
                     summary.messagePayloads.map { ($0.decodedOffset, $0.textureSlots.filter { (0...1).contains($0.index) }) }
+                var recoveredPNGCache: [String: (location: ScriptLocation, name: String)?] = [:]
                 let bindings = owners.flatMap { offset, slots in
                     slots.map { slot -> SaveResumeBoundary.SavedTextureBindingCheck in
                         guard savedVisualResources[offset] != nil, (0..<32).contains(slot.index),
@@ -350,6 +366,11 @@ extension ScriptMachine {
                               let path = try? name.utf16Text(in: state) else {
                             return .init(objectOffset: offset, slot: slot.index, status: .unsupported,
                                          issue: "saved_texture_slot_or_source_unresolved")
+                        }
+                        if slot.embeddedLength == 0 && path == "@" {
+                            // 0x004fbe9d..0x004fbec6 calls 0x004ff1cc for "@" to clear the slot on cold load.
+                            savedVisualResources[offset]?.clearedBoundTextureSlots.insert(Int32(slot.index))
+                            return .init(objectOffset: offset, slot: slot.index, status: .inferred, issue: nil)
                         }
                         if path.lowercased().hasSuffix(".ogv") {
                             guard slotHeaderVersion == 11, imageOffsets.contains(offset), slot.index == 0,
@@ -393,6 +414,40 @@ extension ScriptMachine {
                                              issue: "saved_embedded_texture_signature_mismatch")
                             }
                             let originalPath = (path as NSString).deletingPathExtension + ".png"
+                            let digest = bytes.sha256Hex
+                            var recovered: (location: ScriptLocation, name: String)? = nil
+                            if slotHeaderVersion != 11, suffix == "jpg", var repository = step.repository {
+                                var candidates: [String] = []
+                                if let ownerFile = savedVisualResources[offset]?.location.sourceFile,
+                                   let mapped = try? repository.catalog.resourcePath(originalPath, currentSourceFile: ownerFile) {
+                                    candidates.append(mapped)
+                                }
+                                if !candidates.contains(originalPath) {
+                                    candidates.append(originalPath)
+                                }
+                                for candidate in candidates {
+                                    let cacheKey = "\(candidate):\(digest)"
+                                    if let cached = recoveredPNGCache[cacheKey] {
+                                        if let match = cached {
+                                            recovered = match
+                                            break
+                                        }
+                                        continue
+                                    }
+                                    if let (reference, original) = try? repository.readResource(candidate,
+                                            byteLimit: min(max(0, remaining - bytes.count), 4 * 1024 * 1024)),
+                                       ["PNG", "DPNG"].contains(InventoryScanner.signature(Data(original.prefix(16)))),
+                                       let encoded = try? SaveVisualObjectEncoder.jpegRepresentation(original,
+                                            fallback: saveTextureJPEGEncoder), encoded == bytes {
+                                        let match = (reference.wholeFileLocation(byteLength: original.count), originalPath)
+                                        recoveredPNGCache[cacheKey] = match
+                                        remaining -= original.count
+                                        recovered = match
+                                        break
+                                    }
+                                    recoveredPNGCache[cacheKey] = .some(nil)
+                                }
+                            }
                             let ownerDigest = savedVisualResources[offset]?.location.sourceSHA256
                             let portraitTexture = slot.index == 0 && (
                                 ownerDigest == "5b0f2bc31cc6b14311642df53590c1efd3edec3b6a032e13b90424ce70e99b03" ||
@@ -411,7 +466,11 @@ extension ScriptMachine {
                             }()
                             // The cached JPEG drops alpha. Recover the named PNG for
                             // these bindings when it reproduces the saved JPEG.
-                            if suffix == "jpg", fifthTitleSystemButtonTexture,
+                            if let recovered {
+                                location = recovered.location
+                                bindingName = recovered.name
+                                usesEmbeddedBytes = false
+                            } else if suffix == "jpg", fifthTitleSystemButtonTexture,
                                let container = savedVisualResources[offset]?.location,
                                let data = buttonContainers[container.sourceSHA256],
                                let lookup = imageMemberLookup,
@@ -435,9 +494,7 @@ extension ScriptMachine {
                                 location = reference.wholeFileLocation(byteLength: original.count)
                                 bindingName = originalPath
                                 usesEmbeddedBytes = false
-                                remaining -= original.count
                             } else {
-                                let digest = bytes.sha256Hex
                                 let savedPath = "saved-texture/\(digest).\(suffix)"
                                 location = ScriptModuleReference(logicalPath: savedPath,
                                     sourceFile: savedPath, sourceSHA256: digest)
@@ -469,8 +526,37 @@ extension ScriptMachine {
                 if !bindings.isEmpty { saveResumeBoundary?.savedTextureBindings = bindings }
             }
         }
+        if !summary.theoraPayloads.isEmpty {
+            var theoraRemaining = 128 * 1024 * 1024
+            for payload in summary.theoraPayloads {
+                guard payload.filenameLength > 0,
+                      let filename = try? payload.filenameString(in: state), !filename.isEmpty,
+                      var repository = step.repository, theoraRemaining > 0 else { continue }
+                let logical: String
+                if let activeFile = resumeInstruction?.program.document.source.relativePath,
+                   let mapped = try? repository.catalog.resourcePath(filename, currentSourceFile: activeFile) {
+                    logical = mapped
+                } else {
+                    logical = filename
+                }
+                guard let (reference, bytes) = try? repository.readResource(logical,
+                        byteLimit: min(64 * 1024 * 1024, theoraRemaining)),
+                      let dimensions = try? ScriptMovieHeader.theoraDimensions(bytes),
+                      (1...8192).contains(dimensions.0), (1...8192).contains(dimensions.1),
+                      let (durationTicks, _) = try? ScriptMovieHeader.theoraVideoTiming(bytes) else {
+                    continue
+                }
+                theoraRemaining -= bytes.count
+                let location = reference.wholeFileLocation(byteLength: bytes.count)
+                savedTheoraResources[payload.decodedOffset] = .init(
+                    location: location,
+                    resourceName: filename,
+                    naturalSize: (Int32(dimensions.0), Int32(dimensions.1)),
+                    durationTicks: durationTicks)
+            }
+        }
         return ResumeMedia(textures: savedTextureData, buttonSounds: savedButtonSounds,
-                           visualResources: savedVisualResources)
+                           visualResources: savedVisualResources, theoraResources: savedTheoraResources)
     }
 }
 
