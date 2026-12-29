@@ -6,7 +6,7 @@ import CoreGraphics
 // The VM, checkpoint encoder and CLI continue to see the original pose.
 extension ScriptMachine {
     package func desktopPlane() -> (view: ScriptMachine, transforms: [UInt64: CGAffineTransform],
-                                    depth: Float?, objects: Int)? {
+                                    depth: Float?, objects: Int, rolls: [UInt64: Double])? {
         guard nativeCommandProfile == .title03, let range = storage.cameraPriorities,
               range.lower <= range.upper else { return nil }
         let easing = storage.cameraEasingState
@@ -18,7 +18,32 @@ extension ScriptMachine {
             (0..<easing.duration).contains(easing.elapsed) &&
             easing.start == ScriptStorage.CameraEasingState.initialComponents && pose == easing.start &&
             easing.target == [0, 0, -100, 1, 1, 1, 0, 0, 0]
-        guard pose.count == 9, easing.currentIsKnown || depthOnly,
+        // The other opening move is sampled mid-flight. V5 selector 2
+        // shares the series ease-out curve used by V11. Apply the curve
+        // to the view copy only, retaining the interpreter's raw state.
+        let canInterpolate = [2, 5, 7, 10].contains(easing.selector) && easing.duration > 0 &&
+            (0...easing.duration).contains(easing.elapsed) && easing.start.count == 9 &&
+            easing.target.count == 9 && easing.start == pose && easing.strength.isFinite &&
+            (0...100).contains(easing.strength)
+        if !easing.currentIsKnown, canInterpolate, !depthOnly {
+            let t = Float(easing.elapsed) / Float(easing.duration)
+            let power = Float(1 + 1.4 * Double(easing.strength))
+            let weight: Float
+            switch easing.selector {
+            case 2: weight = Float(1.0 - pow(1.0 - Double(t), Double(power)))
+            case 7: weight = Float(pow(Double(t), Double(power)))
+            case 5, 10:
+                let x = easing.selector == 5 ? 1-t : t
+                let over = Float(1.70158) * easing.strength
+                let back = x*x*((over + 1)*x - over)
+                weight = easing.selector == 5 ? 1-back : back
+            default: return nil
+            }
+            pose = zip(easing.start, easing.target).map { a, b in
+                Float(Double(a) + (Double(b) - Double(a)) * Double(weight))
+            }
+        }
+        guard pose.count == 9, easing.currentIsKnown || depthOnly || canInterpolate,
               storage.cameraGeneratorFilterRequests.count == storage.cameraGeneratorFilterStates.count,
               storage.cameraGeneratorFilterStates.allSatisfy({ $0 != nil }) else { return nil }
         let generators = storage.cameraGeneratorRequests.values.sorted { $0.index < $1.index }
@@ -53,16 +78,19 @@ extension ScriptMachine {
         flat.storage.cameraGeneratorFilterStates = []
         flat.storage.cameraEasingState = .init()
         var depths = 0
+        var rolls: [UInt64: Double] = [:]
         for (handle, image) in storage.images where image.isDrawable {
-            guard let p = image.transform, p.depth != 0, p.scale.count == 3,
-                  p.scale[2] == 100, p.rotation == [0, 0, 0], p.loop == 0 else { continue }
+            guard let p = image.transform, p.scale.count == 3, p.scale[2] == 100,
+                  p.rotation.count == 3, p.rotation[0] == 0, p.rotation[1] == 0, p.loop == 0 else { continue }
+            guard p.depth != 0 || p.rotation[2] != 0 else { continue }
             if let end = storage.placementTransitions[handle]?.destinationTransform,
                end.rotation != p.rotation || end.scale[2] != 100 { continue }
-            // For this orthographic matrix the coefficients multiplying
-            // object Z in both X and Y are exactly zero, and W stays one.
+            if p.rotation[2] != 0 { rolls[handle] = Double(p.rotation[2] % 360) }
+            // With no tilt the orthographic projection preserves the
+            // screen plane. Rotate in the canvas around the script anchor.
             flat.storage.images[handle]?.transform = .init(depth: 0, scale: p.scale,
-                                                          rotation: p.rotation, loop: p.loop)
-            depths += 1
+                                                          rotation: [0,0,0], loop: p.loop)
+            if p.depth != 0 { depths += 1 }
         }
         var transforms: [UInt64: CGAffineTransform] = [:]
         if !affine.isIdentity {
@@ -70,7 +98,20 @@ extension ScriptMachine {
                 transforms[layer.id] = affine
             }
         }
-        return (flat, transforms, easing.currentIsKnown ? pose[2] : nil, depths)
+        for (id, image) in storage.images where image.isDrawable && !image.generatorRequests.isEmpty {
+            var move = SIMD2<Float>.zero
+            for g in image.generatorRequests.values.sorted(by: { $0.index < $1.index }) {
+                guard g.arguments.count == 8, g.arguments[6] == 0,
+                      let value = g.desktopSample(random: storage.nativeTGeneratorRandomTable), value.count == 3,
+                      value[0].isFinite, value[1].isFinite else { continue }
+                move += SIMD2(value[0], value[1])
+            }
+            if move != .zero, abs(move.x) < 32_768, abs(move.y) < 32_768 {
+                let offset = CGAffineTransform(translationX: CGFloat(move.x), y: CGFloat(move.y))
+                transforms[id] = offset.concatenating(transforms[id] ?? .identity)
+            }
+        }
+        return (flat, transforms, depthOnly && !easing.currentIsKnown ? nil : pose[2], depths, rolls)
     }
 }
 
@@ -94,7 +135,8 @@ extension ScriptMachine {
         let missing = storage.cameraGeneratorFilterStates.filter { $0 == nil }.count
         let codes = items.map { $0.arguments.map(String.init).joined(separator: ",") }.sorted().joined(separator: "|")
         let pose = storage.cameraEasingState.current.map { String($0) }.joined(separator: ",")
-        return "unknown=\(missing) current=\(pose) generators=\(codes)"
+        let ease = storage.cameraEasingState
+        return "unknown=\(missing) current=\(pose) mode=\(ease.selector) age=\(ease.elapsed) span=\(ease.duration) target=\(ease.target) generators=\(codes)"
     }
 }
 

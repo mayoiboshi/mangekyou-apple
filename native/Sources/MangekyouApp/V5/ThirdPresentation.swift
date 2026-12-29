@@ -29,7 +29,6 @@ extension ThirdDesktop {
     static let maker = "a41ba7dc86dfbefbbe0d34e1e175cf75876ff07580d5069dfbadb9a3482bd7a3"
 
     // These presentation curves follow the V5 title track's key times.
-    // The desktop host uses alpha ramps for the original two-texture wipes.
     static func ramp(_ t: Int32, _ start: Int32, _ span: Int32) -> CGFloat {
         min(1, max(0, CGFloat(t - start) / CGFloat(span)))
     }
@@ -41,10 +40,16 @@ extension ThirdDesktop {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
         else { throw ResourceError.rejected("third_title_canvas") }
         let rect = CGRect(x: 0, y: 0, width: 1280, height: 720)
-        func draw(_ name: String, center: CGPoint, alpha: CGFloat) throws {
+        func draw(_ name: String, center: CGPoint, alpha: CGFloat, scale: CGFloat = 1,
+                  wipe: (file: String, mode: UInt32, transfer: CGFloat)? = nil) throws {
             guard alpha > 0 else { return }
-            let image = try raster(name)
-            let w = CGFloat(image.width), h = CGFloat(image.height)
+            let source = try raster(name)
+            let image: CGImage
+            if let wipe {
+                image = try maskedLogo(source, mask: raster(wipe.file), mode: wipe.mode,
+                                       value: Int32((255 * wipe.transfer).rounded()))
+            } else { image = source }
+            let w = CGFloat(image.width) * scale, h = CGFloat(image.height) * scale
             ctx.setAlpha(alpha)
             ctx.draw(image,in: CGRect(x: center.x - w/2, y: 720 - center.y - h/2, width: w, height: h))
         }
@@ -60,16 +65,23 @@ extension ThirdDesktop {
             try draw("クレジット.png", center: CGPoint(x: 634,y: 222), alpha: ramp(t, 9_500, 1_000))
         } else if let underlying {
             ctx.draw(underlying, in: rect)
-            // Type 10 pairs transition masks with the same label textures
-            // used by the settled type 4 keys. Only fill unresolved masks.
-            if t >= 16_500 && t < 18_500 {
-                try draw("ロゴ_0000s_0002_タイトル蝶.png", center: CGPoint(x: logoX, y: logoY), alpha: ramp(t,16_500,2_000))
+            // Nested slot 2 begins at 16,500 ms. The type-10 pairs use
+            // independent fog and diamond masks. At each endpoint the
+            // composited type-4 key takes over at full scale.
+            if (16_500..<18_500).contains(t) {
+                try draw("ロゴ_0000s_0002_タイトル蝶.png", center: CGPoint(x: logoX, y: logoY),
+                         alpha: 1, wipe: ("fade_fog.png", 1, ramp(t, 16_500, 2000)))
             }
-            if t >= 18_000 && t < 19_000 {
-                try draw("ロゴ_0000s_0001_タイトル文字.png", center: CGPoint(x: logoX, y: logoY - 9), alpha: ramp(t,18_000,1_000))
+            if (18_000..<19_000).contains(t) {
+                let fraction = ramp(t, 18_000, 1000)
+                try draw("ロゴ_0000s_0001_タイトル文字.png", center: CGPoint(x: logoX, y: logoY - 9),
+                         alpha: 1, scale: 1 - 0.1 * pow(1 - fraction, 2.4),
+                         wipe: ("fade_dia.png", 2, fraction))
             }
-            if t >= 19_000 && t < 20_000 {
-                try draw("ロゴ_0000s_0000_サブタイぼかし.png", center: CGPoint(x: logoX - 7, y: logoY + 59), alpha: ramp(t,19_000,1_000))
+            if (19_000..<20_000).contains(t) {
+                let fraction = ramp(t, 19_000, 1000)
+                try draw("ロゴ_0000s_0000_サブタイぼかし.png", center: CGPoint(x: logoX - 7, y: logoY + 59),
+                         alpha: fraction, scale: 1 - 0.2 * pow(1 - fraction, 2.4))
             }
         } else { throw ResourceError.rejected("third_title_missing_composition") }
         let fade = ramp(t, 13_000, 1_000) * (1 - ramp(t, 14_500, 2_500))
@@ -158,5 +170,55 @@ extension ThirdDesktop {
                 provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
         else { throw ResourceError.rejected("third_filtered_png_unavailable") }
         return result
+    }
+}
+
+extension ThirdDesktop {
+    /// Use the same command-3 threshold and integer weight as the series
+    /// mask scanner. Both source assets are read from the title container.
+    private static func maskedLogo(_ source: CGImage, mask: CGImage, mode: UInt32, value: Int32) throws -> CGImage {
+        let w = source.width, h = source.height
+        let valid = (mode == 1 && w == 540 && h == 217 && mask.width == 256 && mask.height == 256) ||
+                    (mode == 2 && w == 531 && h == 158 && mask.width == 500 && mask.height == 252)
+        guard valid, let curve = TwoTexturePixel.command3Threshold(value: value, rawMode: mode) else {
+            throw ResourceError.rejected("third_title_wipe_profile")
+        }
+        let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        func buffer(_ image: CGImage) throws -> CGContext {
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
+                bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+            else { throw ResourceError.rejected("third_title_wipe_buffer") }
+            ctx.setBlendMode(.copy)
+            ctx.interpolationQuality = mode == 2 ? .high : .none
+            ctx.draw(image, in: bounds)
+            return ctx
+        }
+        let pixels = try buffer(source), weights = try buffer(mask)
+        guard let rgb = pixels.data?.assumingMemoryBound(to: UInt8.self),
+              let gray = weights.data?.assumingMemoryBound(to: UInt8.self) else {
+            throw ResourceError.rejected("third_title_wipe_pixels")
+        }
+        let lookup = (0...255).map { x -> Int in
+            let m = TwoTexturePixel.command3Mask(sample: UInt8(x), threshold: curve.threshold,
+                                                   gain: curve.gain, inverted: curve.inverted)
+            return (Int(m) >> 1) + (Int(m) >> 7)
+        }
+        var partial = 0
+        withExtendedLifetime(weights) {
+            for i in stride(from: 0, to: w * h * 4, by: 4) where rgb[i + 3] != 0 {
+                let alpha = Int(gray[i + 3])
+                let blue = alpha == 0 ? 0 : min(255, (255 * Int(gray[i + 2]) + alpha / 2) / alpha)
+                let k = lookup[blue]
+                if (1..<128).contains(k) { partial += 1 }
+                for lane in 0..<4 { rgb[i + lane] = UInt8((Int(rgb[i + lane]) * k) >> 7) }
+            }
+        }
+        if ThirdDesktop.check != nil {
+            let line = "third_wipe=\(mode) value=\(value) partial=\(partial)\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        guard let output = pixels.makeImage() else { throw ResourceError.rejected("third_title_wipe_output") }
+        return output
     }
 }

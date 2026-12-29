@@ -65,7 +65,7 @@ enum ThirdDesktop {
                 try? png.write(to: root.appendingPathComponent(stage + ".png"), options: .withoutOverwriting)
             }
         }
-        if stage != "shelf" && stage != "config" { NSApp.terminate(nil) }
+        if !["shelf","config","journey"].contains(stage) { NSApp.terminate(nil) }
     }
 
     static func arguments() throws -> [String] {
@@ -88,7 +88,7 @@ enum ThirdDesktop {
         switch check {
         case nil: break
         case "quit": args.append("--check-title-quit=yes")
-        case "story", "save", "walk", "live", "shelf", "reveal": args.append("--advance-to-dialogue")
+        case "story", "save", "walk", "live", "shelf", "reveal", "controls": args.append("--advance-to-dialogue")
         case "journey":
             guard journeyLimit > 0, !journeyChoices.isEmpty else {
                 throw ResourceError.rejected("third_journey_parameters")

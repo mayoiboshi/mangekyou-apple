@@ -117,6 +117,14 @@ struct PlayerMovie: Sendable {
         return try SafeDirectory(pcm.directory).withFile("probe.pcm") { _, size in Int(size) }
     }
 
+    static func configureThirdDecoder(_ process: Process, ffmpeg: URL) {
+        let runtime = ffmpeg.deletingLastPathComponent().deletingLastPathComponent()
+        let media = runtime.deletingLastPathComponent().deletingLastPathComponent()
+        let libs = [runtime.appendingPathComponent("lib"), media.appendingPathComponent("x265/4.3/lib")]
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                               "DYLD_LIBRARY_PATH": libs.map(\.path).joined(separator: ":")]
+    }
+
     private static func convert(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
                                 filename: String, embeddedRange: (offset: Int, length: Int, sha256: String)? = nil,
                                 inputOptions: [String] = [], durationLimit: Double = maximumDuration,
@@ -162,13 +170,7 @@ struct PlayerMovie: Sendable {
                     }
                     let process = Process()
                     process.executableURL = ffmpeg
-                    if ThirdDesktop.bundled {
-                        let runtime = ffmpeg.deletingLastPathComponent().deletingLastPathComponent()
-                        let media = runtime.deletingLastPathComponent().deletingLastPathComponent()
-                        let libs = [runtime.appendingPathComponent("lib"), media.appendingPathComponent("x265/4.3/lib")]
-                        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                                               "DYLD_LIBRARY_PATH": libs.map(\.path).joined(separator: ":")]
-                    }
+                    if ThirdDesktop.bundled { configureThirdDecoder(process, ffmpeg: ffmpeg) }
                     process.arguments = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "fd",
                                          "-fd", "0"] + inputOptions + ["-i", "fd:"] + options +
                         ["-t", String(durationLimit + 1), "-fs", String(byteLimit), movie.url.path]

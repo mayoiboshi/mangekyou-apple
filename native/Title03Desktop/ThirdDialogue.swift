@@ -3,6 +3,13 @@ import Foundation
 /// Pending dialogue lives in the VM until every surface completes. A tap
 /// reveals this stop only. It never doubles as the next dialogue input.
 extension ScriptMachine {
+    package func desktopMessageOpacity() throws -> UInt8 {
+        let raw = try storage.configuration?.value(for: "MessageAlpha")
+        let value = storage.configMessageOverrides["MessageAlpha"] ?? raw.flatMap(ScriptExpression.integerTextCache)
+        guard let value, (0...255).contains(value) else { throw ResourceError.rejected("third_message_opacity") }
+        return UInt8(value)
+    }
+
     package struct DesktopDialogue: Sendable {
         fileprivate struct Track: Sendable {
             let layer: MessageTextLayer

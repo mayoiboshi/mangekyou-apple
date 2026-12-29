@@ -58,6 +58,18 @@ struct ThirdSlot: Identifiable, Sendable {
         }
     }
 
+    static var testIndex: Int {
+        guard ThirdDesktop.check != nil,
+              let raw = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_SLOT"],
+              let number = Int(raw), (1...count).contains(number) else { return 1 }
+        return number
+    }
+
+    static func testSelection(_ directory: SafeDirectory) throws -> Self {
+        let zero = testIndex - 1
+        return try inventory(directory, page: zero / pageSize)[zero % pageSize]
+    }
+
     func read(_ directory: SafeDirectory) throws -> Data {
         guard (1...Self.count).contains(id), !damaged, let expected else {
             throw ResourceError.rejected("third_save_slot_unavailable")
