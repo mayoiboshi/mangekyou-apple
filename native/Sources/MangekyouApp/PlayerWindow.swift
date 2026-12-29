@@ -274,6 +274,7 @@ private struct PlayerLayer: Sendable, Identifiable {
     var messageSurfaceOrigin: CGPoint? = nil
     var isDialogueCursor = false
     var titleHoverMark: CGImage?
+    var thirdAngle: Double?
 
     var bounds: CGRect {
         if let textures = dialogueFrameTextures { return (textures.first?.bounds ?? .zero).applying(cameraTransform) }
@@ -301,10 +302,24 @@ private struct PlayerCutinSource: Sendable {
 }
 
 private struct PlayerCutin: Sendable {
+    var elapsed: Int32 = 0
     let id: UInt64
     let priority: Int32
     let bounds: CGRect
     let opacity: UInt8
+}
+
+private struct PlayerMenuSound: Sendable {
+    let source: ScriptLocation
+    let level: Int32
+}
+
+private struct PlayerAudioBuses: Sendable {
+    var levels: [Int32: Int32] = [:]
+    var channels: [UInt64: Int32] = [:]
+    var buttons: [UInt64: Int32] = [:]
+    var system: Int32 { levels[3] ?? 256 }
+    var movie: Int32 { levels[4] ?? 256 }
 }
 
 private struct PlayerState: Sendable {
@@ -313,7 +328,8 @@ private struct PlayerState: Sendable {
     var cutin: PlayerCutin?
     let status: (phase: ScriptMachinePhase, steps: Int, stopReason: String?, currentLocation: ScriptLocation?, callDepth: Int, callDepthMinimum: Int)
     var isTerminal: Bool { status.phase == .stopped || status.phase == .finished }
-    let buttonSounds: [UInt64: [Int32: ScriptLocation]]
+    let buses: PlayerAudioBuses
+    let buttonSounds: [UInt64: [Int32: PlayerMenuSound]]
     let choiceButtons: [UInt64: Int32]
     let visibleChoiceButtons: [UInt64: Int32]
     var choices: [Int32] { choiceButtons.values.sorted() }
@@ -366,7 +382,9 @@ private struct PlayerState: Sendable {
     var canStartFromTitle: Bool { titleStartButton != nil }
     var fullTextAlphas: [UInt64: UInt8]
     var centerTextMasks: [UInt64: CGImage]
-    let messageLayers: [ScriptMachine.MessageTextLayer]
+    var messageLayers: [ScriptMachine.MessageTextLayer]
+    var textInProgress = false
+    var canCompleteText = false
     var messages: [String] { messageLayers.map(\.text) }
     var layers: [PlayerLayer]
     let layerDiagnostics: [String]
@@ -540,8 +558,11 @@ private actor PlayerSession {
     private let assets: SafeDirectory
     private let recipe: ScriptImageRecipe
     private let cutinSource: PlayerCutinSource?
+    private let thirdStoryMovie: PlayerCutinSource?
+    private var thirdInsideStory = false
     private let ffmpeg: URL
     private let thirdTitle: Bool
+    nonisolated let thirdMenuArt: ThirdMenuArt?
     private let titleDisplayRecipe: ScriptImageRecipe?
     private let accelerated: Bool
     private let skipAudioForChoiceProbe: Bool
@@ -727,6 +748,7 @@ private actor PlayerSession {
             let log = try readReplay(String(format: "attempt-%02d-stderr.log", attempt), limit: 32 * 1024 * 1024)
             receipts = try Self.resourceReceipts(Self.legacyReceiptEntries(log, decoder: decoder))
         }
+        thirdMenuArt = try third ? ThirdMenuArt(assets: assets, receipts: receipts) : nil
         let configurationPath = "GameData/System/config.txt"
         guard let reference = selection.configuration_source, reference.source_file == configurationPath else {
             throw ResourceError.rejected("player_configuration_reference_required")
@@ -806,9 +828,18 @@ private actor PlayerSession {
         recipe = imageRecipe
         titleDisplayRecipe = try prepared["recipe.json"].map(ThirdDesktop.titleDisplayRecipe)
         if third, let opening = receipts.values.first(where: { $0.sourceSHA256 == ThirdDesktop.mainTitle }) {
+            guard let linked = receipts.values.first(where: { $0.sourceSHA256 == PlayerCutinSource.sha256 }) else {
+                throw ResourceError.rejected("third_story_movie_source_missing")
+            }
+            let story = linked.wholeFileLocation(byteLength: 22_228_430)
+            guard let clip = try imageRecipe.member(story, "万華鏡.ogv"), clip.sha256 == ThirdDesktop.storyMovie else {
+                throw ResourceError.rejected("third_story_movie_member_missing")
+            }
+            thirdStoryMovie = PlayerCutinSource(resource: story, range: clip)
             cutinSource = PlayerCutinSource(resource: opening.wholeFileLocation(byteLength: 10_664_265),
                 range: (2_377_982, 3_595_916, ThirdDesktop.introMovie))
         } else {
+            thirdStoryMovie = nil
             cutinSource = file.items.first { $0.sourceSHA256 == PlayerCutinSource.sha256 }.flatMap { reference in
                 let resource = reference.wholeFileLocation(byteLength: 22_228_430)
                 return (try? imageRecipe.member(resource, "万華鏡.ogv")).map {
@@ -1038,6 +1069,54 @@ private actor PlayerSession {
         }
         return receipts
     }
+
+    private var thirdTextStep: Int?
+    private var thirdTextCompletion: Int?
+
+    func completeThirdDialogue(step: Int) {
+        guard thirdTextStep == step else { return }
+        thirdTextCompletion = step
+    }
+
+    #if TITLE03_DESKTOP
+    private func showThirdDialogue(_ track: ScriptMachine.DesktopDialogue,
+                                   present: @MainActor @Sendable (PlayerState) -> Void) async throws {
+        let step = machine.playbackStatus.steps
+        thirdTextStep = track.canComplete ? step : nil
+        thirdTextCompletion = nil
+        defer { thirdTextStep = nil; thirdTextCompletion = nil }
+        let clock = ContinuousClock()
+        let origin = clock.now
+        var elapsed: Int32 = 0
+        var samples = 0
+        var partial = false
+        while elapsed < track.duration && thirdTextCompletion != step {
+            try Task.checkCancellation()
+            var frame = await playbackSnapshot()
+            frame.messageLayers = track.display(over: frame.messageLayers, elapsed: elapsed)
+            frame.textInProgress = true
+            frame.canCompleteText = track.canComplete
+            if elapsed > 0 && frame.messageLayers.contains(where: { $0.isVisible && !$0.text.isEmpty }) {
+                partial = true
+            }
+            await present(frame)
+            samples += 1
+            let target = min(track.duration, elapsed + 16)
+            try await clock.sleep(until: origin.advanced(by: .milliseconds(Int64(target))))
+            let wall = origin.duration(to: clock.now) / .milliseconds(1)
+            let now = Int32(min(Double(track.duration), max(wall.rounded(), Double(target))))
+            try machine.advancePlacementClock(ticks: now - elapsed)
+            elapsed = now
+        }
+        if ThirdDesktop.check != nil {
+            let skipped = thirdTextCompletion == step && elapsed < track.duration
+            let line = "third_reveal=\(step) speed=\(track.interval) duration=\(track.duration) elapsed=\(elapsed) samples=\(samples) partial=\(partial) tap=\(skipped)\n"
+            FileHandle.standardError.write(Data(line.utf8))
+        }
+        guard try machine.commitHeadlessMessageOutput() else { throw ResourceError.rejected("third_reveal_no_commit") }
+        try machine.dispatchStopCallback(elapsedTicks: elapsed)
+    }
+    #endif
 
     func run(input: Input? = nil, streamPositions: [Int32: Int32] = [:],
              streamPans: [Int32: ScriptMachine.SavedStreamPanSample] = [:],
@@ -1285,6 +1364,9 @@ private actor PlayerSession {
         var tracedWait: ScriptLocation?
         var dismissedCover = false
         while true {
+            #if TITLE03_DESKTOP
+            if thirdTitle { machine.desktopStartCameraFilters() }
+            #endif
             if thirdTitle, let capture = machine.screenCaptureRequest, capture.scene == .activeImageBinding {
                 let bytes = try await captureScene(playbackSnapshot(), capture.priority)
                 let raster = try ResourceImage.decode(bytes).image
@@ -1477,6 +1559,12 @@ private actor PlayerSession {
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
             }
+            #if TITLE03_DESKTOP
+            if thirdTitle, !accelerated, !machine.isWaitingForStoryChoice, let track = try machine.desktopDialogue() {
+                try await showThirdDialogue(track, present: presentTimedFrame)
+                continue
+            }
+            #endif
             if !machine.isWaitingForStoryChoice, try machine.commitHeadlessMessageOutput() {
                 if !accelerated, machine.hasVisibleMessageSurface {
                     await presentTimedFrame(playbackSnapshot())
@@ -1990,6 +2078,9 @@ private actor PlayerSession {
             }
             return (plane.view, plane.transforms)
         }
+        if thirdTitle, ThirdDesktop.check != nil {
+            FileHandle.standardError.write(Data("third_camera_issue=\(machine.playbackStatus.steps) \(machine.desktopCameraDiagnostic)\n".utf8))
+        }
         #endif
         return (machine, [:])
     }
@@ -2004,6 +2095,15 @@ private actor PlayerSession {
         let confirmationButtons = machine.loadConfirmationButtons
         let sampled = displaySample()
         let layers = sampled.view.staticImageLayers
+        if thirdTitle && !isSystemLoadFrame {
+            if machine.canStartFromTitle || layers.contains(where: { ThirdDesktop.titleBackgrounds.contains($0.resource.sourceSHA256) }) {
+                thirdInsideStory = false
+            } else if machine.currentStoryDialoguePosition != nil ||
+                        layers.contains(where: { $0.resource.sourceSHA256 == PlayerCutinSource.sha256 }) {
+                thirdInsideStory = true
+            }
+        }
+        let sceneMovie = thirdInsideStory ? thirdStoryMovie : cutinSource
         let loadPageButtonPoints: [UInt64: CGPoint] = loadMenuButtons.reduce(into: [:]) { points, handle in
             guard machine.loadPageIndex(handle) != nil,
                   let layer = layers.first(where: { $0.id == handle }) else { return }
@@ -2064,7 +2164,8 @@ private actor PlayerSession {
                     usesVolumeButtonOffsets: false, isWindowControl: false, isDialogBlack: true)
             }
             // The audited cursor's None and Skip actions contain no draw keys.
-            let isDialogueCursor = layer.resource.sourceSHA256 == Self.dialogueCursorDigest
+            let isDialogueCursor = layer.resource.sourceSHA256 == Self.dialogueCursorDigest ||
+                (thirdTitle && layer.resource.sourceSHA256 == ThirdDesktop.messageCursor)
             if isDialogueCursor, layer.selectedMember == 0 || layer.selectedMember == 3 {
                 return nil
             }
@@ -2135,6 +2236,21 @@ private actor PlayerSession {
             }
             if thirdTitle {
                 let digest = layer.resource.sourceSHA256
+                if ThirdDesktop.effects.contains(digest) {
+                    do { return try thirdEffectLayer(layer) }
+                    catch {
+                        let reason = layerIssue(layer.resource, String(describing: error))
+                        unavailableLayers.append(reason)
+                        unavailableLayerFailures[layer.id] = reason
+                        return nil
+                    }
+                }
+                if digest == Self.portraitMotionDigest && !layer.filterOverrides.isEmpty && ThirdDesktop.check != nil {
+                    let descriptor = layer.filterOverrides[0] ?? ""
+                    let label = descriptor.split(separator: ",").first ?? ""
+                    let event = "third_portrait_filter=\(layer.id) kind=\(label.prefix(16)) sha=\(Data(descriptor.utf8).sha256Hex) bound=\(layer.boundTextureLocations.count)\n"
+                    FileHandle.standardError.write(Data(event.utf8))
+                }
                 if digest == ThirdDesktop.caution, layer.selectedMember == 0, let time = layer.motionElapsedTicks {
                     guard time < 4000 else { return nil }
                     do {
@@ -2154,7 +2270,7 @@ private actor PlayerSession {
                 }
                 if digest == ThirdDesktop.mainTitle, let time = layer.motionElapsedTicks, time < 8042, cutinSource != nil {
                     let alpha = ThirdDesktop.ramp(time,0,1000) * (1 - ThirdDesktop.ramp(time,3500,1500))
-                    cutin = PlayerCutin(id: layer.id, priority: layer.priority - 1, bounds: CGRect(x:0,y:0,width:1280,height:720),
+                    cutin = PlayerCutin(elapsed: time, id: layer.id, priority: layer.priority - 1, bounds: CGRect(x:0,y:0,width:1280,height:720),
                                         opacity:UInt8(clamping:Int(CGFloat(layer.opacity)*alpha)))
                     if time < 7000 { return nil }
                 }
@@ -2368,6 +2484,8 @@ private actor PlayerSession {
                     return nil
                 }
                 let isChoiceRaster = layer.resource.sourceFile.lowercased().hasSuffix("/select/selectbutton.b")
+                let portraitFilter = thirdTitle && layer.resource.sourceSHA256 == Self.portraitMotionDigest
+                    ? layer.filterOverrides[0] : nil
                 let raster: Raster
                 var usesBoundRaster = false
                 var boundMotion: (offset: CGPoint, sampling: Int32?)?
@@ -2441,12 +2559,12 @@ private actor PlayerSession {
                     if let buttonRaster = try composedButtonRasterCandidate(layer) {
                         raster = buttonRaster
                     } else if let embedded = embeddedPortraitRaster(layer) {
-                        raster = try staticRaster(embedded.source, selectedMember: nil)
+                        raster = try staticRaster(embedded.source, selectedMember: nil, blur: portraitFilter)
                         boundMotion = embedded.motion
                     } else {
                         guard let preview = layer.boundRasterPreview else { throw ResourceError.rejected(reason) }
                         do {
-                            raster = try staticRaster(preview, selectedMember: nil)
+                            raster = try staticRaster(preview, selectedMember: nil, blur: portraitFilter)
                             usesBoundRaster = true
                         } catch {
                             let detail = layerIssue(preview, "绑定图片无法绘制 · \(error)")
@@ -2799,13 +2917,27 @@ private actor PlayerSession {
                     "player_title_button handle=\(handle) target=\(target) label=\(titleButtonLabels[handle] ?? "none") resource=\(layer.resource.sourceFile)#\(layer.resource.sourceSHA256) member=\(layer.selectedMember.map(String.init) ?? "none") time=\(motionTime) preview=\(preview) bound=[\(bound)] text_sha256=\(textHash) unapplied=\(layer.unappliedTransform) fractional=\(fractionalScale) alignment=\(alignment)\n".utf8))
             }
         }
-        var buttonSounds: [UInt64: [Int32: ScriptLocation]] = [:]
+        var buttonSounds: [UInt64: [Int32: PlayerMenuSound]] = [:]
         let hoverableLayers = rendered.filter { $0.hoverImage != nil }.map(\.id)
         let stopCallbackButtons = machine.stopCallbackButtons
-        for handle in Set(choiceButtons.keys).union(titleButtons.keys).union(stopCallbackButtons.keys)
-            .union(systemTaskMenuButtons).union(machine.loadConfirmationButtons.keys).union(hoverableLayers) {
-            let sounds = [Int32(0), 1].reduce(into: [Int32: ScriptLocation]()) { sounds, slot in
-                sounds[slot] = machine.buttonSound(handle, slot: slot)
+        let handles = Set(choiceButtons.keys).union(titleButtons.keys).union(stopCallbackButtons.keys)
+            .union(systemTaskMenuButtons).union(machine.loadConfirmationButtons.keys).union(hoverableLayers)
+        var buses = PlayerAudioBuses()
+        #if TITLE03_DESKTOP
+        if thirdTitle {
+            do {
+                let mix = try machine.desktopAudioBuses(for: handles)
+                buses = PlayerAudioBuses(levels: mix.levels, channels: mix.channels, buttons: mix.buttonLevels)
+            } catch {
+                unavailableLayers.append("音量设置无法读取 · \(error)")
+                buses.levels = [0: 0, 1: 0, 2: 0, 3: 0, 4: 0]
+            }
+        }
+        #endif
+        for handle in handles {
+            let sounds = [Int32(0), 1].reduce(into: [Int32: PlayerMenuSound]()) { sounds, slot in
+                guard let source = machine.buttonSound(handle, slot: slot) else { return }
+                sounds[slot] = PlayerMenuSound(source: source, level: buses.buttons[handle] ?? buses.system)
             }
             if !sounds.isEmpty { buttonSounds[handle] = sounds }
         }
@@ -2817,7 +2949,7 @@ private actor PlayerSession {
                 sizes[handle] = CGSize(width: CGFloat(size.width), height: CGFloat(size.height))
             }
         }
-        return PlayerState(playbackIdentity: playbackIdentity, cutinSource: cutinSource, cutin: cutin, status: machine.playbackStatus, buttonSounds: buttonSounds, choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
+        return PlayerState(playbackIdentity: playbackIdentity, cutinSource: sceneMovie, cutin: cutin, status: machine.playbackStatus, buses: buses, buttonSounds: buttonSounds, choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
                            choiceTextStyles: visibleChoiceButtons.keys.reduce(into: [:]) { $0[$1] = machine.storyChoiceTextStyle($1) },
                            waitingForChoice: machine.isWaitingForStoryChoice,
                            windowViewButton: machine.windowViewButton,
@@ -2958,6 +3090,8 @@ private actor PlayerSession {
         } else if action == 4 || action == 16 {
             // The second track loops back to its first key at tick 500.
             sampleTime = time % 500
+        } else if thirdTitle && action == 9 {
+            sampleTime = min(time, 1000)
         } else if let stationaryTick = Self.portraitStationaryTicks[action] {
             sampleTime = min(time, stationaryTick)
         } else {
@@ -2998,7 +3132,8 @@ private actor PlayerSession {
         -> (source: ScriptLocation, motion: (offset: CGPoint, sampling: Int32?))? {
         guard layer.resource.rangeSHA256 == Self.portraitMotionDigest, layer.selectedMember == 0,
               layer.hasExplicitAlignment, layer.boundRasterPreview == nil, layer.boundTextureLocations.isEmpty,
-              layer.filterOverrides.isEmpty, let time = layer.motionElapsedTicks,
+              layer.filterOverrides.isEmpty || (thirdTitle && layer.filterOverrides.count == 1 && layer.filterOverrides[0] != nil),
+              let time = layer.motionElapsedTicks,
               let keys = recipe.motionKeys(layer.resource, selectedMember: 0, time: time),
               keys.count == 2, keys[0].type == 0, keys[1].type == 4, keys[1].offset == 2133,
               let motion = auditedPortraitSample(layer),
@@ -3021,6 +3156,8 @@ private actor PlayerSession {
         let otherEndpoints: [Int32: Int32] = [4: .max, 16: .max, 26: 400]
         return layers.contains { layer in
             if layer.motionIsAdvancing, isTitleSceneMotion(layer) { return true }
+            if thirdTitle && layer.motionIsAdvancing && ThirdDesktop.effects.contains(layer.resource.sourceSHA256),
+               layer.resource.sourceSHA256 == ThirdDesktop.speedLines || (layer.motionElapsedTicks ?? 0) < 3000 { return true }
             if layer.resource.sourceSHA256 == Self.dialogueFrameDigest {
                 // Enable repeats the same two draw keys. Disable reaches a
                 // non-drawing key at 250 ticks and stays there.
@@ -3104,10 +3241,67 @@ private actor PlayerSession {
     }
     private var completedMakerLogoDuration: Int32?
 
+    private func thirdEffectLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        guard !layer.playerNeedsTransform, layer.fractionalScalePercent == nil,
+              let member = layer.selectedMember, let time = layer.motionElapsedTicks, time >= 0,
+              let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: time) else {
+            throw ResourceError.rejected("third_effect_clock_or_transform")
+        }
+        let active = keys.filter { $0.type != 0 }
+        guard !active.isEmpty else { return nil }
+        guard active.count == 1, let key = active.first,
+              let alpha = recipe.composedOpacity(texture: key, states: []) else {
+            throw ResourceError.rejected("third_effect_draws")
+        }
+        let id = layer.resource.sourceSHA256
+        let image: CGImage
+        let align: Int32
+        let sx: Int32, sy: Int32
+        var offset = CGPoint.zero
+        var angle = 0.0
+        if id == ThirdDesktop.whiteTransition, key.type == 1, let white = Self.whitePixel {
+            // The primary action addresses the two canvas extent variables.
+            image = white
+            sx = member == 0 ? 128000 : 80000
+            sy = member == 0 ? 72000 : 60000
+            align = 50
+        } else if id == ThirdDesktop.speedLines, key.type == 4,
+                  let slot = key.texture_numbers?.first, let ref = recipe.embeddedTexture(layer.resource, slot: slot),
+                  let fields = key.transform_fields, let x = fields["0x90"], let y = fields["0x94"],
+                  let rotation = fields["0xa4"], [0, 90, 180, 270].contains(rotation) {
+            // Eight literal 50 ms keys alternate two full-frame textures.
+            image = try staticRaster(ref.location, selectedMember: nil).image
+            align = 50
+            sx = x
+            sy = y
+            angle = Double(rotation)
+        } else if id == ThirdDesktop.expression, key.type == 4, let slot = key.texture_numbers?.first,
+                  ThirdDesktop.expressionSlots.indices.contains(Int(slot)),
+                  let point = recipe.axisAlignedState([key]),
+                  let ref = try recipe.memberLocation(layer.resource, named: ThirdDesktop.expressionSlots[Int(slot)]) {
+            // A zero-size canvas anchors this icon at the script's position.
+            image = try staticRaster(layer.boundTextureLocations[slot] ?? ref, selectedMember: nil).image
+            align = 0
+            sx = Int32(clamping: Int((point.scaleX * 100).rounded()))
+            sy = Int32(clamping: Int((point.scaleY * 100).rounded()))
+            offset = CGPoint(x: point.x, y: point.y)
+        } else {
+            throw ResourceError.rejected("third_effect_source")
+        }
+        let scaleX = Int32(clamping: Int64(sx) * Int64(layer.scaleXPercent) / 100)
+        let scaleY = Int32(clamping: Int64(sy) * Int64(layer.scaleYPercent) / 100)
+        return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: layer.x, y: layer.y,
+            priority: layer.priority, opacity: UInt8(clamping: Int(alpha) * Int(layer.opacity) / 255),
+            scaleXPercent: scaleX, scaleYPercent: scaleY, motionOffset: offset,
+            alignmentXPercent: align, alignmentYPercent: align, textureFilter: layer.textureFilter,
+            usesVolumeButtonOffsets: false, isWindowControl: false, thirdAngle: angle)
+    }
+
     private func thirdInterfaceLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
         let ref = layer.resource
         let setting = ref.sourceSHA256 == ThirdDesktop.configButton
-        let button = setting || ref.sourceSHA256 == ThirdDesktop.titleButton
+        let titleControl = ref.sourceSHA256 == ThirdDesktop.titleButton
+        let button = setting || titleControl
         let locked = button && layer.researchButtonLocked == true
         if setting && (layer.playerNeedsTransform || layer.researchButtonChecked == nil ||
                        layer.researchButtonLocked == nil) {
@@ -3153,7 +3347,8 @@ private actor PlayerSession {
             motionOffset: CGPoint(x: pose.x * sx / 100, y: pose.y * sy / 100),
             alignmentXPercent: Int32((anchor.x * 100).rounded()), alignmentYPercent: Int32((anchor.y * 100).rounded()),
             textureFilter: Int32(modes.sampling), usesVolumeButtonOffsets: false, isWindowControl: false,
-            isLockedTitleLabel: locked)
+            isLockedTitleLabel: false,
+            titleHoverMark: titleControl ? titleHoverMark(ref) : nil)
     }
 
     private func isTitleSceneMotion(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
@@ -3406,7 +3601,7 @@ private actor PlayerSession {
               (try? recipe.member(layer.resource, "万華鏡.ogv")) != nil else { return nil }
         let x = Double(layer.x) - (1280 * Double(layer.alignmentXPercent) / 100).rounded()
         let y = Double(layer.y) - (720 * Double(layer.alignmentYPercent) / 100).rounded()
-        return PlayerCutin(id: layer.id, priority: layer.priority,
+        return PlayerCutin(elapsed: layer.motionElapsedTicks ?? 0, id: layer.id, priority: layer.priority,
                            bounds: CGRect(x: x, y: y, width: 1280, height: 720), opacity: layer.opacity)
     }
 
@@ -3582,6 +3777,18 @@ private actor PlayerSession {
         var timedImageLayers: [PlayerLayer] = []
         for layer in layers where isTitleSceneMotion(layer) {
             if let frame = try? titleSceneFrame(layer) { timedImageLayers.append(frame) }
+        }
+        if thirdTitle {
+            for layer in layers where ThirdDesktop.effects.contains(layer.resource.sourceSHA256) {
+                do {
+                    if var frame = try thirdEffectLayer(layer) {
+                        frame.cameraTransform = sampled.transforms[layer.id] ?? .identity
+                        timedImageLayers.append(frame)
+                    }
+                } catch {
+                    sceneIssues.append("第三作效果无法绘制 · \(error)")
+                }
+            }
         }
         for layer in layers where layer.resource.sourceSHA256 == ScriptImageRecipe.noiseMovieDigest {
             do {
@@ -4076,7 +4283,10 @@ private actor PlayerSession {
             throw ResourceError.rejected("third_slot_position_mismatch")
         }
         try Task.checkCancellation()
-        try slot.publish(data, preview: sample.thumbnail, directory: saveDirectory)
+        let excerpt = machine.recentDialogueHistory.last.map { line in
+            (line.speaker.isEmpty ? "" : "【" + line.speaker + "】") + line.text
+        } ?? ""
+        try slot.publish(data, preview: sample.thumbnail, caption: excerpt, directory: saveDirectory)
         FileHandle.standardError.write(Data("third_slot_written=\(slot.id) sha=\(data.sha256Hex)\n".utf8))
         #else
         throw ResourceError.rejected("third_only_desktop")
@@ -4234,6 +4444,10 @@ private actor PlayerSession {
         // Memoize unsupported recipes only after verifying the resource bytes.
         // Read, identity and decoder failures remain retryable.
         let result = Result {
+            if thirdTitle, let blur, ["PNG", "DPNG"].contains(InventoryScanner.signature(payload)) {
+                return try Raster(image: ThirdDesktop.filteredPNG(payload, descriptor: blur),
+                                  isInterfaceBackgroundPreview: false)
+            }
             if let blur, ["DPNG", "JPEG"].contains(InventoryScanner.signature(payload)) {
                 let filtered = try ResourceImage.savedBlurRaster(payload, source: source, descriptor: blur)
                 return Raster(image: filtered.raster.image, isInterfaceBackgroundPreview: false)
@@ -4267,7 +4481,9 @@ private actor PlayerSession {
     }
 
     private func titleHoverMark(_ container: ScriptLocation) -> CGImage? {
-        guard let member = try? recipe.member(container, "Mark.png") else { return nil }
+        let name = thirdTitle && container.sourceSHA256 == ThirdDesktop.titleButton
+            ? "神タイトルFIX_ボタン_アニメ歯車回転.png" : "Mark.png"
+        guard let member = try? recipe.member(container, name) else { return nil }
         let source = ScriptLocation(sourceFile: container.sourceFile, sourceSHA256: container.sourceSHA256,
                                     byteOffset: member.offset, byteLength: member.length,
                                     rangeSHA256: member.sha256, lineNumber: 1)
@@ -4918,8 +5134,10 @@ struct PlayerWindow: View {
     @State private var launched = false
     @State private var thirdCheckFinishing = false
     @State private var thirdShelf: ThirdShelf?
+    @State private var thirdPage = 0
     @State private var thirdNotice: String?
     @State private var thirdTestStage = 0
+    @State private var thirdRevealTapped = false
     @State private var startedFromLaunch = false
     @State private var namedAutosaveRouteAdopted = false
     @State private var requestedLaunchAutosave = false
@@ -4962,6 +5180,7 @@ struct PlayerWindow: View {
     @State private var cutinPausedForLoad = false
     @State private var cutinObservedOpacity: UInt8?
     @State private var cutinMovie: PlayerMovie?
+    @State private var cutinIdentity: String?
     @State private var cutinWork: Task<Void, Never>?
     @State private var cutinStatus: NSKeyValueObservation?
     @State private var cutinFailure: String?
@@ -4974,6 +5193,9 @@ struct PlayerWindow: View {
     @State private var audioPlaybackSteps: [UInt64: Int] = [:]
     @State private var audioCompletions: [UInt64: PlayerAudioCompletion] = [:]
     @State private var audioGains: [UInt64: Float] = [:]
+    @State private var busLevels: [Int32: Int32] = [:]
+    @State private var channelTypes: [UInt64: Int32] = [:]
+    @State private var buttonGain: Float = 1
     private enum SoundControl: Hashable { case volume, pan }
     private struct SoundFade: Hashable {
         let channel: UInt64
@@ -4993,6 +5215,12 @@ struct PlayerWindow: View {
         var titleItems: [PlayerMenuItem] = []
         var playbackItems: [PlayerMenuItem] = []
         var loadPages: [PlayerMenuItem] = []
+        if thirdShelf != nil {
+            playbackItems.append(.init(id: "player.thirdShelfBack", title: "返回游戏", enabled: true) {
+                thirdShelf = nil
+            })
+            return .init(titleItems: [], playbackItems: playbackItems, loadPages: [])
+        }
         if let frame = state {
             if let start = frame.titleStartButton {
                 titleItems.append(.init(id: "player.start", title: "开始游戏", enabled: work == nil) {
@@ -5462,6 +5690,16 @@ struct PlayerWindow: View {
                             }
                         }
                     }
+                    .overlay {
+                        if state.canCompleteText, let session {
+                            Button {
+                                Task { await session.completeThirdDialogue(step: result.steps) }
+                            } label: { Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(Rectangle()) }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut(.return, modifiers: [])
+                            .accessibilityLabel("显示整句对白")
+                        }
+                    }
                 }
                 let unpositioned = state.dialogueWindowHidden ? [] : state.messageLayers.filter { $0.isVisible && $0.canvasBounds == nil }.map(\.text)
                 if !unpositioned.isEmpty {
@@ -5540,10 +5778,19 @@ struct PlayerWindow: View {
                     .allowsHitTesting(false)
             }
         }
-        .focusedSceneValue(\.playerMenu, playerMenuContext)
-        .sheet(item: $thirdShelf) { shelf in
-            ThirdSlotsView(shelf: shelf) { slot in chooseThirdSlot(slot, shelf: shelf) }
+        .disabled(thirdShelf != nil)
+        .overlay {
+            if let shelf = thirdShelf {
+                ThirdSlotsView(shelf: shelf,
+                    pick: { chooseThirdSlot($0, shelf: shelf) },
+                    page: { switchThirdPage($0, for: shelf) },
+                    sound: { location in
+                        playButtonAudio(location.map { PlayerMenuSound(source: $0, level: state?.buses.system ?? 256) })
+                    },
+                    dismiss: { thirdShelf = nil })
+            }
         }
+        .focusedSceneValue(\.playerMenu, playerMenuContext)
         .sheet(isPresented: $showingDiagnostics) {
             if let state {
                 VStack(alignment: .leading, spacing: 10) {
@@ -5646,6 +5893,13 @@ struct PlayerWindow: View {
     }
 
     private func finishMoviePlayback(_ item: AVPlayerItem) {
+        if item === cutinVideo?.currentItem, ThirdDesktop.bundled,
+           cutinIdentity == ThirdDesktop.storyMovie, state?.cutin != nil {
+            // The story's 30,000 ms track jumps back to its initial draw key.
+            cutinVideo?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            if !cutinPausedForLoad { cutinVideo?.play() }
+            return
+        }
             guard item === video?.currentItem, let movie = state?.movie else { return }
             let seconds = item.duration.seconds
             guard seconds.isFinite, seconds > 0, seconds <= PlayerMovie.maximumDuration else {
@@ -5669,7 +5923,8 @@ struct PlayerWindow: View {
         let hovered = (state.dialogueWindowHidden ? nil : point).flatMap { location in
             state.layers.last {
                 (!state.isSystemLoadFrame || (state.isWaitingForLoadConfirmation
-                    ? state.loadConfirmationButtons[$0.id] != nil : state.systemTaskMenuButtons.contains($0.id))) &&
+                    ? state.loadConfirmationButtons[$0.id] != nil : (state.systemTaskMenuButtons.contains($0.id) ||
+                     ThirdDesktop.bundled && state.stopCallbackButtons[$0.id] != nil))) &&
                     (!$0.isUpperDialogueMenu || upperDialogueMenuVisible(state)) &&
                     ($0.hoverImage != nil || state.buttonSounds[$0.id] != nil) && $0.containsInteractivePoint(location)
             }?.id
@@ -5700,15 +5955,17 @@ struct PlayerWindow: View {
         send(.titlePointer(x: x, y: y))
     }
 
-    private func playButtonAudio(_ source: ScriptLocation?) {
-        guard let source, let session else { return }
+    private func playButtonAudio(_ sound: PlayerMenuSound?) {
+        guard let sound, let session else { return }
+        let source = sound.source
         buttonAudioTask?.cancel()
         buttonAudioTask = Task {
             do {
                 let bytes = try await session.buttonAudio(source)
                 try Task.checkCancellation()
                 let player = try AVAudioPlayer(data: bytes)
-                player.volume = masterGain
+                buttonGain = normalizedVolume(sound.level)
+                player.volume = masterGain * buttonGain
                 let completion = PlayerAudioCompletion { identity, error in
                     guard let current = buttonAudioPlayer, ObjectIdentifier(current) == identity else { return }
                     current.stop()
@@ -5737,9 +5994,26 @@ struct PlayerWindow: View {
               writing ? frame.windowSaveButton != nil : frame.canStartFromTitle || frame.windowLoadButton != nil
         else { return }
         do {
-            thirdShelf = ThirdShelf(writing: writing, slots: try ThirdSlot.inventory(SafeDirectory(folder)),
-                                   identity: frame.playbackIdentity, steps: frame.status.steps)
+            guard let art = session?.thirdMenuArt else { throw ResourceError.rejected("third_menu_art") }
+            let directory = try SafeDirectory(folder)
+            thirdShelf = ThirdShelf(writing: writing, directory: directory, art: art,
+                                    identity: frame.playbackIdentity, steps: frame.status.steps, page: thirdPage,
+                                    slots: try ThirdSlot.inventory(directory, page: thirdPage))
         } catch {
+            issue = "无法读取本机存档目录。"
+        }
+    }
+
+    private func switchThirdPage(_ index: Int, for shelf: ThirdShelf) {
+        guard thirdShelf?.id == shelf.id, index != shelf.page, (0..<ThirdSlot.pages).contains(index) else { return }
+        do {
+            var next = shelf
+            next.page = index
+            next.slots = try ThirdSlot.inventory(shelf.directory, page: index)
+            thirdPage = index
+            thirdShelf = next
+        } catch {
+            thirdShelf = nil
             issue = "无法读取本机存档目录。"
         }
     }
@@ -6074,6 +6348,7 @@ struct PlayerWindow: View {
                         if layer.titleSceneTick != nil, refreshedTitleLayers.contains(layer.id) {
                             return true
                         }
+                        if layer.thirdAngle != nil { return true }
                         if layer.noiseMovieFrameIndex != nil || layer.portraitTransfer != nil || layer.isScreenParticleOverlay {
                             return true
                         }
@@ -6214,6 +6489,7 @@ struct PlayerWindow: View {
         stopCutinVideo()
         cutinMovie?.remove()
         cutinMovie = nil
+        cutinIdentity = nil
         cutinFailure = nil
     }
 
@@ -6251,6 +6527,12 @@ struct PlayerWindow: View {
             if let cutinVideo { pauseCutinForLoad(cutinVideo) }
             return
         }
+        // A cached clip belongs to the embedded member, not to the app.
+        // The opening and the story use different Oggs in separate containers.
+        if cutinIdentity != next.cutinSource?.range.sha256 {
+            clearCutin()
+            cutinIdentity = next.cutinSource?.range.sha256
+        }
         if let cutinFailure {
             if next.cutin != nil { issue = cutinFailure }
             return
@@ -6262,7 +6544,7 @@ struct PlayerWindow: View {
             let player = AVPlayer(playerItem: item)
             let thirdIntro = ThirdDesktop.bundled && next.cutinSource?.range.sha256 == ThirdDesktop.introMovie
             player.isMuted = !thirdIntro || ThirdDesktop.check != nil
-            if thirdIntro { player.volume = masterGain }
+            if thirdIntro { player.volume = masterGain * normalizedVolume(next.buses.movie) }
             cutinVideo = player
             let identity = ObjectIdentifier(item)
             cutinStatus = item.observe(\.status, options: [.initial, .new]) { item, _ in
@@ -6273,8 +6555,15 @@ struct PlayerWindow: View {
                     failCutin(reason)
                 }
             }
+            if ThirdDesktop.bundled, let elapsed = next.cutin?.elapsed, elapsed > 42 {
+                let tick = thirdIntro ? min(elapsed, 8041) : elapsed % 30000
+                player.seek(to: CMTime(value: Int64(tick), timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
             player.play()
             if launch != nil { FileHandle.standardError.write(Data("player_cutin_started=1\n".utf8)) }
+            if ThirdDesktop.check != nil, let key = cutinIdentity {
+                FileHandle.standardError.write(Data("third_clip=\(key) playhead=\(next.cutin?.elapsed ?? 0) muted=\(player.isMuted)\n".utf8))
+            }
         }
         if cutinPausedForLoad {
             cutinVideo?.play()
@@ -6300,7 +6589,7 @@ struct PlayerWindow: View {
                 } onCancel: {
                     conversion.cancel()
                 }
-                guard !Task.isCancelled, let latest = state else {
+                guard !Task.isCancelled, let latest = state, cutinIdentity == source.range.sha256 else {
                     movie.remove()
                     return
                 }
@@ -6382,18 +6671,26 @@ struct PlayerWindow: View {
 
     private func applyMasterVolume() {
         let master = masterGain
-        if ThirdDesktop.bundled { cutinVideo?.volume = master }
-        if let buttonAudioPlayer, buttonAudioPlayer.volume != master {
-            buttonAudioPlayer.volume = master
+        if ThirdDesktop.bundled { cutinVideo?.volume = master * normalizedVolume(busLevels[4] ?? 256) }
+        if let buttonAudioPlayer, buttonAudioPlayer.volume != master * buttonGain {
+            buttonAudioPlayer.volume = master * buttonGain
         }
         if let video {
             let volume = normalizedVolume(state?.movieRequest?.volume ?? 256) * master
             if video.volume != volume { video.volume = volume }
         }
         for (channel, player) in audio {
-            let volume = (audioGains[channel] ?? 1) * master
+            let volume = audibleLevel(audioGains[channel] ?? 1, channel: channel, master: master)
             if player.volume != volume { player.volume = volume }
         }
+    }
+
+    private func categoryLevel(_ channel: UInt64) -> Float {
+        normalizedVolume(busLevels[channelTypes[channel] ?? 0] ?? 256)
+    }
+
+    private func audibleLevel(_ envelope: Float, channel: UInt64, master: Float) -> Float {
+        min(1, max(0, envelope * categoryLevel(channel) * master))
     }
 
     private func normalizedVolume(_ value: Int32) -> Float {
@@ -6493,6 +6790,8 @@ struct PlayerWindow: View {
         audioPlaybackSteps.removeAll()
         audioCompletions.removeAll()
         audioGains.removeAll()
+        channelTypes.removeAll()
+        busLevels.removeAll()
         for fade in soundFades.values { fade.task.cancel() }
         soundFades.removeAll()
     }
@@ -6675,12 +6974,16 @@ struct PlayerWindow: View {
         guard let control = bars.first(where: { $0.callbackName == "@@!bgmvolume" && !$0.locked }),
               control.maximum > 0 else { throw ResourceError.rejected("third_config_slider_missing") }
         let temporary = control.value == 0 ? 1 : control.value - 1
+        let originalMusic = frame.buses.levels[0]
         for value in [temporary, control.value] {
             try await drive(session, input: .scriptBarValueChange(handle: control.handle, value: value))
             guard let current = state, current.isSystemLoadFrame,
                   current.soundmodeBarControls.first(where: { $0.handle == control.handle })?.value == value else {
                 throw ResourceError.rejected("third_config_slider_mismatch")
             }
+            let changed = current.buses.levels[0] ?? -1
+            let record = "third_music_slider=\(value) initial=\(originalMusic ?? -1) script=\(changed) host=\(busLevels[0] ?? -1)\n"
+            FileHandle.standardError.write(Data(record.utf8))
         }
         FileHandle.standardError.write(Data("third_config_slider_restored=1\n".utf8))
         // The original Return button is centered in the lower right. Match
@@ -6877,7 +7180,7 @@ struct PlayerWindow: View {
                     try PlayerMovie.validateDuration(player.duration)
                     player.pan = normalizedPan(next.immediateSoundPans[channel] ?? 0)
                     gain = normalizedVolume(next.soundInitialVolume ?? next.immediateSoundVolumes[channel] ?? 256)
-                    player.volume = gain * masterGain
+                    player.volume = audibleLevel(gain, channel: channel, master: masterGain)
                 }
                 if prepared == nil, let seconds = next.soundSeekSeconds[channel] {
                     seek(player, toSeconds: seconds)
@@ -6926,6 +7229,14 @@ struct PlayerWindow: View {
                 audioPlaybackSteps[channel] = playbackStartStep
                 audioCompletions[channel] = completion
                 audioGains[channel] = gain
+                if ThirdDesktop.check != nil {
+                    let bus = channelTypes[channel] ?? -1
+                    let level = busLevels[bus] ?? -1
+                    let mix = audibleLevel(gain, channel: channel, master: 1)
+                    let duration = Int((player.duration * 1000).rounded())
+                    let log = "third_audio_start=\(source.rangeSHA256) channel=\(channel) steps=\(next.status.steps) bus=\(bus) level=\(level) envelope=\(gain) premute=\(mix) volume=\(player.volume) duration=\(duration) repeats=\(next.soundRepeatCount) playing=\(player.isPlaying)\n"
+                    FileHandle.standardError.write(Data(log.utf8))
+                }
                 if launch?.checkDialogueSaveWrite == true {
                     FileHandle.standardError.write(Data(
                         "player_save_audio_host_started channel=\(ScriptMachine.streamSaveChannelIndex(channel) ?? -1) playing=\(player.isPlaying) audio_key_count=\(audio.count)\n".utf8))
@@ -7003,7 +7314,7 @@ struct PlayerWindow: View {
             show(next)
             if let check = ThirdDesktop.check, !thirdCheckFinishing,
                next.status.phase == .waitingForEvent, let folder = currentReplay?.saveURL {
-                if ["walk", "live", "config"].contains(check), next.canStartFromTitle, !startedFromLaunch {
+                if ["walk", "live", "config", "journey", "reveal"].contains(check), next.canStartFromTitle, !startedFromLaunch {
                     let target = check == "config" ? next.titleButtonLabels.first { $0.value == "设置" }?.key
                         : next.titleStartButton
                     guard let id = target, let index = next.titleButtons[id],
@@ -7016,16 +7327,38 @@ struct PlayerWindow: View {
                     pending = .canvasClick(x: Int32(point.midX), y: Int32(point.midY), titleButton: index)
                     continue
                 }
+                if check == "journey", startedFromLaunch, next.canStartFromTitle {
+                    thirdCheckFinishing = true
+                    ThirdDesktop.finishJourney(count: thirdTestStage, choices: choiceCursor, returned: true)
+                    return
+                }
+                if check == "journey", startedFromLaunch, next.waitingForChoice {
+                    guard ThirdDesktop.journeyChoices.indices.contains(choiceCursor) else {
+                        throw ResourceError.rejected("third_journey_no_input")
+                    }
+                    let item = ThirdDesktop.journeyChoices[choiceCursor]
+                    guard next.choices.contains(item) else { throw ResourceError.rejected("third_journey_choice_unavailable") }
+                    let trace = "third_choice=\(item) index=\(choiceCursor) at=\(thirdTestStage) options=\(next.choices.count)\n"
+                    FileHandle.standardError.write(Data(trace.utf8))
+                    choiceCursor += 1
+                    pending = .choice(item)
+                    continue
+                }
                 if startedFromLaunch, !next.canStartFromTitle, !next.waitingForChoice, !next.messages.isEmpty,
-                   check == "walk" || check == "live" || check == "shelf" {
+                   check == "walk" || check == "live" || check == "shelf" || check == "journey" || check == "reveal" {
                     thirdTestStage += 1
                     let hash = Data(next.messages.joined(separator: "\n").utf8).sha256Hex
                     let history = await session.dialogueHistory()
                     let line = history.last.map { Data($0.text.utf8).sha256Hex } ?? "-"
                     let trace = "third_dialogue=\(thirdTestStage) sha256=\(hash) audio=\(audio.count) history=\(history.count) text=\(line)\n"
                     FileHandle.standardError.write(Data(trace.utf8))
-                    if thirdTestStage < (check == "shelf" ? 2 : 32) {
-                        try await Task.sleep(for: .milliseconds(check == "live" ? 600 : 30))
+                    if check == "journey" && thirdTestStage >= ThirdDesktop.journeyLimit {
+                        thirdCheckFinishing = true
+                        ThirdDesktop.finishJourney(count: thirdTestStage, choices: choiceCursor, returned: false)
+                        return
+                    }
+                    if check == "journey" || thirdTestStage < (check == "shelf" ? 2 : (check == "reveal" ? 3 : 32)) {
+                        try await Task.sleep(for: .milliseconds(check == "live" ? 600 : (check == "journey" ? 12 : 30)))
                         pending = .canvasClick(x: 640, y: 640, titleButton: nil)
                         continue
                     }
@@ -7033,7 +7366,21 @@ struct PlayerWindow: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         if check == "shelf", let current = state {
                             showThirdSlots(writing: true, frame: current)
+                            if let original = thirdShelf {
+                                switchThirdPage(ThirdSlot.pages - 1, for: original)
+                                if let last = thirdShelf, last.slots.last?.id == ThirdSlot.count {
+                                    switchThirdPage(0, for: last)
+                                    if thirdShelf?.slots.first?.id == 1 {
+                                        FileHandle.standardError.write(Data("third_pages=15 slots=120 restored=1\n".utf8))
+                                    }
+                                }
+                            }
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                                guard thirdShelf != nil else {
+                                    FileHandle.standardError.write(Data("third_window_missing=1\n".utf8))
+                                    NSApp.terminate(nil)
+                                    return
+                                }
                                 ThirdDesktop.inspectWindow(check)
                                 thirdShelf = nil
                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { NSApp.terminate(nil) }
@@ -7988,6 +8335,8 @@ struct PlayerWindow: View {
     }
 
     nonisolated private func dialogueFont(_ name: String?, size: CGFloat) -> NSFont {
+        if ThirdDesktop.bundled, name == "黑体" || name == "ＭＳ 明朝" || name == nil,
+           let font = NSFont(name: "HiraMinProN-W3", size: size) { return font }
         if let name, !name.isEmpty {
             if let installed = NSFont(name: name, size: size) { return installed }
             let substitute: String?
@@ -8196,6 +8545,11 @@ struct PlayerWindow: View {
                 guard opacity > 0, let geometry = messageGeometry(layer, background: background, viewport: viewport) else { return }
                 let frame = geometry.frame
                 let text = NSMutableAttributedString()
+                let legacyText = ThirdDesktop.bundled && (layer.priority == 1100 || layer.priority == 1105)
+                let previewText = ThirdDesktop.bundled && state.isSystemLoadFrame &&
+                    layer.x == 356 && (layer.y == 225 || layer.y == 491)
+                let wrapName = legacyText && layer.priority == 1105 && layer.runs.count == 1 &&
+                    !layer.text.isEmpty && !layer.text.hasPrefix("【")
                 for run in layer.runs {
                     if let advance = run.horizontalAdvance {
                         var callbacks = CTRunDelegateCallbacks(version: kCTRunDelegateVersion1,
@@ -8213,7 +8567,8 @@ struct PlayerWindow: View {
                         }
                         continue
                     }
-                    let fontSize = max(1, CGFloat(run.height) * viewport.scale)
+                    let pointSize = previewText ? min(CGFloat(run.height), 20) : CGFloat(run.height)
+                    let fontSize = max(1, pointSize * viewport.scale)
                     let baseFont = dialogueFont(run.fontName, size: fontSize)
                     let widthScale = CGFloat(run.width) / CGFloat(run.height)
                     let color = dialogueColor(run.colorARGB)
@@ -8239,13 +8594,21 @@ struct PlayerWindow: View {
                         ]
                         text.append(NSAttributedString(string: run.text, attributes: attributes))
                     } else {
-                        appendDialogueText(run.text, to: text, baseFont: baseFont, size: fontSize,
+                        let value = wrapName ? "【" + run.text + "】" : run.text
+                        appendDialogueText(value, to: text, baseFont: baseFont, size: fontSize,
                                            widthScale: widthScale, color: color)
                     }
                 }
                 let typesetter = CTFramesetterCreateWithAttributedString(text)
                 let path = CGPath(rect: CGRect(origin: .zero, size: frame.size), transform: nil)
                 let textFrame = CTFramesetterCreateFrame(typesetter, CFRange(), path, nil)
+                let border: CTFrame?
+                if (legacyText || previewText) && text.length > 0 {
+                    let outlines = NSMutableAttributedString(attributedString: text)
+                    outlines.addAttributes([.strokeColor: NSColor.black, .strokeWidth: 9.0],
+                                           range: NSRange(location: 0, length: outlines.length))
+                    border = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(outlines), CFRange(), path, nil)
+                } else { border = nil }
                 if background?.messageSurfaceOrigin != nil, text.length > 0,
                    let lines = CTFrameGetLines(textFrame) as? [CTLine], let lastLine = lines.last {
                     var baseline = CGPoint.zero
@@ -8276,10 +8639,12 @@ struct PlayerWindow: View {
                        let surfaceContext = surface.context {
                         surfaceContext.translateBy(x: marginX, y: marginY)
                         surfaceContext.textMatrix = .identity
+                        if let border { CTFrameDraw(border, surfaceContext) }
                         CTFrameDraw(textFrame, surfaceContext)
                         graphics.draw(surface, at: CGPoint(x: -marginX, y: -marginY))
                     } else {
                         graphics.textMatrix = .identity
+                        if let border { CTFrameDraw(border, graphics) }
                         CTFrameDraw(textFrame, graphics)
                     }
                 }
@@ -8304,6 +8669,7 @@ struct PlayerWindow: View {
             }
             for layer in albumViewerLayers where includes(layer.priority, layer.id) {
                 if layer.isUpperDialogueMenu && !showUpperDialogueMenu { continue }
+                if state.textInProgress && layer.isDialogueCursor { continue }
                 if state.dialogueWindowHidden &&
                     (layer.isWindowControl || layer.isDialogueCursor || dialogueIDs.contains(layer.id)) { continue }
                 // Draw the message just above its own background, before later peers.
@@ -8346,9 +8712,32 @@ struct PlayerWindow: View {
                     layerContext.opacity *= 63.0 / 255.0
                 }
                 var frame = viewport.displayRect(bounds)
+                if let degrees = layer.thirdAngle, degrees != 0 {
+                    layerContext.translateBy(x: frame.midX, y: frame.midY)
+                    layerContext.rotate(by: .degrees(degrees))
+                    layerContext.translateBy(x: -frame.midX, y: -frame.midY)
+                }
                 if layer.isDialogueCursor {
                     // Click and Auto use the authored 75% texture scale.
                     frame = frame.insetBy(dx: frame.width / 8, dy: frame.height / 8)
+                }
+                if layer.isDialogueCursor && ThirdDesktop.bundled {
+                    // In V5 the script already computes the pen position.
+                    frame.origin = CGPoint(x: frame.minX - frame.width / 2, y: frame.minY - frame.height / 2)
+                    let t = cursorUptime.truncatingRemainder(dividingBy: 2)
+                    let size = CGFloat(0.5 + 0.5 * min(t, 2 - t)) * 48 * viewport.scale
+                    let rect = CGRect(x: frame.minX + frame.width / 2 - size / 2,
+                                      y: frame.minY + frame.height / 2 - size / 2, width: size, height: size)
+                    for spin in [180.0, 360.0] {
+                        var cursor = layerContext
+                        cursor.translateBy(x: rect.midX, y: rect.midY)
+                        cursor.rotate(by: .degrees(t * spin))
+                        cursor.translateBy(x: -rect.midX, y: -rect.midY)
+                        cursor.blendMode = .plusLighter
+                        if state.dialogueAutoActive { cursor.addFilter(.hueRotation(.degrees(75))) }
+                        cursor.draw(image, in: rect)
+                    }
+                    continue
                 }
                 if layer.isDialogueCursor, let dialogueEnd {
                     frame.origin = CGPoint(x: dialogueEnd.x + 4 * viewport.scale,
@@ -8371,14 +8760,16 @@ struct PlayerWindow: View {
                 }
                 layerContext.draw(image, in: frame)
                 if isHovered, state.titleButtons[layer.id] != nil, let mark = layer.titleHoverMark {
-                    let center = CGPoint(x: frame.minX - 30 * viewport.scale, y: frame.midY)
+                    let cx = ThirdDesktop.bundled ? frame.midX - 85 * viewport.scale : frame.minX - 30 * viewport.scale
+                    let center = CGPoint(x: cx, y: frame.midY)
                     let width = CGFloat(mark.width) * viewport.scale
                     let height = CGFloat(mark.height) * viewport.scale
                     var markerContext = context
                     markerContext.opacity = layerContext.opacity
                     markerContext.translateBy(x: center.x, y: center.y)
-                    let elapsed = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: 3)
-                    markerContext.rotate(by: .degrees(elapsed * 120))
+                    let period = ThirdDesktop.bundled ? 4.0 : 3.0
+                    let elapsed = ProcessInfo.processInfo.systemUptime.truncatingRemainder(dividingBy: period)
+                    markerContext.rotate(by: .degrees(elapsed * 360 / period))
                     markerContext.draw(Image(decorative: mark, scale: 1),
                                        in: CGRect(x: -width / 2, y: -height / 2, width: width, height: height))
                 }
@@ -8455,6 +8846,7 @@ struct PlayerWindow: View {
             exchange(&audioPlaybackSteps, first, second)
             exchange(&audioCompletions, first, second)
             exchange(&audioGains, first, second)
+            exchange(&channelTypes, first, second)
             for control in [SoundControl.volume, .pan] {
                 let from = SoundFade(channel: first, control: control)
                 let to = SoundFade(channel: second, control: control)
@@ -8485,6 +8877,7 @@ struct PlayerWindow: View {
         audioSources.removeValue(forKey: channel)
         audioPlaybackSteps.removeValue(forKey: channel)
         audioGains.removeValue(forKey: channel)
+        channelTypes.removeValue(forKey: channel)
         cancelSoundFades(channel: channel)
     }
 
@@ -8496,6 +8889,8 @@ struct PlayerWindow: View {
         for channel in Set(audio.keys).subtracting(next.activeSoundChannels) {
             removeAudio(channel: channel)
         }
+        channelTypes = next.buses.channels
+        busLevels = next.buses.levels
         for (channel, volume) in next.immediateSoundVolumes where audio[channel] != nil {
             audioGains[channel] = normalizedVolume(volume)
         }
@@ -8529,7 +8924,7 @@ struct PlayerWindow: View {
             switch control {
             case .volume:
                 audioGains[channel] = value
-                player.volume = value * masterGain
+                player.volume = audibleLevel(value, channel: channel, master: masterGain)
             case .pan:
                 player.pan = value
             }
@@ -8614,6 +9009,11 @@ struct PlayerWindow: View {
             applySoundState(next)
         }
         show(next)
+        if ThirdDesktop.check == "reveal", next.canCompleteText, !thirdRevealTapped,
+           thirdTestStage >= 1, let session {
+            thirdRevealTapped = true
+            Task { await session.completeThirdDialogue(step: next.status.steps) }
+        }
         // Only a freshly presented finite wait can be interrupted. The
         // same frame can stay visible as the requested system task starts.
         acceptsTimedWindowControl = !next.isSystemLoadFrame && (next.timedWaitRemaining ?? 0) > 0
@@ -8629,6 +9029,12 @@ struct PlayerWindow: View {
 
     private func show(_ next: PlayerState) {
         state = next
+        if ThirdDesktop.bundled && next.isSystemLoadFrame && next.buses.levels != busLevels {
+            // The system task owns the active sliders. Keep the suspended
+            // story's channel bindings, and refresh only its volume buses.
+            busLevels = next.buses.levels
+            applyMasterVolume()
+        }
         if ThirdDesktop.check != nil && next.status.phase == .stopped {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { NSApp.terminate(nil) }
         }
@@ -8673,6 +9079,13 @@ struct PlayerWindow: View {
                     thirdCheckFinishing = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                         ThirdDesktop.inspectWindow(check)
+                    }
+                }
+                if check == "journey" || check == "story" || check == "config" || check == "walk" {
+                    for layer in next.messageLayers where layer.isVisible && !layer.runs.isEmpty {
+                        guard let r = layer.runs.first else { continue }
+                        let line = "third_text_surface=\(layer.id) z=\(layer.priority ?? 0) origin=\(layer.x),\(layer.y) size=\(r.width),\(r.height) tint=\(r.colorARGB) width=\(r.estimatedTracking) utf16=\(layer.text.utf16.count)\n"
+                        FileHandle.standardError.write(Data(line.utf8))
                     }
                 }
                 let fields = ["third_frame=\(next.status.steps)", "phase=\(next.status.phase.rawValue)",
@@ -8911,7 +9324,7 @@ struct PlayerWindow: View {
         work = Task {
             defer { finishWork(id) }
             let skipAudioForChoiceProbe = launch?.advanceToChoice == true
-            let accelerated = (ThirdDesktop.bundled && ThirdDesktop.check != nil && ThirdDesktop.check != "live") || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
+            let accelerated = (ThirdDesktop.bundled && ThirdDesktop.check != nil && ThirdDesktop.check != "live" && ThirdDesktop.check != "reveal") || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
                 launch?.checkExperimentalSaveAdoption == true || launch?.checkQuickSave == true ||
                 launch?.checkQuickLoadConfirmation != nil || launch?.checkStartupBackupResponse != nil ||
                 launch?.checkTitleQuitResponse != nil || launch?.checkAutosaveRecoveryResponse != nil ||

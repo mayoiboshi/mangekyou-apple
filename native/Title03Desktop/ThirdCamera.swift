@@ -26,13 +26,9 @@ extension ScriptMachine {
         for generator in generators {
             let args = generator.arguments
             guard args.count == 8, (0...2).contains(args[6]) else { return nil }
-            if let value = generator.nativeOutputValues {
-                guard value.count == 3 else { return nil }
-                for i in 0..<3 { pose[3 * Int(args[6]) + i] += value[i] }
-            } else if args[0] != 0 {
-                let age = Int64(generator.currentTime) - Int64(generator.startOffset)
-                guard !generator.active, args[1] >= 0, age >= Int64(generator.nativeDuration) else { return nil }
-            }
+            guard let value = generator.desktopSample(random: storage.nativeTGeneratorRandomTable),
+                  value.count == 3 else { return nil }
+            for i in 0..<3 { pose[3 * Int(args[6]) + i] += value[i] }
         }
         guard pose.allSatisfy({ $0.isFinite && abs($0) <= 16_777_216 }),
               (0.01...64).contains(pose[3]), (0.01...64).contains(pose[4]),
@@ -75,5 +71,108 @@ extension ScriptMachine {
             }
         }
         return (flat, transforms, easing.currentIsKnown ? pose[2] : nil, depths)
+    }
+}
+
+extension ScriptMachine {
+    /// Register visual clocks for the remaining position filters in the
+    /// supplied scripts. Existing V5 generator records always win. Leave
+    /// unknown descriptors unresolved so the primary sampler can flag them.
+    package mutating func desktopStartCameraFilters() {
+        guard nativeCommandProfile == .title03,
+              storage.cameraGeneratorFilterStates.count == storage.cameraGeneratorFilterRequests.count else { return }
+        for i in storage.cameraGeneratorFilterStates.indices where storage.cameraGeneratorFilterStates[i] == nil {
+            let descriptor = storage.cameraGeneratorFilterRequests[i]
+            guard let sampled = ScriptStorage.GeneratorRequest.desktopPosition(descriptor, index: i) else { continue }
+            storage.cameraGeneratorFilterStates[i] = sampled
+            if sampled.arguments.first == 1 { _ = storage.tGeneratorRandomTable() }
+        }
+    }
+
+    package var desktopCameraDiagnostic: String {
+        let items = (Array(storage.cameraGeneratorRequests.values) + storage.cameraGeneratorFilterStates.compactMap { $0 })
+        let missing = storage.cameraGeneratorFilterStates.filter { $0 == nil }.count
+        let codes = items.map { $0.arguments.map(String.init).joined(separator: ",") }.sorted().joined(separator: "|")
+        let pose = storage.cameraEasingState.current.map { String($0) }.joined(separator: ",")
+        return "unknown=\(missing) current=\(pose) generators=\(codes)"
+    }
+}
+
+private extension ScriptStorage.GeneratorRequest {
+    static func desktopPosition(_ descriptor: String, index: Int) -> Self? {
+        guard descriptor.utf8.count < 512 else { return nil }
+        var fields: [String: String] = [:]
+        let known: Set<String> = ["mode", "cycle", "fade", "time", "infinity", "target", "delay", "x", "y", "z"]
+        for item in descriptor.lowercased().split(separator: ",", omittingEmptySubsequences: false) {
+            let pair = item.split(separator: ":", omittingEmptySubsequences: false)
+            guard pair.count == 2, known.contains(String(pair[0])),
+                  fields.updateValue(String(pair[1]), forKey: String(pair[0])) == nil else { return nil }
+        }
+        let modes: [String: Int32] = ["sin": 7, "abssin": 8, "random": 1]
+        let fades: [String: Int32] = ["none": 0, "in": 1, "out": 2, "inout": 3]
+        guard fields["target"] == "position", fields["infinity"] == "false",
+              let mode = modes[fields["mode"] ?? ""], let fade = fades[fields["fade"] ?? ""],
+              let cycle = Int32(fields["cycle"] ?? "100"), cycle > 0,
+              let time = Int32(fields["time"] ?? ""), time > 0,
+              let delay = Int32(fields["delay"] ?? "0"), delay >= 0,
+              let x = Int32(fields["x"] ?? "0"), let y = Int32(fields["y"] ?? "0"),
+              let z = Int32(fields["z"] ?? "0") else { return nil }
+        return Self(index: Int32(index), arguments: [mode, time, cycle, x, y, z, 0, fade],
+                    active: false, currentTime: 0, startOffset: delay)
+    }
+
+    // The script names the sine and absolute-sine forms explicitly. Use
+    // the series' 1024-sample host waveform and V5 unit conversion. Exact
+    // interpolation between Windows frames still needs a paired recording.
+    func desktopSample(random: [UInt32]?) -> [Float]? {
+        let a = arguments
+        guard a.count == 8 else { return nil }
+        if let nativeOutputValues { return nativeOutputValues }
+        let zero: [Float] = [0, 0, 0]
+        let elapsed = Int64(currentTime) - Int64(startOffset)
+        if a[0] == 0 || elapsed < 0 || a[3...5].allSatisfy({ $0 == 0 }) { return zero }
+        let length = Int64(nativeDuration)
+        if !active && a[1] >= 0 && elapsed >= length { return zero }
+        guard a[2] > 0 else { return nil }
+        let t = Float(Double(min(elapsed, length)) / Double(length))
+        let gain: Float
+        if elapsed >= length { gain = 1 }
+        else {
+            switch a[7] {
+            case 0: gain = 1
+            case 1: gain = t
+            case 2: gain = 1 - t
+            case 3: gain = 2 * min(t, 1 - t)
+            default: return nil
+            }
+        }
+        let amplitude = nativeScaledValues.map { $0 * gain }
+        if gain == 0 { return zero }
+        let cycle = Int64(a[2])
+        if a[0] == 1, let random, random.count == 1024 {
+            let offsets: [Int64] = [0, 0x159, 0x238]
+            return amplitude.enumerated().map { axis, size in
+                let index = Int((elapsed / cycle + offsets[axis] + 0x111) & 1023)
+                let fraction = Double(random[index] & 0x00ff_ffff) / 16_777_216
+                return Float((2 * fraction - 1) * Double(size))
+            }
+        }
+        let phase = Float(Double(elapsed % cycle) / Double(cycle))
+        let wave: Float
+        switch a[0] {
+        case 3: wave = phase < 0.5 ? 1 : -1
+        case 4: wave = phase < 0.5 ? 1 : 0
+        case 5, 6:
+            let p = phase > 0.75 ? phase - 0.75 : phase + 0.25
+            let value = p < 0.5 ? 4 * p - 1 : 3 - 4 * p
+            wave = a[0] == 5 ? value : abs(value)
+        case 7, 8:
+            let angle = Float(Double(phase) * 2 * 3.14159265)
+            let idx = Int(Double(angle) * 512 * 0.3183098865475128) & 1023
+            let value = Float(sin(Double(idx) * (2 * 3.14159265 / 1024)))
+            wave = a[0] == 7 ? value : abs(value)
+        default: return nil
+        }
+        return amplitude.map { $0 * wave }
     }
 }

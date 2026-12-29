@@ -47,17 +47,24 @@ struct PlayerMovie: Sendable {
             resource.sourceSHA256 == "ba920c98e296e8f0d48ecd59141f81edc61f4eadad0509e69d63149d7e5fcb58"
         let inputOptions = preservesEndingTiming ? ["-copyts"] : []
         let audioFilter = preservesEndingTiming ? "asetpts=N/SR/TB" : "aresample=async=1"
-        let audio = includeAudio ? ["-af", audioFilter, "-c:a", "aac"] : []
-        let videoTiming = preservesEndingTiming ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
+        // Keep the original sample clock through QuickTime. AAC would
+        // introduce a second lossy pass for the supplied Vorbis/Opus tracks.
+        let third = ThirdDesktop.bundled
+        let audio = includeAudio ? ["-af", audioFilter, "-c:a", third ? "alac" : "aac"] : []
+        let videoTiming = (third || preservesEndingTiming)
+            ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
         let output = ["-pix_fmt", "yuv420p"] + videoTiming + audio
+        let filename = third ? "movie.mov" : "movie.mp4"
+        let hardwareOptions = ["-c:v", "h264_videotoolbox"] + (third ? ["-b:v", "7M"] : [])
+        let softwareOptions = ["-c:v", "libx264", "-preset", "veryfast"] + (third ? ["-crf", "15"] : [])
         let movie: Self
         do {
-            movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: "movie.mp4", embeddedRange: embeddedRange,
-                                inputOptions: inputOptions, options: mappings + ["-c:v", "h264_videotoolbox"] + output)
+            movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: filename, embeddedRange: embeddedRange,
+                                inputOptions: inputOptions, options: mappings + hardwareOptions + output)
         } catch let hardware as ConversionExit {
             do {
-                movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: "movie.mp4", embeddedRange: embeddedRange,
-                                    inputOptions: inputOptions, options: mappings + ["-c:v", "libx264", "-preset", "veryfast"] + output)
+                movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: filename, embeddedRange: embeddedRange,
+                                    inputOptions: inputOptions, options: mappings + softwareOptions + output)
             } catch let software as ConversionExit {
                 throw ResourceError.rejected("player_video_conversion_failed: hardware \(hardware.status), software \(software.status)")
             }
@@ -203,6 +210,24 @@ struct PlayerMovie: Sendable {
                 }
             } catch ResourceError.system(_, let code) where code == ENOENT {
                 throw ResourceError.rejected("player_media_output_missing")
+            }
+            if ThirdDesktop.check == "live",
+               let folder = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_METRICS"],
+               filename == "movie.mov" || filename == "sound.m4a" {
+                // The verifier creates this private, temporary directory
+                // inside the test profile and removes it after comparison.
+                let destination = URL(fileURLWithPath: folder, isDirectory: true)
+                let parent = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                guard destination.deletingLastPathComponent().path == parent.path,
+                      destination.resolvingSymlinksInPath().path == destination.path,
+                      destination.lastPathComponent.hasPrefix("av-check-") else {
+                    throw ResourceError.rejected("third_metrics_directory")
+                }
+                let name = (embeddedRange?.sha256 ?? source.rangeSHA256) + "." + movie.url.pathExtension
+                let target = destination.appendingPathComponent(name)
+                if !FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.copyItem(at: movie.url, to: target)
+                }
             }
             return movie
         } catch {

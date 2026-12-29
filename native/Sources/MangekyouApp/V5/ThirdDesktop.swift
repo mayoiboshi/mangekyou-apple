@@ -25,6 +25,18 @@ enum ThirdDesktop {
     static let executable = "美少女万華鏡３.exe"
     static let bundled = Bundle.main.object(forInfoDictionaryKey: "MangekyouThirdPlayer") as? Bool == true
     static let check = bundled ? ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_CHECK"] : nil
+    static let journeyLimit: Int = {
+        guard check == "journey", let input = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_LINES"],
+              let limit = Int(input), (1...16000).contains(limit) else { return 0 }
+        return limit
+    }()
+    static let journeyChoices: [Int32] = {
+        guard check == "journey", let input = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_CHOICES"],
+              input.count <= 32, input.allSatisfy({ "01".contains($0) }) else { return [] }
+        return input.compactMap { Int32(String($0)) }
+    }()
+    static let logoX = 337
+    static let logoY = 159
     static let manifestSHA = "21213a0bda947212d340201353db328330df623957ca22461cd9d529df3c4b2e"
     static let configSHA = "aa3afec4bb5c8624065ac597231feeb6d21513de918e3b4d5854d309ccb16c04"
     static let exeSHA = "b79bc6069d2021c1fcfbcf649bd0b4cc9bbbfafae6ba13af9b7e057f0f6d1f37"
@@ -38,7 +50,7 @@ enum ThirdDesktop {
     static func inspectWindow(_ stage: String) {
         let main = NSApp.windows.first { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 && $0.sheetParent == nil }
         guard bundled, check == stage,
-              let window = stage == "shelf" ? main?.attachedSheet : main,
+              let window = main,
               let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
             FileHandle.standardError.write(Data("third_window_missing=1\n".utf8))
             NSApp.terminate(nil)
@@ -76,7 +88,12 @@ enum ThirdDesktop {
         switch check {
         case nil: break
         case "quit": args.append("--check-title-quit=yes")
-        case "story", "save", "walk", "live", "shelf": args.append("--advance-to-dialogue")
+        case "story", "save", "walk", "live", "shelf", "reveal": args.append("--advance-to-dialogue")
+        case "journey":
+            guard journeyLimit > 0, !journeyChoices.isEmpty else {
+                throw ResourceError.rejected("third_journey_parameters")
+            }
+            args.append("--advance-to-dialogue")
         case "restore": break
         case "title", "config": break
         default: throw ResourceError.rejected("third_unknown_check")
@@ -85,7 +102,7 @@ enum ThirdDesktop {
     }
 
     // The first logo is a centered, zero-canvas child whose parent has a
-    // zero translation in the static recipe. Give the GUI its own safe inset.
+    // zero translation in the static recipe. Align to Manual/html/02.jpg.
     // This is a host placement choice. The engine always sees the original.
     static func titleDisplayRecipe(_ data: Data) throws -> ScriptImageRecipe {
         let id = mainTitle
@@ -102,8 +119,8 @@ enum ThirdDesktop {
                           (key["texture_numbers"] as? [Int])?.first == 2, key["type"] as? Int == 4,
                           let fields = key["transform_fields"] as? NSMutableDictionary,
                           fields["0x84"] as? Int == 0, fields["0x88"] as? Int == 0 else { continue }
-                    fields["0x84"] = 324
-                    fields["0x88"] = 154
+                    fields["0x84"] = logoX
+                    fields["0x88"] = logoY
                     count += 1
                 }
             }
@@ -135,5 +152,15 @@ enum ThirdDesktop {
             result[name] = contents
         }
         return result
+    }
+}
+
+extension ThirdDesktop {
+    @MainActor
+    static func finishJourney(count: Int, choices: Int, returned: Bool) {
+        let shown = NSApp.windows.contains { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }
+        let line = "third_journey=\(count) choices=\(choices) returned=\(returned) visible=\(shown)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
     }
 }
