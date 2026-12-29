@@ -149,6 +149,10 @@ public indirect enum ScriptExpression: Sendable {
                 let equal = asciiLower(left).utf8.elementsEqual(asciiLower(right).utf8)
                 return .integer((op == "==" ? equal : !equal) ? 1 : 0)
             }
+            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv {
+                let rightInt = Self.integerTextCache(right) ?? 0
+                return .integer((op == "==" ? left == rightInt : left != rightInt) ? 1 : 0)
+            }
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
             }
@@ -251,7 +255,7 @@ private struct ExpressionParser {
         else if token.kind == 0 {
             if token.text.first?.isNumber == true || token.text.first == "$" { left = .literal(token.text) }
             else {
-                guard token.text.range(of: #"^#?[\p{L}_][\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
+                guard token.text.range(of: #"^(?:##?[\p{L}\p{N}_]|[\p{L}_])[\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
                 else { throw ResourceError.rejected("object_or_non_scalar_identifier") }
                 left = .name(token.text)
             }

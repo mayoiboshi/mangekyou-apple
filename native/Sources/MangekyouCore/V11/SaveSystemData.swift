@@ -116,6 +116,9 @@ package struct SaveSystemData {
         case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
             return binary.subdata(in: 2_969_840..<(2_969_840 + 40)) +
                 binary.subdata(in: 964_227..<(964_227 + 4))
+        case "ebf4d5b0b5d0ec55058007bf865657ded915680a5df39984411253cac7615719":
+            return binary.subdata(in: 0x12ad74..<(0x12ad74 + 32)) + Data(repeating: 0, count: 8) +
+                Data([0x28, 0x04, 0x00, 0x00])
         default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }

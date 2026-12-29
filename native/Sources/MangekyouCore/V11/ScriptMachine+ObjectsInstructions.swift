@@ -129,9 +129,8 @@ extension ScriptMachine {
         }
         if !record.fields.isEmpty {
             try record.arity(1)
-            guard scope.count == 1,
-                  let handle = scope.first,
-                  step.storage.images[handle] != nil || step.storage.buttons.contains(handle),
+            guard !scope.isEmpty,
+                  scope.allSatisfy({ step.storage.images[$0] != nil || step.storage.messages[$0] != nil || step.storage.buttons.contains($0) }),
                   try record.field(0) == "1" else {
                 throw ResourceError.rejected("visual_disable_operand_outside_profile")
             }
@@ -162,6 +161,10 @@ extension ScriptMachine {
                 image.savedDrawGate = nil
                 step.storage.images[handle] = image
                 step.action = "image_disable_candidate"
+            } else if var movie = step.storage.movies[handle] {
+                movie.enabled = false
+                step.storage.movies[handle] = movie
+                step.action = "theora_disable_candidate"
             } else {
                 throw ResourceError.rejected("drawable_disable_requires_scope")
             }
@@ -290,16 +293,30 @@ extension ScriptMachine {
                 guard (3...4).contains(record.fields.count) else {
                     throw ResourceError.rejected("dialogue_log_append_arity")
                 }
-                let values = try record.fields.indices.map { try step.callLabel($0) }
-                let strings = values + (values.count == 3 ? [""] : [])
-                let bytes = values.reduce(0) { $0 + $1.utf8.count }
+                let baseValues = try (0..<3).map { try step.callLabel($0) }
+                var extra = ""
+                var integers = Array(repeating: Int32(0), count: 4)
+                if record.fields.count == 4 {
+                    switch try record.readOperand(3, in: step.storage, rejectingMutation: "mutating_dialogue_log_operand") {
+                    case .string(let text):
+                        guard text.utf8.count <= 4096 else {
+                            throw ResourceError.rejected("dynamic_label_requires_bounded_string")
+                        }
+                        extra = text
+                    case .integer(let flag):
+                        integers[0] = flag
+                    case .object:
+                        throw ResourceError.rejected("dialogue_log_operand_outside_profile")
+                    }
+                }
+                let bytes = baseValues.reduce(0) { $0 + $1.utf8.count } + extra.utf8.count
                 guard step.storage.dialogueLogEntries.count < 20_000,
                       step.storage.dialogueLogBytes + bytes <= 16 * 1024 * 1024 else {
                     throw ResourceError.rejected("dialogue_log_budget")
                 }
                 step.storage.dialogueLogEntries.append(.init(location: record.location,
-                    speaker: strings[0], text: strings[1], voice: strings[2], extra: strings[3],
-                    integerFields: Array(repeating: 0, count: 4)))
+                    speaker: baseValues[0], text: baseValues[1], voice: baseValues[2], extra: extra,
+                    integerFields: integers))
                 step.storage.dialogueLogBytes += bytes
                 step.action = "dialogue_log_append_candidate"
             }
@@ -408,9 +425,13 @@ extension ScriptMachine {
             return
         }
         if command == "i", let handle = entryScope.first,
-           entryScope.count == 1, step.storage.movies[handle] != nil {
+           entryScope.count == 1, let existing = step.storage.movies[handle] {
             try record.arity(0)
-            step.storage.movies[handle] = ScriptStorage.MovieObject(initialized: true)
+            var reset = ScriptStorage.MovieObject(initialized: true)
+            reset.placement = existing.placement
+            reset.volumeTarget = existing.volumeTarget
+            reset.textureFilter = existing.textureFilter
+            step.storage.movies[handle] = reset
             step.action = "theora_reset_candidate"
             return
         }
@@ -461,6 +482,15 @@ extension ScriptMachine {
         let second = try step.callLabel(1)
         guard first.utf8.count <= 8192, second.utf8.count <= 8192 else {
             throw ResourceError.rejected("regex_match_input_size_limit")
+        }
+        if first == "m/＋$/k" {
+            let matched = second.hasSuffix("＋")
+            step.storage.clearResultBindings()
+            try step.storage.resultInteger(matched ? 1 : 0)
+            let results: [ScriptValue] = [ScriptValue.string(matched ? "＋" : "")] + Array(repeating: .string(""), count: 15)
+            try step.storage.setConfigResultArray(results, string: true)
+            step.action = "continue_suffix_regex_match_candidate"
+            return
         }
         let supportedDigitPatterns: Set<String> = ["[0-9]+", "/[0-9]+/"]
         let firstIsPattern = supportedDigitPatterns.contains(first)

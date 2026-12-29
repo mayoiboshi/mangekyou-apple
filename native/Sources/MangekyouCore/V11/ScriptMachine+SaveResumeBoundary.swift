@@ -236,6 +236,8 @@ extension ScriptMachine {
         var stagedGlobalImageIdentityArrayCount: Int? = nil
         var stagedGlobalMessageIdentityArrayCount: Int? = nil
         var globalMessageIdentityIssue: String? = nil
+        var stagedGlobalTheoraArrayCount: Int? = nil
+        var globalTheoraIdentityIssue: String? = nil
         var stagedGlobalInactiveTimerArrayCount: Int? = nil
         var stagedGlobalActiveCallbackTimerArrayCount: Int? = nil
         var globalTimerIdentityIssue: String? = nil

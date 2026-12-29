@@ -7,7 +7,9 @@ extension ScriptImageRecipe {
     /// The return value reports pixel coverage. A clipped draw is still a valid render operation.
     @discardableResult
     package func drawScopedTexturePreview(_ entries: [(texture: MotionKey, states: [MotionKey])],
-                                          container: Data, boundTextures: [Int32: Data], origin: SIMD2<Int>,
+                                          container: Data, boundTextures: [Int32: Data],
+                                          clearedTextureSlots: Set<Int32> = [],
+                                          origin: SIMD2<Int>,
                                           hostScale: SIMD2<Double>, anchorOverride: SIMD2<Double>?,
                                           layerOpacity: UInt8, sampling2CandidateSlot: Int32? = nil,
                                           allowTinyAnchorCandidate: Bool = false,
@@ -30,7 +32,8 @@ extension ScriptImageRecipe {
         var covered = false
         for entry in ordered {
             let drew = try drawFullTexturePreview(entry.texture, container: container,
-                boundTextures: boundTextures, origin: origin, hostScale: hostScale,
+                boundTextures: boundTextures, clearedTextureSlots: clearedTextureSlots,
+                origin: origin, hostScale: hostScale,
                 anchorOverride: anchorOverride, layerOpacity: layerOpacity, states: entry.states,
                 sampling2CandidateSlot: sampling2CandidateSlot, allowTinyAnchorCandidate: allowTinyAnchorCandidate,
                 fractionalHostOrigin: fractionalHostOrigin,
@@ -45,6 +48,7 @@ extension ScriptImageRecipe {
     @discardableResult
     package func drawFullTexturePreview(_ key: MotionKey, container data: Data,
                                         boundTextures: [Int32: Data] = [:],
+                                        clearedTextureSlots: Set<Int32> = [],
                                         origin: SIMD2<Int>, hostScale: SIMD2<Double> = SIMD2(1, 1),
                                         anchorOverride: SIMD2<Double>? = nil,
                                         layerOpacity: UInt8 = 255,
@@ -73,7 +77,7 @@ extension ScriptImageRecipe {
             throw ResourceError.rejected("texture_preview_recipe_missing_raster_modes")
         }
         guard let modes = composedRasterModes(texture: key, states: states),
-              (modes.blend == 1 || modes.blend == 4) else {
+              (modes.blend == 1 || modes.blend == 4 || modes.blend == 9) else {
             throw ResourceError.rejected("unsupported_texture_preview_raster_modes")
         }
         let sampling = projectionSampling ?? inheritedSampling.flatMap { $0 == 0 ? nil : $0 } ?? modes.sampling
@@ -100,15 +104,17 @@ extension ScriptImageRecipe {
         guard let keyOpacity = composedOpacity(texture: key, states: states) else {
             throw ResourceError.rejected("unsupported_texture_preview_opacity")
         }
-        guard modes.blend != 4 || (keyOpacity == 255 && layerOpacity == 255) else {
-            throw ResourceError.rejected("screen_texture_preview_opacity_unsupported")
-        }
         let payload: Data
         var textureDigest: String?
         var decodedRaster: ResourceImage?
+        if let slot = key.texture_numbers?.first, clearedTextureSlots.contains(slot) {
+            return false
+        }
         if let slot = key.texture_numbers?.first, let bound = boundTextures[slot] {
             payload = bound
-            decodedRaster = try ResourceImage.decode(payload)
+            decodedRaster = ((modes.blend == 9 || key.type4_color_inputs != nil) &&
+                             InventoryScanner.signature(payload) == "PNG")
+                ? nil : try ResourceImage.decode(payload)
         } else {
             guard let slot = key.texture_numbers?.first,
                   let member = texturesByContainer[ImageMemberRecipe.digest(data)]?[Int(slot)],
@@ -183,7 +189,7 @@ extension ScriptImageRecipe {
             // The selected 0x5342c8 branch uses a direct scan when the
             // quantized source and target spans match. Keep this candidate
             // limited to unscaled, zero-origin source rectangles.
-            guard projection.isIdentity, projectionSampling == nil, modes.blend == 4, states.isEmpty, decodedRaster == nil,
+            guard projection.isIdentity, projectionSampling == nil, modes.blend == 4, keyOpacity == 255, layerOpacity == 255, states.isEmpty, decodedRaster == nil,
                   area[0] == 0, area[1] == 0, area[2] > 0, area[3] > 0,
                   area[2] <= Float(size.width), area[3] <= Float(size.height),
                   hostScale == SIMD2(1, 1), anchorOverride == nil,
@@ -338,6 +344,28 @@ extension ScriptImageRecipe {
         let xEnd = min(rasterWidth, width - left)
         let yEnd = min(rasterHeight, canvas.count - top)
         guard xStart < xEnd, yStart < yEnd else { return false }
+        if !inherited, let colors = key.type4_color_inputs, colors.count == 2,
+           colors[0] != 0 || colors[1] != 0xffffff {
+            guard fullArea, decodedRaster == nil, sampling == 0, modes.blend == 1, states.isEmpty,
+                  hostScale == SIMD2(1, 1), Int(size.width) == rasterWidth, Int(size.height) == rasterHeight else {
+                throw ResourceError.rejected("type4_color_raster_geometry_unsupported")
+            }
+            let tint = TwoTexturePixel.scannerColors(additiveRGB: colors[0], multiplierRGB: colors[1],
+                                                    multiplierAlpha: UInt8(opacity))
+            var coveredTinted = false
+            for y in yStart..<yEnd {
+                let row = pixels[y]
+                for x in xStart..<xEnd {
+                    let pixel = row[x]
+                    guard (Int(pixel.w) * Int(tint.multiplier.w)) >> 7 != 0 else { continue }
+                    canvas[top + y][left + x] = TwoTexturePixel.blendOntoTarget(
+                        source: SIMD4<Int16>(truncatingIfNeeded: pixel), target: canvas[top + y][left + x],
+                        multiplier: tint.multiplier, additive: tint.additive)
+                    coveredTinted = true
+                }
+            }
+            return coveredTinted
+        }
         if let decodedRaster {
             return try decodedRaster.drawRasterPreview(origin: SIMD2(left, top), opacity: UInt8(opacity),
                 size: SIMD2(rasterWidth, rasterHeight), flipX: hostScale.x < 0, flipY: hostScale.y < 0,
@@ -357,7 +385,11 @@ extension ScriptImageRecipe {
                 coveredPixels = true
                 if modes.blend == 4 {
                     canvas[top + y][left + x] = TwoTexturePixel.screenOntoTarget(
-                        source: source, target: canvas[top + y][left + x])
+                        source: SIMD4(source.x, source.y, source.z, UInt8(alpha)),
+                        target: canvas[top + y][left + x])
+                } else if modes.blend == 9 {
+                    canvas[top + y][left + x] = TwoTexturePixel.additiveOntoTarget(
+                        source: source, alpha: alpha, target: canvas[top + y][left + x])
                 } else {
                     canvas[top + y][left + x] = TwoTexturePixel.blendOntoTarget(
                         source: SIMD4(Int16(source.x), Int16(source.y), Int16(source.z), Int16(alpha)),

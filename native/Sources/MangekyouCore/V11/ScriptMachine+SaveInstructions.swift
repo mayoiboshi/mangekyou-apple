@@ -174,7 +174,7 @@ extension ScriptMachine {
             return
         }
         try record.arity(command == "s" ? 2 : 1)
-        if command == "?g", entryScope == [ScriptStorage.dialogueLogHandle] {
+        if (command == "?g" || command == "?o"), entryScope == [ScriptStorage.dialogueLogHandle] {
             let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_dialogue_log_index")
             guard let index = value.integer else {
                 throw ResourceError.rejected("dialogue_log_query_requires_integer")

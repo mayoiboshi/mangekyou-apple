@@ -253,6 +253,7 @@ extension ScriptMachine {
         image.layerClockRemainder = 0
         image.boundImages.removeAll()
         image.boundImageNames.removeAll()
+        image.clearedBoundImages.removeAll()
         image.extendedDefaultsPrepared = false
         image.extendedScalarValues.removeAll()
         image.hasExtendedContainerMetadata = false
@@ -271,6 +272,7 @@ extension ScriptMachine {
             maximumSteps: 15_000, maximumFrames: maximumFrames, repository: taskRepository,
             configuration: storage.configuration, imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
             imageExtendedValues: imageExtendedValues, imageMotionNames: imageMotionNames,
+            imageMemoLines: imageMemoLines,
             imageLayerFlags: imageLayerFlags,
             imageLayerClockAdvance: imageLayerClockAdvance,
             saveTextureJPEGEncoder: saveTextureJPEGEncoder,
@@ -321,6 +323,8 @@ extension ScriptMachine {
         task.researchVideoSaveProfiles = researchVideoSaveProfiles
         task.saveSources = saveSources
         task.retainExperimentalSaveCandidate = retainExperimentalSaveCandidate
+        task.allowResearchSkipFrameCandidate = allowResearchSkipFrameCandidate
+        task.allowResearchSkipTimeCandidate = allowResearchSkipTimeCandidate
         let taskID = UUID()
         task.systemLoadTaskID = taskID
         systemLoadRollback = (taskID, storage.system, storage.systemInputMask, storage.systemOutputMask, storage.systemPlayMode, storage.systemNameSlots)

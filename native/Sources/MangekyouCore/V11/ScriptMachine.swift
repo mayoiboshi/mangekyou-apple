@@ -66,7 +66,9 @@ public struct ScriptMachine: Sendable {
     package var researchCameraRequestSamplesOmitted: Int { storage.researchCameraRequestSamplesOmitted }
     package internal(set) var researchSkipFrameSamples = 0
     package internal(set) var researchPlacementConflict: ResearchPlacementConflict?
-    package var allowResearchSkipTimeCandidate = false
+    // Title 01 EXE 0x52cbe4..0x52cc14 + 0x52a035..0x52a045: \skip accumulates into engine+0x88
+    // and adds to elapsed frame ticks before clearing.
+    package var allowResearchSkipTimeCandidate = true
     var usesLiveDialogueSkipClock = false
     package internal(set) var researchZeroClockUncertainLocation: ScriptLocation?
     package internal(set) var researchZeroClockUncertainStep: Int?
@@ -425,6 +427,7 @@ public struct ScriptMachine: Sendable {
     }
 
     let imageMotionNames: (@Sendable (ScriptLocation) -> [String]?)?
+    let imageMemoLines: (@Sendable (ScriptLocation) -> [String]?)?
     let imageExtendedValues: (@Sendable (ScriptLocation) -> [Int: Int32]?)?
     let imageLayerFlags: (@Sendable (ScriptLocation, Int32) -> [UInt8]?)?
     let imageLayerClockAdvance: (@Sendable (ScriptLocation, Int32, [Int32], [Int32], Float)
@@ -444,6 +447,7 @@ public struct ScriptMachine: Sendable {
                 imageMemberLookup: (@Sendable (ScriptLocation, String) throws -> (offset: Int, length: Int, sha256: String)?)? = nil,
                 imageExtendedValues: (@Sendable (ScriptLocation) -> [Int: Int32]?)? = nil,
                 imageMotionNames: (@Sendable (ScriptLocation) -> [String]?)? = nil,
+                imageMemoLines: (@Sendable (ScriptLocation) -> [String]?)? = nil,
                 imageLayerFlags: (@Sendable (ScriptLocation, Int32) -> [UInt8]?)? = nil,
                 imageLayerClockAdvance: (@Sendable (ScriptLocation, Int32, [Int32], [Int32], Float)
                     -> (times: [Int32], auxiliary: [Int32])?)? = nil,
@@ -457,6 +461,7 @@ public struct ScriptMachine: Sendable {
         self.imageMemberLookup = imageMemberLookup
         self.imageExtendedValues = imageExtendedValues
         self.imageMotionNames = imageMotionNames
+        self.imageMemoLines = imageMemoLines
         self.imageLayerFlags = imageLayerFlags
         self.imageLayerClockAdvance = imageLayerClockAdvance
         self.saveTextureJPEGEncoder = saveTextureJPEGEncoder

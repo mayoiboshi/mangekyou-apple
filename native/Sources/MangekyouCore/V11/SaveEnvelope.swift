@@ -220,6 +220,8 @@ public struct SaveEnvelope: Encodable {
         case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
             offset = 2_843_472
             version = 11
+        case "ebf4d5b0b5d0ec55058007bf865657ded915680a5df39984411253cac7615719":
+            return .init(template: binary.subdata(in: 0x105d90..<(0x105d90 + 32)) + Data(repeating: 0, count: 8), version: 10)
         default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }

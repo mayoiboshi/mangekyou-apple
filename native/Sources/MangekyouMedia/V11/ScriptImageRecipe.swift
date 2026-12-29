@@ -131,6 +131,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let blend: Int32?
         let sampling: UInt8?
         let type1_color_inputs: [UInt32]?
+        let type4_color_inputs: [UInt32]?
         let type11_color_inputs: [Int32]?
         public let texture_numbers: [Int32]?
         public let source_areas: [[Int32]]?
@@ -187,7 +188,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         public internal(set) var sampledFirstSourceArea: [Float]?
 
         enum CodingKeys: String, CodingKey {
-            case time, type, offset, texture_numbers, source_areas, transform_fields, blend, sampling, type1_color_inputs, type11_color_inputs, dual_texture_raw_inputs
+            case time, type, offset, texture_numbers, source_areas, transform_fields, blend, sampling, type1_color_inputs, type4_color_inputs, type11_color_inputs, dual_texture_raw_inputs
             case literal_opacity_input, opacity_mode_input, source_area_mode_input, source_area_interpolation_flag
             case source_area_strength_input
             case anchor_ratio_inputs, position_mode_input, position_strength_input
@@ -632,6 +633,11 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         entriesByContainer[container.sourceSHA256]?.first { $0.motion_name_candidates != nil }?.motion_name_candidates
     }
 
+    public func memoLines(_ container: ScriptLocation) -> [String]? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        return entriesByContainer[container.sourceSHA256]?.first { $0.memo_lines != nil }?.memo_lines
+    }
+
     public func motionLayerFlags(_ container: ScriptLocation, selectedMember: Int32) -> [UInt8]? {
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
               let values = entriesByContainer[container.sourceSHA256]?.first(where: {
@@ -691,22 +697,28 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                 continue
             }
             // The native control-1 branch uses a literal target index when the
-            // remaining control operands are zero, then carries excess time once.
+            // remaining control operands are zero; Title 01 0x004e64a3 holds
+            // targetTime without carrying excess time when targetIndex == active.
             guard activeControl.count == 4, activeControl[0] == 1,
                   activeControl[2] == 0, activeControl[3] == 0,
                   layer.indices.contains(Int(activeControl[1])) else { return nil }
-            let target = layer[Int(activeControl[1])]
+            let targetIndex = Int(activeControl[1])
+            let target = layer[targetIndex]
             let controlTime = Float(layer[active].time)
             let targetTime = Float(target.time)
+            if targetIndex == active {
+                times[index] = targetTime
+                continue
+            }
             guard targetTime < controlTime,
                   layer[..<active].filter({ Float($0.time) > targetTime }).allSatisfy({
-                      $0.time_control_inputs == [0, 0, 0, 0]
+                      $0.time_control_inputs?.first == 0
                   }) else { return nil }
             let destination = Double(targetTime) + (Double(next) - Double(controlTime))
             guard destination >= 0, destination < Double(controlTime),
                   destination <= Double(exactLimit),
                   layer.filter({ Float($0.time) > targetTime && Double($0.time) <= destination })
-                      .allSatisfy({ $0.time_control_inputs == [0, 0, 0, 0] }) else { return nil }
+                      .allSatisfy({ $0.time_control_inputs?.first == 0 }) else { return nil }
             times[index] = Float(destination)
         }
         return (times.map { Int32(bitPattern: $0.bitPattern) },

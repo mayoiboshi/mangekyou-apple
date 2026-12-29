@@ -7,9 +7,13 @@ extension ScriptMachine {
     }
 
     static func isStartupCleanupSite(_ location: ScriptLocation, line: Int) -> Bool {
-        location.sourceFile == "data0.pack/startup.s" &&
-            location.sourceSHA256 == "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1" &&
-            location.lineNumber == line
+        if location.sourceFile == "data0.pack/startup.s",
+           location.sourceSHA256 == "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1" {
+            return location.lineNumber == line
+        }
+        return location.sourceFile == "data0.pack/startup.s" &&
+            location.sourceSHA256 == "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c" &&
+            location.lineNumber == line + 4
     }
 
     package mutating func beginCleanShutdown() throws {
@@ -74,6 +78,8 @@ extension ScriptMachine {
             return location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
         case ("data7.pack/script/title/main.s", 96):
             return location.sourceSHA256 == "90b4c2a8ab7a4c63c2579ebd779771655d85b7ff5b49f81b8d5813c64f8eaee3"
+        case ("data7.pack/script/title/main.s", 46):
+            return location.sourceSHA256 == "77f0e1395a0a322ba9b79b6e3cc81af2de869d5545b33fe4f0d0155e7d0328d3"
         default:
             return false
         }
@@ -82,7 +88,9 @@ extension ScriptMachine {
     static func isTitleQuitCompletion(_ location: ScriptLocation) -> Bool {
         (location.sourceFile == "data8.pack/script/sequence/onquit.s" ||
          location.sourceFile == "data7.pack/script/sequence/onquit.s") && location.lineNumber == 23 &&
-            location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98"
+            location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98" ||
+        (location.sourceFile == "data7.pack/script/sequence/onquit.s" && location.lineNumber == 14 &&
+            location.sourceSHA256 == "bc0cdbe76f738eb861526ee4ec2f4cc73cccad70ab5279adbf19b31e9b836f9d")
     }
 
     public var isWaitingForStartupBackupConfirmation: Bool {
@@ -289,8 +297,17 @@ extension ScriptMachine {
     }
 
     public func storyChoiceText(_ index: Int32) -> String? {
-        guard isWaitingForStoryChoice,
-              case .object(let list) = try? storage.read("SelectButtonList") else { return nil }
+        guard isWaitingForStoryChoice else { return nil }
+        // The first AVG selection routine forwards ParamStr[0...3] to the
+        // buttons and then waits in this same call frame, without a list.
+        if usesFirstTitleWindow,
+           researchStopCallbackLocation?.sourceSHA256 == "9170e435c104355dc9f5f4f56ea106231bef2c33b07d3a024a7b2cba2cbdce0d" {
+            guard (0..<4).contains(index), visibleStoryChoiceButtons.values.contains(index),
+                  case .string(let value) = try? storage.readIndexed("ParamStr",index), !value.isEmpty
+            else { return nil }
+            return value
+        }
+        guard case .object(let list) = try? storage.read("SelectButtonList") else { return nil }
         return try? storage.lists[list]?.line(at: index)
     }
 
@@ -323,7 +340,7 @@ extension ScriptMachine {
 
     package var researchWindowAutoButton: UInt64? {
         guard researchWindowAutoUnavailableReason == nil,
-              case .object(let handle) = try? storage.readIndexed("SysButton", 2) else { return nil }
+              case .object(let handle) = try? storage.readIndexed("SysButton", windowAutoIndex) else { return nil }
         return handle
     }
 }

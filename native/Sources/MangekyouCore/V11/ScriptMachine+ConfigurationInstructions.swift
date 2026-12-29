@@ -113,7 +113,10 @@ extension ScriptMachine {
         defer { step.repository = activeRepository }
         let name = asciiLower(try step.callLabel())
         if step.storage.voiceActorAliases == nil {
-            let (reference, data) = try activeRepository.readResource("system/voice/voicedata.txt")
+            let hasTxt = (try? activeRepository.catalog.variants(for: "system/voice/voicedata.txt").isEmpty) == false ||
+                (try? activeRepository.catalog.isIndexed("system/voice/voicedata.txt")) == true
+            let (reference, data) = try activeRepository.readResource(
+                hasTxt ? "system/voice/voicedata.txt" : "system/voice/voicedata.dat")
             let source = try ScriptSource(data: data, relativePath: reference.sourceFile)
             var aliases = Array(repeating: [String](), count: 64)
             for line in source.string(0..<source.scalars.count).components(separatedBy: .newlines) {

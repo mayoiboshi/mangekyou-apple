@@ -1,14 +1,20 @@
 import Foundation
 
 extension ScriptMachine {
+    public var titleButtonArrayName: String {
+        (try? storage.readIndexed("Button", 0)) != nil ? "Button" :
+            ((try? storage.readIndexed("Select_Button", 0)) != nil ? "Select_Button" : "Button")
+    }
+
     public var titleButtons: [UInt64: Int32] {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
               stopCallback != nil, stopCallback == (try? program.label("@@!OnStopEvent")),
               pc > 0, asciiLower(program.document.records[pc - 1].location.sourceFile).hasSuffix("/script/title/main.s")
         else { return [:] }
+        let arrayName = titleButtonArrayName
         var buttons: [UInt64: Int32] = [:]
         for index: Int32 in 0...5 {
-            guard case .object(let handle) = try? storage.readIndexed("Button", index),
+            guard case .object(let handle) = try? storage.readIndexed(arrayName, index),
                   storage.enabledButtons.contains(handle), storage.buttonIsKnownUnlocked(handle),
                   storage.buttonScriptTargets[handle] != nil else { continue }
             if buttons[handle] == nil { buttons[handle] = index }
@@ -40,10 +46,18 @@ extension ScriptMachine {
                 candidates[handle, default: []].append(.init(array: array, index: index))
             }
         }
-        // Do not guess which array a callback expects when an object is aliased.
+        // Select_Button is authoritative at the first title's own stop. A
+        // previously clicked button can also be referenced by a script local.
+        if usesFirstTitleWindow, titleButtonArrayName == "Select_Button" {
+            for (handle, index) in titleButtons {
+                let exact = StopCallbackButton(array: "select_button", index: index)
+                if candidates[handle]?.contains(exact) == true { candidates[handle] = [exact] }
+            }
+        }
+        // Do not infer a callback array from an otherwise ambiguous alias.
         return candidates.compactMapValues { matches in
             guard matches.count == 1, let button = matches.first else { return nil }
-            if button.array == "sysbutton", button.index == 3, !allowsDialogueSkipAtCurrentWait { return nil }
+            if button.array == "sysbutton", button.index == windowSkipIndex, !allowsDialogueSkipAtCurrentWait { return nil }
             return button
         }
     }
@@ -62,8 +76,9 @@ extension ScriptMachine {
             for (offset, value) in binding.elements.enumerated() {
                 guard let index = Int32(exactly: offset), case .object(let handle) = value,
                       storage.buttons.contains(handle), storage.enabledButtons.contains(handle),
-                      storage.buttonIsKnownUnlocked(handle),
-                      storage.buttonUserIntegers[handle]?[0] != nil else { continue }
+                      storage.buttonIsKnownUnlocked(handle), !hostManagedWindowButtonHandles.contains(handle),
+                      (storage.buttonUserIntegers[handle]?[0] != nil ||
+                       !(storage.buttonUserStrings[handle]?[0]?.isEmpty ?? true)) else { continue }
                 candidates[handle, default: []].append(.init(array: array, index: index))
             }
         }
@@ -215,8 +230,8 @@ extension ScriptMachine {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
               let stopCallback, stopCallback == (try? program.label("@@!Dialog_YesNoOnStop")),
               pc > 0 else { return false }
-        return asciiLower(program.document.records[pc - 1].location.sourceFile)
-            .hasSuffix("/script/dialog/main.s")
+        let source = asciiLower(program.document.records[pc - 1].location.sourceFile)
+        return source.hasSuffix("/script/dialog/main.s") || source.hasSuffix("/library/dialog/main.s")
     }
 
     static let startupBackupSources: [String: Set<String>] = [

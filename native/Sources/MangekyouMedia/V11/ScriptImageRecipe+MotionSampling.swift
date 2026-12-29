@@ -18,7 +18,7 @@ extension ScriptImageRecipe {
         }
     }
 
-    private static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
+    static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
         switch mode {
         case 1: return fraction
         case 3, 4, 8:
@@ -57,6 +57,7 @@ extension ScriptImageRecipe {
                               selectedMember: Int32, time: Double,
                               savedLayerTimes: [Double]? = nil) -> [MotionKey]? {
         guard time >= 0 else { return nil }
+        let layerFlags = motionLayerFlags(container, selectedMember: selectedMember)
         if let savedLayerTimes, layers.count > 2, layers[2].count == 4, savedLayerTimes.count > 2,
            savedLayerTimes[2] >= Double(layers[2][2].time),
            let clocks = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)], clocks.count > 2,
@@ -67,6 +68,9 @@ extension ScriptImageRecipe {
         }
         return layers.enumerated().compactMap { entry -> MotionKey? in
             let (layerIndex, layer) = entry
+            if let layerFlags, layerFlags.indices.contains(layerIndex), layerFlags[layerIndex] == 0 {
+                return nil
+            }
             let time = savedLayerTimes.map { $0[layerIndex] } ?? time
             let clockLayers = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)]
             let clickClock = clockLayers.flatMap { $0.indices.contains(layerIndex) ? $0[layerIndex] : nil }
@@ -226,6 +230,17 @@ extension ScriptImageRecipe {
                 // 0x50b9e4 followed by 0x50a840 with the default rounding mode.
                 let opacity = Float(start) * (1 - fraction) + Float(end) * fraction
                 key.sampledOpacity = UInt8(clamping: Int(opacity.rounded(.toNearestOrEven)))
+            } else if container.sourceSHA256 == "10841de559b1b3288f24798c4743302a898bfc49eb2aa08806e82715416d244a",
+                      key.offset == 804, key.opacity_mode_input == 4,
+                      let start = key.literal_opacity_input,
+                      let end = layer[index + 1].literal_opacity_input {
+                // Title 01 EXE ablayer18 @804 (0x4f1006 raw+0x3b=50 -> 0.5 -> exp 1.7; 0x4ef8fe/0x4a24e0 mode 4; 0x4a2b84 -> 0x403828 trunc(x+0.5f)).
+                let duration = Int64(layer[index + 1].time) - Int64(key.time)
+                let fraction = Float((sampleTime - Double(key.time)) / Double(duration))
+                if let progress = Self.interpolationProgress(4, fraction: fraction, strength: 50) {
+                    let opacity = Float(start) * (1 - progress) + Float(end) * progress
+                    key.sampledOpacity = UInt8(clamping: Int(opacity.rounded(.toNearestOrAwayFromZero)))
+                }
             }
             if let color = key.nested_color_curve, color.additive <= 0xffffff, color.multiplier <= 0xffffff {
                 if color.mode == 0 || (sampleTime == Double(key.time) && [1, 3, 4].contains(color.mode)) {
@@ -291,6 +306,11 @@ extension ScriptImageRecipe {
                 } else {
                     key.translationUnsupported = true
                 }
+            }
+            if key.type == 4, key.dual_texture_raw_inputs?.layout == "ablayer18",
+               selectedMember == 0, index + 1 < layer.count {
+                Self.sampleFirstTitleRaster(&key, next: layer[index + 1], source: container.sourceSHA256,
+                                            time: sampleTime)
             }
             if let mode = key.source_area_mode_input, let flag = key.source_area_interpolation_flag,
                let source = key.source_areas?.first, source.count == 4,

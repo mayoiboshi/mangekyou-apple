@@ -1,10 +1,10 @@
 import Foundation
 
 extension ScriptMachine {
-    mutating func loadBarResources(_ step: inout ScriptStep) throws {
+    mutating func loadBarResources(_ step: inout ScriptStep, firstConfiguration: Bool = false) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        try record.arity(4)
+        try record.arity(firstConfiguration ? 3 : 4)
         guard entryScope.count == 1,
               let handle = entryScope.first, step.storage.bars[handle] != nil,
               var activeRepository = step.repository, let imageLoader else {
@@ -14,7 +14,14 @@ extension ScriptMachine {
         func barOperand(_ slot: Int) throws -> ScriptValue {
             try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_bar_operand")
         }
-        let values = try (0..<4).map { try barOperand($0) }
+        // The first layout uses l(knob, rail, 0); l2 adds a progress texture.
+        var values = try record.fields.indices.map { try barOperand($0) }
+        if firstConfiguration {
+            guard case .string(let thumb) = values[0], asciiLower(thumb) == "scroll_button.b",
+                  case .string(let rail) = values[1], ["scroll_bar_s.b", "scroll_bar.b"].contains(asciiLower(rail)),
+                  values[2].integer == 0 else { throw ResourceError.rejected("first_configuration_bar_shape") }
+            values.insert(.string(""), at: 2)
+        }
         guard case .string(let first) = values[0],
               case .string(let second) = values[1], !second.isEmpty,
               case .string(let third) = values[2], let mode = values[3].integer,
@@ -82,9 +89,10 @@ extension ScriptMachine {
               case .string(let path) = try operand(1) else {
             throw ResourceError.rejected("button_image_binding_shape")
         }
-        if imageBinding, path.isEmpty {
+        if imageBinding, path.isEmpty || path == "@" {
             step.storage.images[handle]?.boundImages.removeValue(forKey: slot)
             step.storage.images[handle]?.boundImageNames.removeValue(forKey: slot)
+            step.storage.images[handle]?.clearedBoundImages.insert(slot)
             step.action = "image_slot_release_candidate"
             return
         }
@@ -107,6 +115,7 @@ extension ScriptMachine {
             }
             step.storage.images[handle]?.boundImages[slot] = thumbnail
             step.storage.images[handle]?.boundImageNames[slot] = path
+            step.storage.images[handle]?.clearedBoundImages.remove(slot)
             step.resourceLocation = thumbnail
             step.action = "session_save_thumbnail_bind_candidate"
             return
@@ -118,6 +127,7 @@ extension ScriptMachine {
             if imageBinding {
                 step.storage.images[handle]?.boundImages[slot] = member
                 step.storage.images[handle]?.boundImageNames[slot] = path
+                step.storage.images[handle]?.clearedBoundImages.remove(slot)
                 step.action = "image_container_slot_bind_candidate"
             } else {
                 step.storage.buttonImages[handle,default: [:]][slot] = member
@@ -157,8 +167,9 @@ extension ScriptMachine {
                 throw ResourceError.rejected("li_image_decode_failed:\(String(describing: error))")
             }
         } else {
-            guard data.count >= 12, data.prefix(4) == Data("RIFF".utf8),
-                  data[8..<12] == Data("WAVE".utf8) else {
+            let isWave = data.count >= 12 && data.prefix(4) == Data("RIFF".utf8) && data[8..<12] == Data("WAVE".utf8)
+            let isVorbis = (try? ScriptMovieHeader.validateVorbis(data)) != nil
+            guard isWave || isVorbis else {
                 throw ResourceError.rejected("button_sound_requires_wave")
             }
         }
@@ -168,6 +179,7 @@ extension ScriptMachine {
         if imageBinding {
             step.storage.images[handle]?.boundImages[slot] = location
             step.storage.images[handle]?.boundImageNames[slot] = path
+            step.storage.images[handle]?.clearedBoundImages.remove(slot)
             step.action = "image_slot_bind_candidate"
         } else if command == "li" {
             step.storage.buttonImages[handle,default: [:]][slot] = location

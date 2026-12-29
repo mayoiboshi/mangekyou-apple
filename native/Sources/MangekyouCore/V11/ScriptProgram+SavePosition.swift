@@ -105,6 +105,18 @@ extension ScriptProgram {
               }), records[next].location.sourceFile.utf8.elementsEqual(position.sourceFile.utf8) else {
             throw ResourceError.rejected(command == "clk" ? "save_click_wait_successor_unresolved" : "save_timed_wait_successor_unresolved")
         }
+        // A stop at the end of the true arm still owns the layout before
+        // the else marker. Keep the precise post-stop program counter so
+        // restoration can verify the active condition in its original arm.
+        let continuation = waits[0] + 1
+        if command == "stop", continuation < next, records[continuation].kind == .layout,
+           let start = startsByMarker[next], blocks[start]?.conditionalElse == next,
+           ancestors[continuation].last == start, ancestors[continuation] == ancestors[waits[0]],
+           records[continuation].location.sourceSHA256 == position.sourceSHA256,
+           records[continuation].location.sourceFile == position.sourceFile,
+           records[continuation].location.byteOffset == position.byteOffset {
+            return continuation
+        }
         return next
     }
 

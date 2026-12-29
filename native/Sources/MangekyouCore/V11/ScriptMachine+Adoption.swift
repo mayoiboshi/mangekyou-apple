@@ -215,6 +215,7 @@ extension ScriptMachine {
             maximumSteps: maximumSteps, maximumFrames: maximumFrames, retainFullTrace: retainFullTrace,
             imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
             imageExtendedValues: imageExtendedValues, imageMotionNames: imageMotionNames,
+            imageMemoLines: imageMemoLines,
             imageLayerFlags: imageLayerFlags, imageLayerClockAdvance: imageLayerClockAdvance,
             saveTextureJPEGEncoder: saveTextureJPEGEncoder
         ) else { throw ResourceError.rejected("saved_execution_candidate_invalid") }

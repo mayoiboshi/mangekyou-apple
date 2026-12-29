@@ -88,6 +88,7 @@ struct ImageMemberRecipe: Decodable, Sendable {
     let partial_motion_timelines: [Int: [[ScriptImageRecipe.MotionKey]]]?
     let direct_nested_motion_slots: [Int: DirectNestedMotion]?
     let extended_scalar_values: [Int: Int32]?
+    let memo_lines: [String]?
     let container_sha256: String
     let offset: Int
     let length: Int

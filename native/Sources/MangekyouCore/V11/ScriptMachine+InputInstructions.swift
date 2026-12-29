@@ -168,8 +168,8 @@ extension ScriptMachine {
               let pointerPosition = pointerPosition ?? lastPointerPosition else {
             throw ResourceError.rejected("input_pointer_sample_required")
         }
-        // 0x6ca602 reads persistent input-manager fields. Outside
-        // callbacks this is only the last host-supplied sample.
+        // 0x6ca602 (?mp) and Title 01 0x546159 (mp) read persistent input-manager
+        // cursor coordinates (x, y). Outside callbacks this is only the last host-supplied sample.
         step.storage.clearResultBindings()
         try step.storage.setConfigResultArray([.integer(pointerPosition.x),.integer(pointerPosition.y)],string: false)
         step.action = "input_pointer_query_candidate"

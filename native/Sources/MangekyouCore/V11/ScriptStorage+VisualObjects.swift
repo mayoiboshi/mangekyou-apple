@@ -112,6 +112,7 @@ extension ScriptStorage {
         var hasExtendedContainerMetadata = false
         var boundImages: [Int32: ScriptLocation] = [:]
         var boundImageNames: [Int32: String] = [:]
+        var clearedBoundImages: Set<Int32> = []
         var extendedScalarValues: [Int: Int32] = [:]
         var filterOverrides: [Int32: String] = [:]
         var playbackSpeed: Int32?
@@ -297,9 +298,20 @@ extension ScriptStorage {
         var volume: Int32?
         var textureFilter: UInt8?
         var size: (Int32, Int32)?
+        var naturalSize: (Int32, Int32)?
         var resource: ScriptLocation?
+        var resourceName: String?
         var placement: [Int32]?
         var enabled = false
+        var currentTimeTicks: Int32 = 0
+        var playing = false
+        var loop = false
+        var pendingLoop = false
+        var videoOnly = true
+        var field125 = false
+        var inputMask: Int32 = 0xff
+        var outputMask: Int32 = 0xff
+        var blendMode: Int32 = 0
     }
 
     // Preserve script-declared subtype for future save serialization.

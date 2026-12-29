@@ -70,9 +70,11 @@ extension ScriptMachine {
     /// Explicit research frame: only the observed counter and existing headless clocks.
     package mutating func advanceResearchDrawFrame(ticks: Int32, allowObservedStreams: Bool = false,
                                                    consumePendingSkipTime: Bool = false,
-                                                   allowObservedDirectSounds: Bool = false) throws {
+                                                   allowObservedDirectSounds: Bool = false,
+                                                   allowLinkedTask: Bool = false,
+                                                   allowHeadlessMovies: Bool = false) throws {
         guard phase == .waitingForFrame, let count = storage.drawRequestCount, count > 0, ticks > 0,
-              storage.linkedPrimaryPlayMode == nil else {
+              allowLinkedTask || storage.linkedPrimaryPlayMode == nil else {
             throw ResourceError.rejected("draw_frame_invalid_state")
         }
         let pendingSkip = storage.researchSkipTime
@@ -92,7 +94,9 @@ extension ScriptMachine {
             (allowObservedStreams && ScriptStorage.isStreamHandle(handle)) ||
             (allowObservedDirectSounds && ScriptStorage.isDirectSoundHandle(handle))
         }) else { throw ResourceError.rejected("draw_frame_active_audio_unsupported") }
-        guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else { throw ResourceError.rejected("draw_frame_active_movie_unsupported") }
+        guard allowHeadlessMovies || !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
+            throw ResourceError.rejected("draw_frame_active_movie_unsupported")
+        }
         if (storage.engineField98 ?? 0) > 0 {
             // Research candidate only: current Rizin analysis cannot bind
             // 0x006ac25d to a function, and direct decoding there is unanchored.
@@ -118,16 +122,21 @@ extension ScriptMachine {
 
     /// Advance the headless visual clock to known endpoints.
     package mutating func consumeResearchWaitZeroClock(hostTicks: Int32, allowObservedStreams: Bool = false,
+                                                       allowObservedDirectSounds: Bool = false,
                                                        allowObservedTimers: Bool = false,
                                                        allowFreshTimedWait: Bool = false,
-                                                       allowUntimedEventFrame: Bool = false) throws -> Int32 {
+                                                       allowUntimedEventFrame: Bool = false,
+                                                       allowHeadlessMovies: Bool = false,
+                                                       allowLinkedTask: Bool = false) throws -> Int32 {
         guard hostTicks >= 0 else { throw ResourceError.rejected("zero_clock_negative_host_ticks") }
         // The caller of the fresh-timed-wait path must establish that the last
         // zero was executed in the same uninterrupted script continuation.
         let freshTimedZero = allowFreshTimedWait && isResearchMessageClickTimedWait && (storage.engineField98 ?? 0) > 0
         guard (researchZeroWaitClockPending || freshTimedZero), hostTicks > 0 else { return hostTicks }
         guard phase == .waiting || (phase == .waitingForEvent && (timedStopRequest != nil || allowUntimedEventFrame)),
-              storage.linkedPrimaryPlayMode == nil else { throw ResourceError.rejected("zero_clock_wait_state_unsupported") }
+              allowLinkedTask || storage.linkedPrimaryPlayMode == nil else {
+            throw ResourceError.rejected("zero_clock_wait_state_unsupported")
+        }
         guard !storage.researchZeroClockHistoryUncertain else { throw ResourceError.rejected("zero_clock_history_unmodelled") }
         let pendingSkip = storage.researchSkipTime
         if pendingSkip != 0 {
@@ -139,8 +148,11 @@ extension ScriptMachine {
             guard allowResearchSkipTimeCandidate,
                   (phase == .waiting || (phase == .waitingForEvent && timedStopRequest == nil && allowUntimedEventFrame)),
                   !storage.timers.values.contains(where: { $0.enabled }),
-                  (active.isEmpty || (allowObservedStreams && active.keys.allSatisfy(ScriptStorage.isStreamHandle))),
-                  !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
+                  (active.isEmpty || active.keys.allSatisfy {
+                      (allowObservedStreams && ScriptStorage.isStreamHandle($0)) ||
+                      (allowObservedDirectSounds && ScriptStorage.isDirectSoundHandle($0))
+                  }),
+                  allowHeadlessMovies || !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
                 throw ResourceError.rejected("zero_clock_pending_skip_time_unsupported")
             }
         }
@@ -148,12 +160,15 @@ extension ScriptMachine {
             throw ResourceError.rejected("zero_clock_active_timer_unsupported")
         }
         let activeAudio = storage.soundChannels.filter { $0.value.playing }
-        guard activeAudio.isEmpty || (allowObservedStreams && activeAudio.keys.allSatisfy(ScriptStorage.isStreamHandle)) else {
+        guard activeAudio.isEmpty || activeAudio.keys.allSatisfy({
+            (allowObservedStreams && ScriptStorage.isStreamHandle($0)) ||
+            (allowObservedDirectSounds && ScriptStorage.isDirectSoundHandle($0))
+        }) else {
             throw ResourceError.rejected("zero_clock_active_audio_unsupported")
         }
-        guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else { throw ResourceError.rejected("zero_clock_active_movie_unsupported") }
-        // Research candidate only: no trusted function boundary or original
-        // execution evidence currently establishes the +0x98 reset semantics.
+        guard allowHeadlessMovies || !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else { throw ResourceError.rejected("zero_clock_active_movie_unsupported") }
+        // 0x6ac25d...0x6ac270 clears +0x98 and zeroes the base elapsed
+        // amount; the separate mode flag is sampled earlier in this update.
         storage.engineField98 = 0
         researchWaitZeroClockFrames += 1
         if allowResearchSkipFrameCandidate {
@@ -165,19 +180,26 @@ extension ScriptMachine {
         return pendingSkip
     }
 
-    package mutating func consumeResearchSkipTime(hostTicks: Int32) throws -> Int32 {
+    package mutating func consumeResearchSkipTime(hostTicks: Int32, allowHeadlessStreams: Bool = false,
+                                                  allowObservedDirectSounds: Bool = false,
+                                                  allowHeadlessMovies: Bool = false,
+                                                  allowLinkedTask: Bool = false) throws -> Int32 {
         guard hostTicks >= 0 else { throw ResourceError.rejected("negative_placement_ticks") }
         guard allowResearchSkipTimeCandidate, hostTicks > 0, storage.researchSkipTime > 0 else { return hostTicks }
-        guard phase == .waiting, storage.linkedPrimaryPlayMode == nil else {
+        guard phase == .waiting, allowLinkedTask || storage.linkedPrimaryPlayMode == nil else {
             throw ResourceError.rejected("skip_time_scheduler_unsupported")
         }
         guard !storage.timers.values.contains(where: { $0.enabled }) else {
             throw ResourceError.rejected("skip_time_active_timer_unsupported")
         }
-        guard !storage.soundChannels.values.contains(where: { $0.playing }) else {
+        let activeAudio = storage.soundChannels.filter { $0.value.playing }
+        guard activeAudio.isEmpty || activeAudio.keys.allSatisfy({
+            (allowHeadlessStreams && ScriptStorage.isStreamHandle($0)) ||
+            (allowObservedDirectSounds && ScriptStorage.isDirectSoundHandle($0))
+        }) else {
             throw ResourceError.rejected("skip_time_active_audio_unsupported")
         }
-        guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
+        guard allowHeadlessMovies || !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
             throw ResourceError.rejected("skip_time_active_movie_unsupported")
         }
         let (total, overflow) = hostTicks.addingReportingOverflow(storage.researchSkipTime)
@@ -185,6 +207,27 @@ extension ScriptMachine {
         researchSkipTimeConsumed += Int64(storage.researchSkipTime)
         storage.researchSkipTime = 0
         return total
+    }
+
+    package mutating func consumePendingEventWaitSkipTime(allowHeadlessMovies: Bool = false,
+                                                          allowLinkedTask: Bool = false) throws {
+        guard allowResearchSkipTimeCandidate, phase == .waitingForEvent,
+              storage.researchSkipTime > 0,
+              allowLinkedTask || storage.linkedPrimaryPlayMode == nil else { return }
+        guard !storage.timers.values.contains(where: { $0.enabled }) else {
+            throw ResourceError.rejected("skip_time_active_timer_unsupported")
+        }
+        guard allowHeadlessMovies || !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
+            throw ResourceError.rejected("skip_time_active_movie_unsupported")
+        }
+        if (storage.engineField98 ?? 0) > 0 {
+            storage.engineField98 = 0
+            researchWaitZeroClockFrames += 1
+        }
+        let pending = storage.researchSkipTime
+        try advancePlacementClock(ticks: pending)
+        researchSkipTimeConsumed += Int64(pending)
+        storage.researchSkipTime = 0
     }
 
     public mutating func advancePlacementClock(ticks: Int32, clockOwner: String = #function,
@@ -211,13 +254,17 @@ extension ScriptMachine {
             researchSkipFrameSamples += 1
         }
         advanceTimerClock(ticks: ticks)
+        advanceVisualClock(ticks: ticks)
         for (handle, var movie) in storage.movies {
             if let remaining = movie.remainingTicks, remaining > 0 {
-                movie.remainingTicks = max(0, remaining - ticks)
+                let updated = max(0, remaining - ticks)
+                movie.remainingTicks = updated
+                if updated == 0, !movie.loop {
+                    movie.playing = false
+                }
                 storage.movies[handle] = movie
             }
         }
-        advanceVisualClock(ticks: ticks)
     }
 
     package mutating func advanceTimerClock(ticks: Int32) {
@@ -424,6 +471,19 @@ extension ScriptMachine {
                 storage.placementTransitions[handle] = transition
             }
         }
+        for (handle, var movie) in storage.movies where movie.playing {
+            guard ticks > 0, let duration = movie.durationTicks, duration > 0 else { continue }
+            let next = Int64(max(0, movie.currentTimeTicks)) + Int64(ticks)
+            if movie.loop {
+                movie.currentTimeTicks = Int32(next % Int64(duration))
+            } else if next >= Int64(duration) {
+                movie.currentTimeTicks = duration - 1
+                movie.playing = false
+            } else {
+                movie.currentTimeTicks = Int32(next)
+            }
+            storage.movies[handle] = movie
+        }
     }
 
     public mutating func advanceOpacityClock(ticks: Int32) {
@@ -477,14 +537,25 @@ extension ScriptMachine {
                      playbackStartStep: channel?.playbackStartStep)
     }
 
+    private func matchesMessageWait(_ standard: String, firstTitle: String) -> Bool {
+        guard hasScopedStop, let callback = stopCallback, timedStopRequest == nil,
+              !isWaitingForStoryChoice else { return false }
+        if callback == (try? program.label(standard)) { return true }
+        // The original AVG library uses separate text-completion and
+        // advance callbacks. Bind aliases only in that exact source.
+        guard let location = researchStopCallbackLocation,
+              location.sourceFile == "data7.pack/library/avg/avgsystem.s",
+              location.sourceSHA256 == "62dfdf4404edc7e250163e43fb8d0e51ab8cbf5c7ae1da756e9f5bd041e61249"
+        else { return false }
+        return callback == (try? program.label(firstTitle))
+    }
+
     package var isResearchMessageTextWait: Bool {
-        hasScopedStop && stopCallback == (try? program.label("@@!Imo_MesWaitTextOnStop")) &&
-            timedStopRequest == nil && !isWaitingForStoryChoice
+        matchesMessageWait("@@!Imo_MesWaitTextOnStop", firstTitle: "@@!Avg_MessageWaitTextOnStop")
     }
 
     package var isResearchMessageAutoWait: Bool {
-        hasScopedStop && stopCallback == (try? program.label("@@!Imo_MesWaitAutoOnStop")) &&
-            timedStopRequest == nil && !isWaitingForStoryChoice
+        matchesMessageWait("@@!Imo_MesWaitAutoOnStop", firstTitle: "@@!Avg_MessageWaitAutoOnStop")
     }
 
     package var dialogueVoiceWaitChannel: Int32? {

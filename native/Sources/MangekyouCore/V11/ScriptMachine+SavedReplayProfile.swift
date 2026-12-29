@@ -56,7 +56,7 @@ extension ScriptMachine {
                     // even though its previous drawable state is not staged.
                     supported = (scope == [ScriptStorage.fileLogHandle] && record.fields.count == 1) ||
                         (record.fields.isEmpty && scope.count == 1 &&
-                         scope.allSatisfy { probe.storage.buttons.contains($0) || probe.storage.images[$0] != nil || probe.storage.messages[$0] != nil })
+                         scope.allSatisfy { probe.storage.buttons.contains($0) || probe.storage.images[$0] != nil || probe.storage.messages[$0] != nil || probe.storage.movies[$0] != nil })
                 case "c" where probe.storage.frames.last?.tableScope == [ScriptStorage.effectHandle]:
                     // Mode 1 bypasses replacement even when the host flag is unknown.
                     guard (probe.storage.effectCapturePriority != nil && probe.storage.fadeInDuration == nil) ||
@@ -135,14 +135,24 @@ extension ScriptMachine {
                 case "?p" where streamScope: supported = record.fields.isEmpty
                 case "?l" where streamScope, "?fo" where streamScope: supported = record.fields.isEmpty
                 case "?p" where movieScope:
-                    supported = movieDecoded
+                    supported = record.fields.isEmpty &&
+                        (movieDecoded || scope.first.flatMap { probe.storage.movies[$0]?.resource } != nil)
                 case "del":
                     let names = record.fields.map { asciiLower($0.raw) }
+                    let isSingleSavedTheora = names.count == 1 && !names[0].isEmpty && {
+                        let key = Data(names[0].utf8)
+                        guard probe.storage.frames.last?.locals[key] == nil,
+                              probe.storage.global[key]?.elements.count == 1,
+                              case .object(let handle) = probe.storage.global[key]?.first else {
+                            return false
+                        }
+                        return probe.storage.movies[handle] != nil
+                    }()
                     // The movie and play-state cleanup routines delete these temporary scalars.
                     let cleanup = ["avg_moviesystemlockvalue", "misc_keepplaystate",
                                    "avg_movieclicklock", "avg_movieforcewait", "avg_moviefadetime",
                                    "avg_moviefadefile"]
-                    supported = movieDecoded && (names == ["avg_theoramovie"] ||
+                    supported = isSingleSavedTheora || (movieDecoded && (names == ["avg_theoramovie"] ||
                         (!names.isEmpty && names.allSatisfy { name in
                             guard cleanup.contains(name) else { return false }
                             let key = Data(name.utf8)
@@ -152,7 +162,7 @@ extension ScriptMachine {
                             case .object: return false
                             case nil: return probe.storage.lookupCategory(name) == 0
                             }
-                        }))
+                        })))
                 case "e":
                     supported = movieScope || messageScope || (scope.count == 1 && scope.allSatisfy { handle in
                         probe.storage.buttonResources[handle] != nil ||

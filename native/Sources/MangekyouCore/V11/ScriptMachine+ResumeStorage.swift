@@ -109,6 +109,13 @@ extension ScriptMachine {
         } catch {
             saveResumeBoundary?.globalMessageIdentityIssue = String(describing: error)
         }
+        do {
+            saveResumeBoundary?.stagedGlobalTheoraArrayCount =
+                try staged?.stageSavedGlobalTheoraObjects(arrays, state: state,
+                    resources: media.theoraResources)
+        } catch {
+            saveResumeBoundary?.globalTheoraIdentityIssue = String(describing: error)
+        }
         // Hidden images can be enabled after resume, so a named source
         // must survive adoption even when it is not currently drawn.
         if saveResumeBoundary?.globalImageIdentityIssue == nil,
@@ -136,7 +143,8 @@ extension ScriptMachine {
                 // that partial scene as a successful restoration.
                 let visualIssue = saveResumeBoundary?.globalImageIdentityIssue ??
                     saveResumeBoundary?.globalButtonIdentityIssue ??
-                    saveResumeBoundary?.globalMessageIdentityIssue
+                    saveResumeBoundary?.globalMessageIdentityIssue ??
+                    saveResumeBoundary?.globalTheoraIdentityIssue
                 if visualIssue != nil, draw != nil {
                     draw?.status = .unsupported
                     draw?.issue = "saved_visual_object_restore_incomplete"
@@ -230,6 +238,7 @@ extension ScriptMachine {
             - (saveResumeBoundary?.stagedGlobalButtonIdentityArrayCount ?? 0)
             - (saveResumeBoundary?.stagedGlobalImageIdentityArrayCount ?? 0)
             - (saveResumeBoundary?.stagedGlobalMessageIdentityArrayCount ?? 0)
+            - (saveResumeBoundary?.stagedGlobalTheoraArrayCount ?? 0)
             - (saveResumeBoundary?.stagedGlobalInactiveTimerArrayCount ?? 0)
             - (saveResumeBoundary?.stagedGlobalActiveCallbackTimerArrayCount ?? 0)
             - (saveResumeBoundary?.stagedGlobalSoundAliasCount ?? 0)
@@ -248,6 +257,7 @@ extension ScriptMachine {
             saveResumeBoundary?.globalImagePoolIssue ??
             saveResumeBoundary?.globalButtonIdentityIssue ??
             saveResumeBoundary?.globalMessageIdentityIssue ??
+            saveResumeBoundary?.globalTheoraIdentityIssue ??
             saveResumeBoundary?.globalTimerIdentityIssue {
             storageIssue = issue
         } else if unstagedObjects != 0 {
@@ -362,6 +372,7 @@ extension ScriptMachine {
             ("image_identity_verified", saveResumeBoundary?.globalImageIdentityIssue == nil),
             ("button_identity_verified", saveResumeBoundary?.globalButtonIdentityIssue == nil),
             ("message_identity_verified", saveResumeBoundary?.globalMessageIdentityIssue == nil),
+            ("theora_identity_verified", saveResumeBoundary?.globalTheoraIdentityIssue == nil),
             ("text_identity_verified", saveResumeBoundary?.globalTextObjectIssue == nil),
             ("object_aliases_verified", saveResumeBoundary?.globalObjectAliasIssue == nil),
             ("sound_aliases_verified", saveResumeBoundary?.globalSoundAliasIssue == nil)

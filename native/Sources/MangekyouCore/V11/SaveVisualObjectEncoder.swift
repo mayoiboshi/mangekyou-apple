@@ -497,10 +497,15 @@ package enum SaveVisualObjectEncoder {
 
         let imageNames = image.boundImageNames
         guard Set(imageNames.keys) == Set(image.boundImages.keys),
-              imageNames.keys.allSatisfy({ (0..<33).contains($0) }) else {
+              imageNames.keys.allSatisfy({ (0..<33).contains($0) }),
+              image.clearedBoundImages.isDisjoint(with: image.boundImages.keys),
+              image.clearedBoundImages.allSatisfy({ (0..<33).contains($0) }) else {
             throw ResourceError.rejected("save_image_texture_name_mapping_incomplete")
         }
         let slots = try (0..<33).map { index -> TextureSlot in
+            if image.clearedBoundImages.contains(Int32(index)) {
+                return .init(name: "@", jpeg: nil)
+            }
             guard let name = imageNames[Int32(index)] else { return .init(name: "", jpeg: nil) }
             guard let location = image.boundImages[Int32(index)] else {
                 throw ResourceError.rejected("save_image_texture_payload_unavailable")
@@ -790,6 +795,58 @@ package enum SaveVisualObjectEncoder {
         }
         cache?.store(source: source, jpeg: jpeg)
         return jpeg
+    }
+
+    static func encodeTheoraObjectPayload(handle: UInt64, storage: ScriptStorage) throws -> Data {
+        guard let movie = storage.movies[handle], let baseWord = storage.savedObjectBaseWords[handle],
+              movie.blendMode == 0 else {
+            throw ResourceError.rejected("save_theora_object_state_unsupported")
+        }
+        let name = movie.resourceName ?? ""
+        let dosJapanese = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+        guard let nameBytes = name.data(using: dosJapanese, allowLossyConversion: false),
+              String(data: nameBytes, encoding: dosJapanese) == name,
+              nameBytes.count <= 127 else {
+            throw ResourceError.rejected("save_theora_filename_outside_profile")
+        }
+        let placement = movie.placement ?? []
+        let x = placement.indices.contains(0) ? placement[0] : 0
+        let y = placement.indices.contains(1) ? placement[1] : 0
+        let z = placement.indices.contains(2) ? placement[2] : 0
+        let width = movie.size?.0 ?? 256
+        let height = movie.size?.1 ?? 256
+        var data = Data("objd".utf8)
+        append(Int32(1), to: &data)
+        append(baseWord, to: &data)
+        append(Int32(0), to: &data)
+        append(x, to: &data)
+        append(y, to: &data)
+        append(z, to: &data)
+        append(width, to: &data)
+        append(height, to: &data)
+        data.append(UInt8(nameBytes.count))
+        data.append(nameBytes)
+        if nameBytes.count < 127 {
+            data.append(contentsOf: repeatElement(UInt8(0), count: 127 - nameBytes.count))
+        }
+        append(movie.currentTimeTicks, to: &data)
+        data.append(movie.playing ? 1 : 0)
+        data.append(movie.enabled ? 1 : 0)
+        append(movie.volume ?? 256, to: &data)
+        append(movie.volumeTarget ?? 0, to: &data)
+        data.append(movie.videoOnly ? 1 : 0)
+        append(movie.inputMask, to: &data)
+        append(movie.outputMask, to: &data)
+        append(movie.blendMode, to: &data)
+        data.append(movie.loop ? 1 : 0)
+        data.append(contentsOf: repeatElement(UInt8(0), count: 13))
+        data.append(movie.field125 ? 1 : 0)
+        data.append(movie.textureFilter ?? 0)
+        data.append(contentsOf: repeatElement(UInt8(0), count: 126))
+        guard data.count == 12 + 0x141 else {
+            throw ResourceError.rejected("save_theora_payload_size_mismatch")
+        }
+        return data
     }
 
     static func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {

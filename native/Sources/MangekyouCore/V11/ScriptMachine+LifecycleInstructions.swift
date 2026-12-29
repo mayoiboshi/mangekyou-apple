@@ -60,12 +60,18 @@ extension ScriptMachine {
                 throw ResourceError.rejected("timed_wait_requires_integer")
             }
         }
-        guard record.fields.count <= 1 else { throw ResourceError.rejected("click_wait_arity") }
+        guard record.fields.count <= 2 else { throw ResourceError.rejected("click_wait_arity") }
         var countdown: Int32 = -1
         if !record.fields.isEmpty, !(try record.field(0)).isEmpty {
             let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_wait_operand_outside_profile")
             guard let integer = value.integer else { throw ResourceError.rejected("click_wait_requires_integer") }
             countdown = max(-1,integer)
+        }
+        if record.fields.count == 2, !(try record.field(1)).isEmpty {
+            let value = try record.readOperand(1, in: step.storage, rejectingMutation: "mutating_wait_operand_outside_profile")
+            guard let integer = value.integer, integer >= 0 else {
+                throw ResourceError.rejected("click_wait_requires_integer")
+            }
         }
         try step.storage.setClickResult(0)
         if command == "wait" {
@@ -108,21 +114,33 @@ extension ScriptMachine {
             return
         }
         if record.fields.count == 1,
-           let handle = entryScope.first,
-           entryScope.count == 1, step.storage.buttonResources[handle] != nil {
-            let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_button_enable_operand")
-            guard let integer = value.integer, integer != 0 else {
-                throw ResourceError.rejected("button_enable_operand_outside_profile")
+           let handle = entryScope.first, entryScope.count == 1 {
+            if step.storage.buttonResources[handle] != nil {
+                let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_button_enable_operand")
+                guard let integer = value.integer, integer != 0 else {
+                    throw ResourceError.rejected("button_enable_operand_outside_profile")
+                }
+                guard !step.storage.unknownSavedButtonText.contains(handle) else {
+                    throw ResourceError.rejected("saved_button_text_unverified")
+                }
+                // 0x6c7a8a chooses the immediate virtual method for
+                // nonzero; TButtonLib's slot calls 0x5ab98c without
+                // selecting an enable motion.
+                step.storage.enabledButtons.insert(handle)
+                step.action = "button_enable_immediate_candidate"
+                return
             }
-            guard !step.storage.unknownSavedButtonText.contains(handle) else {
-                throw ResourceError.rejected("saved_button_text_unverified")
+            if var image = step.storage.images[handle] {
+                let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_image_enable_operand")
+                guard let integer = value.integer, integer != 0 else {
+                    throw ResourceError.rejected("image_enable_operand_outside_profile")
+                }
+                image.enabled = true
+                image.savedDrawGate = nil
+                step.storage.images[handle] = image
+                step.action = "image_enable_immediate_candidate"
+                return
             }
-            // 0x6c7a8a chooses the immediate virtual method for
-            // nonzero; TButtonLib's slot calls 0x5ab98c without
-            // selecting an enable motion.
-            step.storage.enabledButtons.insert(handle)
-            step.action = "button_enable_immediate_candidate"
-            return
         }
         try record.arity(0)
         if entryScope.count == 1,
@@ -161,19 +179,33 @@ extension ScriptMachine {
             return
         }
         if entryScope.count == 1,
-           let handle = entryScope.first, step.storage.messages[handle] != nil {
+           let handle = entryScope.first, var message = step.storage.messages[handle] {
             // 0x67e67c / 0x67e6a4 forward disable / enable to all message components.
-            step.storage.messages[handle]?.enabled = true
+            // TMessageLib::Enable (0x50136c) calls TImageLib::Enable (0x4fcd54), selecting
+            // *Enable on the disabled-to-enabled edge (0x4fcda4).
+            if !message.enabled, let resource = message.background, let names = imageMotionNames?(resource) {
+                let index = motionIndex("*Enable", in: names)
+                if index >= 0 {
+                    message.selectNativeBackgroundMotion(index, at: step.storage.visualTicks,
+                        rowFlags: imageLayerFlags?(resource, index))
+                }
+            }
+            message.enabled = true
+            step.storage.messages[handle] = message
             step.action = "message_enable_candidate"
             return
         }
         if let handle = entryScope.first,
-           entryScope.count == 1, step.storage.buttonResources[handle] != nil {
+           entryScope.count == 1, step.storage.buttons.contains(handle) {
             guard !step.storage.unknownSavedButtonText.contains(handle) else {
                 throw ResourceError.rejected("saved_button_text_unverified")
             }
-            step.storage.enabledButtons.insert(handle)
-            step.action = "button_enable_candidate"
+            if step.storage.buttonResources[handle] != nil || step.storage.buttonText[handle] != nil {
+                step.storage.enabledButtons.insert(handle)
+                step.action = "button_enable_candidate"
+            } else {
+                step.action = "button_empty_enable_ignored_candidate"
+            }
             return
         }
         if let handle = entryScope.first,
@@ -182,6 +214,45 @@ extension ScriptMachine {
             movie.enabled = true
             step.storage.movies[handle] = movie
             step.action = "theora_enable_candidate"
+            return
+        }
+        if entryScope.count > 1 {
+            var candidate = step.storage
+            for handle in entryScope {
+                if var message = candidate.messages[handle] {
+                    if !message.enabled, let resource = message.background, let names = imageMotionNames?(resource) {
+                        let index = motionIndex("*Enable", in: names)
+                        if index >= 0 {
+                            message.selectNativeBackgroundMotion(index, at: candidate.visualTicks,
+                                rowFlags: imageLayerFlags?(resource, index))
+                        }
+                    }
+                    message.enabled = true
+                    candidate.messages[handle] = message
+                } else if candidate.buttons.contains(handle) {
+                    guard !candidate.unknownSavedButtonText.contains(handle) else {
+                        throw ResourceError.rejected("saved_button_text_unverified")
+                    }
+                    if candidate.buttonResources[handle] != nil || candidate.buttonText[handle] != nil {
+                        candidate.enabledButtons.insert(handle)
+                    }
+                } else if var image = candidate.images[handle] {
+                    if !image.enabled, let resource = image.resource, let names = imageMotionNames?(resource) {
+                        let index = motionIndex("*Enable", in: names)
+                        if index >= 0 {
+                            image.selectNativeMotion(index, at: candidate.visualTicks,
+                                rowFlags: imageLayerFlags?(resource, index))
+                        }
+                    }
+                    image.enabled = true
+                    image.savedDrawGate = nil
+                    candidate.images[handle] = image
+                } else {
+                    throw ResourceError.rejected("image_enable_requires_image_scope")
+                }
+            }
+            step.storage = candidate
+            step.action = "drawable_group_enable_candidate"
             return
         }
         guard let handle = entryScope.first,

@@ -267,7 +267,7 @@ extension ScriptRecord {
                 throw ResourceError.rejected("message_setting_requires_integer")
             }
             // 0x6cba9d validates the channel; 0x67ea0c forwards it to all three image components.
-            guard (0...3).contains(integer) else {
+            guard (0..<candidate.directSoundChannelCount).contains(integer) else {
                 throw ResourceError.rejected("message_draw_channel_outside_profile")
             }
             message.drawChannel = integer
@@ -282,7 +282,7 @@ extension ScriptRecord {
             switch command {
             case "dc":
                 // 0x5acf1c stores the channel in the image and its component.
-                guard (0...3).contains(integer) else { throw ResourceError.rejected("image_draw_channel_outside_profile") }
+                guard (0..<candidate.directSoundChannelCount).contains(integer) else { throw ResourceError.rejected("image_draw_channel_outside_profile") }
                 image.drawChannel = integer
             case "ps":
                 if let elapsed = image.motionElapsedHundredths(at: candidate.visualTicks) {
@@ -312,8 +312,10 @@ extension ScriptRecord {
             return action
         }
         // 0x6b62dd calls the byte setter at 0x693c3c.
-        guard value.integer == 3 else { throw ResourceError.rejected("effect_dc_index_outside_profile") }
-        candidate.effectField5F = 3
+        guard let channel = value.integer, (0..<candidate.directSoundChannelCount).contains(channel) else {
+            throw ResourceError.rejected("effect_dc_index_outside_profile")
+        }
+        candidate.effectField5F = UInt8(channel)
         action = "effect_dc_field_write_candidate"
         return action
     }
@@ -425,7 +427,7 @@ extension ScriptRecord {
            let handle = entryScope.first, let movie = candidate.movies[handle] {
             // 0x6b871b exposes the playback byte as ResultInt[0].
             candidate.clearResultBindings()
-            try candidate.resultInteger((movie.remainingTicks ?? 0) > 0 ? 1 : 0)
+            try candidate.resultInteger(movie.playing ? 1 : 0)
             action = "theora_play_status_query_candidate"
             return action
         }

@@ -15,22 +15,40 @@ struct FifthMenuSound {
     let pan: Float
     let isVoice: Bool
 
+    private static let firstEffects = [
+        "data7.pack/misc/sys_cancel.ogg": "2ce3aefdd9590bbd35f54299f7f4ade84e2625a76e835bbf9fccc52320433ed7",
+        "data7.pack/misc/sys_onclick.ogg": "4a3d64c2e15d3b1ccb797b5d0868d0f481895d32d825355151f1bcfea5040dda",
+        "data7.pack/misc/sys_onmouse.ogg": "93ba2d39db12dde7adf8e42f59976e2797ebb75d37d821a658dabeed953a3e21"
+    ]
+
     init?(_ task: ScriptMachine, entry: String?) throws {
-        guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel,
-              let index = ScriptMachine.streamSaveChannelIndex(channel) else { return nil }
-        switch entry?.lowercased() {
-        case "@@!config" where index == 14 && source.sourceSHA256 == FifthTitle.testSoundSHA:
-            isVoice = false
-        case "@@!log" where task.isLinkedLogTask:
-            guard task.playbackStatus.currentLocation?.sourceSHA256 ==
-                    "c987b389b77b6931152bebd17b5d4ad5c9f43c3bfaa2fee04068a7d024c999b3",
-                  try task.value(named: "#VoicePlaySoundChannel").integer == index,
+        guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel else { return nil }
+        let stream = ScriptMachine.streamSaveChannelIndex(channel)
+        if task.usesFirstTitleWindow {
+            // The first title’s system scripts request their own short, single-shot
+            // effects. Keep the task channel separate from story playback.
+            guard let entry = entry?.lowercased(), ["@@!load", "@@!save", "@@!config"].contains(entry),
+                  stream != nil || ScriptMachine.directSoundChannelIndex(channel) != nil,
                   task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
-                  !task.researchSoundPlaybackHasPendingSeek else {
-                throw ResourceError.rejected("fifth_log_voice_outside_profile")
+                  source.sourceSHA256 == source.rangeSHA256,
+                  Self.firstEffects[source.sourceFile] == source.sourceSHA256 else { return nil }
+            isVoice = false
+        } else {
+            guard let index = stream else { return nil }
+            switch entry?.lowercased() {
+            case "@@!config" where index == 14 && source.sourceSHA256 == FifthTitle.testSoundSHA:
+                isVoice = false
+            case "@@!log" where task.isLinkedLogTask:
+                guard task.playbackStatus.currentLocation?.sourceSHA256 ==
+                        "c987b389b77b6931152bebd17b5d4ad5c9f43c3bfaa2fee04068a7d024c999b3",
+                      try task.value(named: "#VoicePlaySoundChannel").integer == index,
+                      task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
+                      !task.researchSoundPlaybackHasPendingSeek else {
+                    throw ResourceError.rejected("fifth_log_voice_outside_profile")
+                }
+                isVoice = true
+            default: return nil
             }
-            isVoice = true
-        default: return nil
         }
         self.source = source
         self.channel = channel
