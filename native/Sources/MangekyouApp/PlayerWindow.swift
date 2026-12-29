@@ -274,6 +274,7 @@ private struct PlayerLayer: Sendable, Identifiable {
     var messageSurfaceOrigin: CGPoint? = nil
     var isDialogueCursor = false
     var titleHoverMark: CGImage?
+    var titleMarkX: CGFloat = -85
     var thirdAngle: Double?
     var thirdDraws: [ThirdDraw]?
     var objectRoll: Double = 0
@@ -2363,7 +2364,7 @@ private actor PlayerSession {
                 if digest == ThirdDesktop.choicePlate, visibleChoiceButtons[layer.id] == nil { return nil }
                 if textEffectTime(layer) != nil, layer.boundRasterPreview == nil,
                    layer.boundTextureLocations.isEmpty { return nil }
-                if digest == ThirdDesktop.titleButton || digest == ThirdDesktop.configButton ||
+                if digest == ThirdDesktop.titleButton || digest == ThirdDesktop.extraButton || digest == ThirdDesktop.configButton ||
                    digest == ThirdDesktop.titlePanel || digest == ThirdDesktop.dialogFrame || digest == ThirdDesktop.cover {
                     do { return try thirdInterfaceLayer(layer) }
                     catch {
@@ -3416,7 +3417,7 @@ private actor PlayerSession {
     private func thirdInterfaceLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
         let ref = layer.resource
         let setting = ref.sourceSHA256 == ThirdDesktop.configButton
-        let titleControl = ref.sourceSHA256 == ThirdDesktop.titleButton
+        let titleControl = ref.sourceSHA256 == ThirdDesktop.titleButton || ref.sourceSHA256 == ThirdDesktop.extraButton
         let button = setting || titleControl
         let locked = button && layer.researchButtonLocked == true
         if setting && (layer.playerNeedsTransform || layer.researchButtonChecked == nil ||
@@ -3464,7 +3465,8 @@ private actor PlayerSession {
             alignmentXPercent: Int32((anchor.x * 100).rounded()), alignmentYPercent: Int32((anchor.y * 100).rounded()),
             textureFilter: Int32(modes.sampling), usesVolumeButtonOffsets: false, isWindowControl: false,
             isLockedTitleLabel: false,
-            titleHoverMark: titleControl ? titleHoverMark(ref) : nil)
+            titleHoverMark: titleControl ? titleHoverMark(ref) : nil,
+            titleMarkX: ref.sourceSHA256 == ThirdDesktop.extraButton ? -95 : -85)
     }
 
     private func isTitleSceneMotion(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
@@ -4624,7 +4626,7 @@ private actor PlayerSession {
     }
 
     private func titleHoverMark(_ container: ScriptLocation) -> CGImage? {
-        let name = thirdTitle && container.sourceSHA256 == ThirdDesktop.titleButton
+        let name = thirdTitle && [ThirdDesktop.titleButton, ThirdDesktop.extraButton].contains(container.sourceSHA256)
             ? "神タイトルFIX_ボタン_アニメ歯車回転.png" : "Mark.png"
         guard let member = try? recipe.member(container, name) else { return nil }
         let source = ScriptLocation(sourceFile: container.sourceFile, sourceSHA256: container.sourceSHA256,
@@ -5282,6 +5284,7 @@ struct PlayerWindow: View {
     @State private var thirdTestStage = 0
     @State private var thirdRevealTapped = false
     @State private var thirdWheelTime: TimeInterval = 0
+    @State private var thirdWheelEvent: TimeInterval = 0
     @State private var thirdWheelDelta: Int32 = 0
     @State private var thirdKeySelection: UInt64?
     @State private var startedFromLaunch = false
@@ -6124,7 +6127,10 @@ struct PlayerWindow: View {
         guard ThirdDesktop.bundled, !frame.isSystemLoadFrame, !frame.waitingForChoice, !frame.textInProgress,
               !showingHistory, !showingDiagnostics, thirdShelf == nil, video == nil, work == nil else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if now - thirdWheelTime > 0.55 || (amount > 0) != (thirdWheelDelta > 0) { thirdWheelDelta = 0 }
+        // A trackpad sends a burst of small deltas before a single action.
+        // Reset an idle gesture independently of the action cooldown.
+        if now - thirdWheelEvent > 0.55 || (amount > 0) != (thirdWheelDelta > 0) { thirdWheelDelta = 0 }
+        thirdWheelEvent = now
         guard now - thirdWheelTime > 0.22 else { return }
         thirdWheelDelta = Int32(clamping: Int64(thirdWheelDelta) + Int64(amount))
         guard abs(Int64(thirdWheelDelta)) >= 18 else { return }
@@ -6148,7 +6154,14 @@ struct PlayerWindow: View {
             return true
         }
         if key == .escape {
-            let binding = frame.isSystemLoadFrame ? ("button", Int32(0)) : ("sysbutton", Int32(8))
+            let isExtra = frame.status.currentLocation?.sourceFile.lowercased().contains("mode/main.s") == true
+            let binding = frame.isSystemLoadFrame || isExtra ? ("button", Int32(0)) : ("sysbutton", Int32(8))
+            if let back = frame.titleButtonLabels.first(where: { $0.value == "返回" }),
+               let index = frame.titleButtons[back.key],
+               let view = frame.layers.first(where: { $0.id == back.key }) {
+                send(.canvasClick(x: Int32(view.bounds.midX), y: Int32(view.bounds.midY), titleButton: index))
+                return true
+            }
             if frame.isSystemLoadFrame && frame.soundmodeBarControls.isEmpty { return false }
             if !frame.isSystemLoadFrame && frame.canStartFromTitle {
                 guard let button = frame.titleButtonLabels.first(where: { $0.value == "设置" }),
@@ -6167,7 +6180,7 @@ struct PlayerWindow: View {
         }
         guard !frame.isSystemLoadFrame else { return false }
         let identifiers: [UInt64]
-        if frame.canStartFromTitle {
+        if !frame.titleButtons.isEmpty {
             identifiers = frame.titleButtons.sorted { $0.value < $1.value }.map(\.key)
         } else if frame.waitingForChoice {
             identifiers = frame.choiceButtons.sorted { $0.value < $1.value }.map(\.key)
@@ -6180,7 +6193,7 @@ struct PlayerWindow: View {
             }.sorted { $0.bounds.midX < $1.bounds.midX }.map(\.id)
         }
         if key == .return {
-            let preferred = thirdKeySelection ?? (frame.canStartFromTitle || frame.waitingForChoice ? identifiers.first : nil)
+            let preferred = thirdKeySelection ?? (!frame.titleButtons.isEmpty || frame.waitingForChoice ? identifiers.first : nil)
             if let id = preferred, identifiers.contains(id), let layer = frame.layers.first(where: { $0.id == id }) {
                 let x = Int32(layer.bounds.midX), y = Int32(layer.bounds.midY)
                 if let index = frame.titleButtons[id] { send(.canvasClick(x: x, y: y, titleButton: index)) }
@@ -7219,6 +7232,50 @@ struct PlayerWindow: View {
         return (position, milliseconds)
     }
 
+    private func thirdTitleInput(_ frame: PlayerState, label: String) throws -> PlayerSession.Input {
+        guard let button = frame.titleButtonLabels.first(where: { $0.value == label }),
+              let index = frame.titleButtons[button.key],
+              let view = frame.layers.first(where: { $0.id == button.key }),
+              !view.bounds.isEmpty && view.bounds.intersects(CGRect(x: 0, y: 0, width: 1280, height: 720)) else {
+            throw ResourceError.rejected("third_menu_label_unavailable")
+        }
+        return .canvasClick(x: Int32(view.bounds.midX), y: Int32(view.bounds.midY), titleButton: index)
+    }
+
+    private func checkExtraInput(_ frame: PlayerState, mode: String, label: String) throws -> PlayerSession.Input? {
+        defer { thirdTestStage += 1 }
+        guard thirdTestStage <= 4 else { throw ResourceError.rejected("third_extra_navigation_limit") }
+        switch thirdTestStage {
+        case 0: return try thirdTitleInput(frame, label: "相册")
+        case 1:
+            guard Set(frame.titleButtonLabels.values).isSuperset(of: Set(ThirdDesktop.extraChecks.values)) else {
+                throw ResourceError.rejected("third_extra_modes_missing")
+            }
+            return try thirdTitleInput(frame, label: label)
+        case 2:
+            guard let location = frame.status.currentLocation,
+                  location.sourceFile.lowercased().contains("/\(mode)mode/"),
+                  let back = frame.stopCallbackButtons.first(where: { $0.value.array.lowercased() == "button" && $0.value.index == 0 }),
+                  let view = frame.layers.first(where: { $0.id == back.key }),
+                  view.containsInteractivePoint(CGPoint(x: 1210, y: 695)) else {
+                throw ResourceError.rejected("third_extra_return_unavailable")
+            }
+            let visible = NSApp.windows.contains { $0.isVisible && $0.frame.width > 500 }
+            let event = "third_extra=\(mode) layers=\(frame.layers.count) buttons=\(frame.stopCallbackButtons.count) visible=\(visible)\n"
+            FileHandle.standardError.write(Data(event.utf8))
+            return .scriptButtonClick(x: Int32(view.bounds.midX), y: Int32(view.bounds.midY),
+                                      array: back.value.array, index: back.value.index)
+        case 3 where !frame.canStartFromTitle:
+            return try thirdTitleInput(frame, label: "返回")
+        default:
+            guard frame.canStartFromTitle else { throw ResourceError.rejected("third_extra_return_failed") }
+            FileHandle.standardError.write(Data("third_extra_returned=1\n".utf8))
+            thirdCheckFinishing = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { NSApp.terminate(nil) }
+            return nil
+        }
+    }
+
     private func checkThirdConfiguration(_ frame: PlayerState, session: PlayerSession) async throws {
         thirdCheckFinishing = true
         let bars = frame.soundmodeBarControls
@@ -7568,6 +7625,19 @@ struct PlayerWindow: View {
             show(next)
             if let check = ThirdDesktop.check, !thirdCheckFinishing,
                next.status.phase == .waitingForEvent, let folder = currentReplay?.saveURL {
+                if let label = ThirdDesktop.extraChecks[check] {
+                    do {
+                        try await Task.sleep(for: .milliseconds(280))
+                        if let input = try checkExtraInput(next, mode: check, label: label) {
+                            pending = input
+                            continue
+                        }
+                    } catch {
+                        FileHandle.standardError.write(Data("player_error=\(error)\n".utf8))
+                        DispatchQueue.main.async { NSApp.terminate(nil) }
+                    }
+                    return
+                }
                 if ["walk", "live", "config", "journey", "reveal"].contains(check), next.canStartFromTitle, !startedFromLaunch {
                     let target = check == "config" ? next.titleButtonLabels.first { $0.value == "设置" }?.key
                         : next.titleStartButton
@@ -9098,7 +9168,7 @@ struct PlayerWindow: View {
                 }
                 layerContext.draw(image, in: frame)
                 if isHovered, state.titleButtons[layer.id] != nil, let mark = layer.titleHoverMark {
-                    let cx = ThirdDesktop.bundled ? frame.midX - 85 * viewport.scale : frame.minX - 30 * viewport.scale
+                    let cx = ThirdDesktop.bundled ? frame.midX + layer.titleMarkX * viewport.scale : frame.minX - 30 * viewport.scale
                     let center = CGPoint(x: cx, y: frame.midY)
                     let width = CGFloat(mark.width) * viewport.scale
                     let height = CGFloat(mark.height) * viewport.scale

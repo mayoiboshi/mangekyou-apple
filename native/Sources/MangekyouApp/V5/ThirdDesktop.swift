@@ -13,6 +13,8 @@ enum ThirdDesktop {
         "c394dcbbaa8f37514ceef8268f5678fe4562fa5d17c6d1ab55621a9b8b1b012c",
         "906c7dff09398f13ca9eac3d64f6aa19b9a2f54b1b05cdf4f9cf93a17f071134"
     ]
+    static let extraButton = "131b45530422551b2566ad5df5877998d1ef52c6b8e559b749be4ec993f568dd"
+    static let extraChecks = ["album": "CG 鉴赏", "memory": "回想", "sound": "音乐鉴赏"]
     static let configButton = "b113d335b3f66e3132fd9ab84cc8ff7083ae79246575ee666368a138c41a5abe"
     static let titlePanel = "5e471af7d0b8b9071ee27b96f998ef9d797e2e94d2199f872a195c391416e1ce"
     static let dialogFrame = "8eebcdec175050a8304d016092815ef3f27da8b7ba572f96b6bdd65ae659b56a"
@@ -95,7 +97,7 @@ enum ThirdDesktop {
             }
             args.append("--advance-to-dialogue")
         case "restore": break
-        case "title", "config": break
+        case "title", "config", "album", "memory", "sound": break
         default: throw ResourceError.rejected("third_unknown_check")
         }
         return args
