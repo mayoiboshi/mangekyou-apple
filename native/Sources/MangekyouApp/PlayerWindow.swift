@@ -240,6 +240,7 @@ private struct DialogueFrameTexture: Sendable {
 private struct PlayerLayer: Sendable, Identifiable {
     static let savedCaptureID = UInt64.max
     static let openingWhiteOverlapID = UInt64.max - 2
+    static let thirdTransitionID = UInt64.max - 4
     static let logScrollbarThumbID = UInt64.max - 3
     let id: UInt64
     var image: CGImage
@@ -557,6 +558,9 @@ private actor PlayerSession {
     private let saveDirectory: SafeDirectory?
     private var saveWriteWarning: String?
     private var restoredDisplay: CGImage?
+    #if TITLE03_DESKTOP
+    private var thirdTransition: ThirdTransition?
+    #endif
     private var systemCaptures: [ScriptLocation: CGImage] = [:]
     private var systemCaptureThumbnail: Data?
     private let assets: SafeDirectory
@@ -912,6 +916,7 @@ private actor PlayerSession {
             machine.allowAudioFileLogCandidate = true
             machine.allowLabelProgressCandidate = true
             machine.allowActiveSceneImageBindingCapture = true
+            machine.captureTitle03Effects = true
             machine.hasVerifiedUniformABMPCanvas = { imageRecipe.hasVerifiedUniformABMPCanvas($0) }
             try machine.configureDirectSoundHost(channelCount: 16, lockMilliseconds: 0)
             try machine.supplyInitialPointerSample((1176,177))
@@ -1387,6 +1392,32 @@ private actor PlayerSession {
         while true {
             #if TITLE03_DESKTOP
             if thirdTitle { machine.desktopStartCameraFilters() }
+            if thirdTitle, let capture = machine.screenCaptureRequest, capture.scene == .title03Effect {
+                thirdTransition = nil
+                if capture.location.sourceFile.lowercased().hasSuffix("/avg/imoscripter_sentence.s") {
+                    let scene = await playbackSnapshot()
+                    guard scene.unavailableLayers.isEmpty else {
+                        if ThirdDesktop.check != nil {
+                            for reason in scene.unavailableLayers {
+                                FileHandle.standardError.write(Data("third_transition_issue=\(reason)\n".utf8))
+                            }
+                        }
+                        throw ResourceError.rejected("third_scene_capture_layer")
+                    }
+                    let bytes = try await captureScene(scene, capture.priority)
+                    let image = try ResourceImage.decode(bytes).image
+                    thirdTransition = try ThirdTransition(image: image, priority: capture.priority)
+                    try machine.finishTitle03EffectCapture(bytes)
+                    if ThirdDesktop.check != nil {
+                        let line = "third_transition_capture=\(capture.priority) layers=\(scene.layers.count) step=\(scene.status.steps)\n"
+                        FileHandle.standardError.write(Data(line.utf8))
+                    }
+                } else {
+                    // Menus and the movie host own their independent surfaces.
+                    try machine.finishTitle03EffectCapture(nil)
+                }
+                continue
+            }
             #endif
             if thirdTitle, let capture = machine.screenCaptureRequest, capture.scene == .activeImageBinding {
                 let bytes = try await captureScene(playbackSnapshot(), capture.priority)
@@ -1706,6 +1737,9 @@ private actor PlayerSession {
         machine = committed
         hostedAudioIDs.removeAll()
         restoredDisplay = display
+        #if TITLE03_DESKTOP
+        thirdTransition = nil
+        #endif
         playbackIdentity = UUID()
         for video in sceneVideos.values { video.movie.remove() }
         sceneVideos = restoredVideos
@@ -2191,6 +2225,19 @@ private actor PlayerSession {
         #endif
         return (machine, [:], [:])
     }
+
+    #if TITLE03_DESKTOP
+    private func thirdTransitionLayer() throws -> PlayerLayer? {
+        guard let phase = try machine.desktopTransition(), var transition = thirdTransition else { return nil }
+        let (image, alpha) = try transition.sample(phase) { location in
+            try self.staticRaster(location, selectedMember: nil).image
+        }
+        thirdTransition = transition
+        return PlayerLayer(id: PlayerLayer.thirdTransitionID, image: image, hoverImage: nil, x: 0, y: 0,
+            priority: phase.priority, opacity: alpha, scaleXPercent: 100, scaleYPercent: 100,
+            alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false, isWindowControl: false)
+    }
+    #endif
 
     private func snapshot(movie: PlayerMovie? = nil, isSystemLoadFrame: Bool = false,
                           isSystemSaveTask: Bool = false,
@@ -2885,6 +2932,15 @@ private actor PlayerSession {
         for layer in layers {
             if let resolved = resolveLayer(layer) { rendered.append(resolved) }
         }
+        #if TITLE03_DESKTOP
+        if thirdTitle, !isSystemLoadFrame, movie == nil, thirdTransition != nil {
+            do {
+                if let layer = try thirdTransitionLayer() { rendered.append(layer) }
+            } catch {
+                unavailableLayers.append("场景转场 · \(error)")
+            }
+        }
+        #endif
         let barControls = machine.soundmodeBarControls
         for bar in barControls where bar.knob != nil || (thirdTitle && bar.progress != nil) {
             do {
@@ -3296,6 +3352,9 @@ private actor PlayerSession {
     }
 
     private var hasActiveBoundMotion: Bool {
+        #if TITLE03_DESKTOP
+        if thirdTransition != nil, (try? machine.desktopTransition()) != nil { return true }
+        #endif
         if let motion = machine.dialogueWindowMotion, motion.advancing,
            motion.closing || motion.ticks < 250 { return true }
         let layers = machine.staticImageLayers
@@ -3963,6 +4022,16 @@ private actor PlayerSession {
         var sceneFrames: [UInt64: CGImage] = [:]
         var sceneIssues: [String] = []
         var timedImageLayers: [PlayerLayer] = []
+        #if TITLE03_DESKTOP
+        if thirdTransition != nil {
+            do {
+                if let fade = try thirdTransitionLayer() { timedImageLayers.append(fade) }
+            } catch {
+                FileHandle.standardError.write(Data("third_transition_issue=\(error)\n".utf8))
+                sceneIssues.append("场景转场 · \(error)")
+            }
+        }
+        #endif
         for layer in layers where isTitleSceneMotion(layer) {
             if let frame = try? titleSceneFrame(layer) { timedImageLayers.append(frame) }
         }
@@ -4967,6 +5036,9 @@ private actor PlayerSession {
     private var samplesAcceleratedVisualWait: Bool {
         if skipAudioForChoiceProbe && hasActiveBoundMotion { return true }
         guard accelerated else { return false }
+        #if TITLE03_DESKTOP
+        if thirdTransition != nil, (try? machine.desktopTransition()) != nil { return true }
+        #endif
         if machine.executedSteps == 0,
            restoredDisplay != nil || machine.staticImageLayers.contains(where: { $0.opacity > 0 }) { return true }
         if restoredDisplay != nil, machine.savedCaptureFade != nil { return true }
@@ -4985,7 +5057,16 @@ private actor PlayerSession {
     private func waitTicks(_ remaining: Int32, sampleAccelerated: Bool = false,
                            frameStart: Double? = nil) async throws -> Int32 {
         let ticks = min(remaining, machine.ticksUntilTimer ?? remaining)
-        guard !accelerated else { return sampleAccelerated ? min(16, ticks) : ticks }
+        guard !accelerated else {
+            #if TITLE03_DESKTOP
+            if sampleAccelerated, thirdTransition != nil, let phase = try machine.desktopTransition() {
+                // Sample quarter points during accelerated checks. Never
+                // advance past the script's next wait or timer boundary.
+                return min(ticks, max(1, phase.duration / 4), phase.duration - phase.elapsed)
+            }
+            #endif
+            return sampleAccelerated ? min(16, ticks) : ticks
+        }
         // Publish the known destination even when the enclosing script wait is longer.
         let opacityTicks = machine.ticksUntilOpacityEndpoint.map { min(16, $0) } ?? ticks
         let placementEndpoint = machine.ticksUntilPlacementEndpoint ?? ticks
@@ -6690,6 +6771,7 @@ struct PlayerWindow: View {
                         frame.titleSceneTick == nil ? nil : frame.id
                     })
                     next.layers.removeAll { layer in
+                        if layer.id == PlayerLayer.thirdTransitionID { return true }
                         if layer.titleSceneTick != nil, refreshedTitleLayers.contains(layer.id) {
                             return true
                         }
