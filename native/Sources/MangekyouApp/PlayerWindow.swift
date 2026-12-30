@@ -3615,7 +3615,7 @@ private actor PlayerSession {
             }, bytes: { try self.rasterPayload($0) })
             guard let first = draws.first else { return nil }
             if ThirdDesktop.check == "journey" {
-                let trace = "third_composite=\(layer.resource.rangeSHA256) action=\(layer.selectedMember ?? -1) tick=\(layer.motionElapsedTicks ?? -1) draws=\(draws.count)\n"
+                let trace = "third_composite=\(layer.resource.rangeSHA256) action=\(layer.selectedMember ?? -1) tick=\(layer.motionElapsedTicks ?? -1) draws=\(draws.count) handle=\(layer.id)\n"
                 FileHandle.standardError.write(Data(trace.utf8))
             }
             return PlayerLayer(id: layer.id, image: first.image, hoverImage: nil, x: layer.x, y: layer.y,

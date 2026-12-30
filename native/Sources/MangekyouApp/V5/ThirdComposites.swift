@@ -151,6 +151,20 @@ final class ThirdComposites {
             if id == Self.basic, member == 8, key.offset == 49963,
                recipe.motionLayerFlags(source,selectedMember:member) == [1,0,1] { continue }
             let ref = layer.boundTextureLocations[slot] ?? recipe.embeddedTexture(source, slot: slot)?.location
+            // This verified motion-only container declares slot zero with
+            // type 0 and length 0 at byte 814. In the two epilogues the
+            // script clears file0 before releasing the motion object. There
+            // is no fallback image to draw in that state. A bound resource
+            // still goes through the ordinary byte and digest checks below.
+            if id == Self.characterFade, source.byteLength == 860, ref == nil, slot == 0,
+               layer.boundTextureLocations.isEmpty, layer.boundRasterPreview == nil,
+               (member == 0 && key.offset == 2014) || (member == 1 && key.offset == 5617) {
+                if ThirdDesktop.check == "journey" {
+                    let line = "third_empty_motion=\(id) handle=\(layer.id) action=\(member) key=\(key.offset) slot=\(slot) tick=\(tick)\n"
+                    FileHandle.standardError.write(Data(line.utf8))
+                }
+                continue
+            }
             // The series' first two-image clip has an empty slot-2
             // descriptor. The texture is only present if the VM binds it.
             if ref == nil && slot == 2 && id == Self.emptyTail { continue }
