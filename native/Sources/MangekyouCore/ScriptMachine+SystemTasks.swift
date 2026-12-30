@@ -77,7 +77,8 @@ extension ScriptMachine {
     }
 
     public mutating func restartAfterLinkedTitleReset(_ task: ScriptMachine,
-                                                     titleCheckpoint: ScriptMachine) throws {
+                                                 titleCheckpoint: ScriptMachine,
+                                                 firstStartup: ScriptMachine? = nil) throws {
         guard systemTaskEntryLabel.map(asciiLower) == "@@!reset", task.linkedTitleResetRequested,
               titleCheckpoint.canStartFromTitle else {
             throw ResourceError.rejected("confirmed_title_reset_requires_title_checkpoint")
@@ -85,6 +86,20 @@ extension ScriptMachine {
         var previous = self
         try previous.finishSystemLoadTask(task)
         var restored = titleCheckpoint
+        if usesFirstTitleWindow {
+            // The linked system task cannot own movie playback. Resume the
+            // primary VM at the original startup reset label so it can
+            // present the logo and restart BGM with new media handles.
+            guard let initial = firstStartup, initial.usesFirstTitleWindow, initial.phase == .ready,
+                  initial.program.document.source.relativePath == "data0.pack/startup.s",
+                  initial.program.document.source.sha256 == "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
+            else { throw ResourceError.rejected("first_startup_checkpoint_unavailable") }
+            let start = try initial.program.label("@@reset")
+            guard initial.program.ancestors[start].isEmpty else { throw ResourceError.rejected("restart_target_inside_control_block") }
+            restored = initial
+            restored.storage.frames = [ScriptFrame(returnIndex: nil, entryLabel: "@@reset")]
+            restored.transferControl(to: initial.program, at: start)
+        }
         // Restore the actual title wait and its caller context. Only copy
         // persistent data across the boundary, leaving scene handles behind.
         restored.systemDataSaveTarget = previous.systemDataSaveTarget
@@ -93,7 +108,7 @@ extension ScriptMachine {
         restored.storage.sessionSaveMetadata = previous.storage.sessionSaveMetadata
         restored.storage.sessionSaveThumbnails = previous.storage.sessionSaveThumbnails
         restored.storage.systemNameSlots = previous.storage.systemNameSlots
-        if previous.saveWriteHeaderVersion == 11 {
+        if previous.saveWriteHeaderVersion == 11 || usesFirstTitleWindow {
             // Keep system scalars across a return to title, but retain title-local
             // object handles and callback results from the title checkpoint.
             for (key, binding) in previous.storage.system where key.first == 0x23 {
@@ -263,13 +278,22 @@ extension ScriptMachine {
     }
 
     public mutating func startSystemLoadTask() throws -> ScriptMachine {
+        try startSystemLoadTask(interactiveFirstMenu: false)
+    }
+
+    package mutating func startSystemLoadTask(interactiveFirstMenu: Bool) throws -> ScriptMachine {
         guard phase == .waitingForSystemTask, let request = systemTaskRequest,
               var taskRepository = repository else {
             throw ResourceError.rejected("pending_system_task_required")
         }
         let startup = try taskRepository.load("sysstartup.s")
+        // A single trip through all 15 save/load pages exceeds 15,000 steps.
+        // Keep that limit per dispatch in runSystemLoadTask. A live menu can
+        // service many user events under the primary player's lifetime cap.
+        let interactive = interactiveFirstMenu && usesFirstTitleWindow && !retainFullTrace &&
+            ["@@!save", "@@!load", "@@!config", "@@!log"].contains(asciiLower(request.entryLabel))
         var task = try ScriptMachine(program: startup, allowExperimental: true, entryLabel: request.entryLabel,
-            maximumSteps: 15_000, maximumFrames: maximumFrames, repository: taskRepository,
+            maximumSteps: interactive ? maximumSteps : 15_000, maximumFrames: maximumFrames, repository: taskRepository,
             configuration: storage.configuration, imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
             imageExtendedValues: imageExtendedValues, imageMotionNames: imageMotionNames,
             imageMemoLines: imageMemoLines,

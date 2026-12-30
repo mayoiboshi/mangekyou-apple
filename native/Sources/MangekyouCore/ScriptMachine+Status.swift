@@ -153,6 +153,25 @@ extension ScriptMachine {
             guard refreshed else { throw ResourceError.rejected("display_configuration_refresh_unconfirmed") }
             storage.configDisplayRefreshRequested = false
         }
+        updateDisplayHostStatus()
+    }
+
+    // Only the rendering pass can apply the quality setting. Full-screen
+    // switches and refreshes still require the window's own acknowledgement.
+    package mutating func takeFirstRenderQuality() -> Bool {
+        guard usesFirstTitleWindow else { return false }
+        let key = "Interlace"
+        guard let value = storage.configDisplayOverrides[key] else {
+            return (try? storage.configuration?.value(for: key)) == "1"
+        }
+        if storage.configDisplayNeedsHostUpdate {
+            storage.configDisplayHostAppliedKeys.insert(key)
+            updateDisplayHostStatus()
+        }
+        return value != 0
+    }
+
+    private mutating func updateDisplayHostStatus() {
         let pendingKeys = storage.configDisplayOverrides.keys.contains {
             !storage.configDisplayHostAppliedKeys.contains($0)
         }

@@ -251,6 +251,23 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
             previousDelegate?.windowDidEnterFullScreen?(notification)
         }
 
+        private func failDisplayTransition() {
+            guard let revision = pendingDisplayConfigurationRevision else { return }
+            pendingDisplayConfigurationRevision = nil
+            pendingDisplayFullScreenValue = nil
+            displayConfigurationApplied?(revision, nil, false)
+        }
+
+        func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+            failDisplayTransition()
+            previousDelegate?.windowDidFailToEnterFullScreen?(window)
+        }
+
+        func windowDidFailToExitFullScreen(_ window: NSWindow) {
+            failDisplayTransition()
+            previousDelegate?.windowDidFailToExitFullScreen?(window)
+        }
+
         func windowDidExitFullScreen(_ notification: Notification) {
             if let window = notification.object as? NSWindow {
                 finishPendingDisplayConfigurationIfMatched(window)

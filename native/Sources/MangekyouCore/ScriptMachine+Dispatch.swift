@@ -287,6 +287,17 @@ extension ScriptMachine {
             try requestText(&step)
         case "?vtn":
             try queryVolumeType(&step)
+        case "?mv":
+            let scope = try step.storage.requireTableScope()
+            guard isLinkedLogTask, usesFirstTitleWindow, record.location.sourceSHA256 == Self.firstLogScript,
+                  record.location.lineNumber == 78, scope.count == 1,
+                  let id = scope.first, let bar = step.storage.bars[id] else {
+                throw ResourceError.rejected("bar_maximum_query_outside_profile")
+            }
+            try record.arity(0)
+            step.storage.clearResultBindings()
+            try step.storage.resultInteger(bar.maximum)
+            step.action = "first_log_bar_maximum"
         case "?vi":
             try queryBarValue(&step)
         case "l", "?v":

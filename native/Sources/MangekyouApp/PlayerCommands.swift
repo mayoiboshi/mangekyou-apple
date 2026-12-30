@@ -41,7 +41,7 @@ struct PlayerCommands: Commands {
                     menuButton(item)
                 }
                 if !menu.loadPages.isEmpty {
-                    Menu("读档页码") {
+                    Menu(FirstLocalLaunch.isBundled ? "存读档页码" : "读档页码") {
                         ForEach(menu.loadPages) { item in menuButton(item) }
                     }
                 }
@@ -75,7 +75,7 @@ struct PlayerCommands: Commands {
 
     @ViewBuilder
     private func menuButton(_ item: PlayerMenuItem) -> some View {
-        switch FifthLocalLaunch.isBundled ? item.id : "" {
+        switch (FifthLocalLaunch.isBundled || FirstLocalLaunch.isBundled) ? item.id : "" {
         case "player.windowSaveButton":
             menuAction(item).keyboardShortcut("s", modifiers: .command)
         case "player.windowLoadButton":

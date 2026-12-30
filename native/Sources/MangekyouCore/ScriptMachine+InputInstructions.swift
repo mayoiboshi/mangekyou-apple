@@ -57,8 +57,9 @@ extension ScriptMachine {
             keys == ["$10002", "$1001B", "$400F0", "$400F1"]
         let logKeys = isLinkedLogTask && keys == ["$10002", "$1001B", "$10009"]
         let logWheel = isLinkedLogTask && keys == ["$400F0", "$400F1"]
-        let logNavigation = isLinkedLogTask && keys == ["$00026", "$00028", "$00021", "$00022",
-            "$30026", "$30028", "$30021", "$30022", "$2000D"]
+        let arrows = ["$00026", "$00028", "$00021", "$00022", "$30026", "$30028", "$30021", "$30022"]
+        let logNavigation = isLinkedLogTask && (keys == arrows + ["$2000D"] ||
+            (keys == arrows && usesFirstTitleWindow && record.location.sourceSHA256 == Self.firstLogScript))
         guard entryScope == [ScriptStorage.inputHandle],
               stopCallbackFrameDepth != nil,
               (pointerPosition != nil || pendingLoadEscape || pendingAlbumViewerKey != nil ||

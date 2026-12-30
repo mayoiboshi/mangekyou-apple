@@ -22,6 +22,21 @@ extension ScriptMachine {
         return buttons
     }
 
+    private var stopCallbackBindings: [Data: ScriptBinding] {
+        var arrays = storage.system
+        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
+        // On Title 01, gbc/gsc leave the last hit in ResultObj[0] across the
+        // next stop. It is an output register, not a second control array.
+        // Keep the VM register intact and still reject real array aliases.
+        if usesFirstTitleWindow {
+            arrays.removeValue(forKey: Data("resultobj".utf8))
+        }
+        if let locals = storage.frames.last?.locals {
+            arrays.merge(locals, uniquingKeysWith: { _, local in local })
+        }
+        return arrays
+    }
+
     /// Enabled, unlocked button objects reachable through current global arrays
     /// while a stop callback is waiting. The host must keep the array identity
     /// because callbacks such as album and memory menus index non-`Button`
@@ -29,13 +44,8 @@ extension ScriptMachine {
     public var stopCallbackButtons: [UInt64: StopCallbackButton] {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, stopCallback != nil else { return [:] }
         let hostManagedButtons = hostManagedWindowButtonHandles
-        var arrays = storage.system
-        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
-        if let locals = storage.frames.last?.locals {
-            arrays.merge(locals, uniquingKeysWith: { _, local in local })
-        }
         var candidates: [UInt64: [StopCallbackButton]] = [:]
-        for (key, binding) in arrays {
+        for (key, binding) in stopCallbackBindings {
             guard let array = String(data: key, encoding: .utf8),
                   array.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else { continue }
             for (offset, value) in binding.elements.enumerated() {
@@ -64,13 +74,8 @@ extension ScriptMachine {
 
     public var stopCallbackUserInputButtons: [UInt64: StopCallbackButton] {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, stopCallback != nil else { return [:] }
-        var arrays = storage.system
-        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
-        if let locals = storage.frames.last?.locals {
-            arrays.merge(locals, uniquingKeysWith: { _, local in local })
-        }
         var candidates: [UInt64: [StopCallbackButton]] = [:]
-        for (key, binding) in arrays {
+        for (key, binding) in stopCallbackBindings {
             guard let array = String(data: key, encoding: .utf8),
                   array.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else { continue }
             for (offset, value) in binding.elements.enumerated() {
@@ -90,13 +95,8 @@ extension ScriptMachine {
 
     public var stopCallbackImageInputs: [UInt64: StopCallbackButton] {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil, stopCallback != nil else { return [:] }
-        var arrays = storage.system
-        arrays.merge(storage.global, uniquingKeysWith: { _, global in global })
-        if let locals = storage.frames.last?.locals {
-            arrays.merge(locals, uniquingKeysWith: { _, local in local })
-        }
         var candidates: [UInt64: [StopCallbackButton]] = [:]
-        for (key, binding) in arrays {
+        for (key, binding) in stopCallbackBindings {
             guard let array = String(data: key, encoding: .utf8),
                   array.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else { continue }
             for (offset, value) in binding.elements.enumerated() {

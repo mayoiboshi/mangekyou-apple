@@ -1,10 +1,10 @@
 import Foundation
 
 extension ScriptMachine {
-    mutating func loadBarResources(_ step: inout ScriptStep, firstConfiguration: Bool = false) throws {
+    mutating func loadBarResources(_ step: inout ScriptStep, firstConfiguration: Bool = false, firstLog: Bool = false) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        try record.arity(firstConfiguration ? 3 : 4)
+        try record.arity(firstConfiguration || firstLog ? 3 : 4)
         guard entryScope.count == 1,
               let handle = entryScope.first, step.storage.bars[handle] != nil,
               var activeRepository = step.repository, let imageLoader else {
@@ -16,7 +16,12 @@ extension ScriptMachine {
         }
         // The first layout uses l(knob, rail, 0); l2 adds a progress texture.
         var values = try record.fields.indices.map { try barOperand($0) }
-        if firstConfiguration {
+        if firstLog {
+            guard case .string(let thumb) = values[0], asciiLower(thumb) == "scroll_button.b",
+                  case .string(let rail) = values[1], asciiLower(rail) == "scroll_bar_log.b",
+                  values[2].integer == 1 else { throw ResourceError.rejected("first_log_scrollbar_shape") }
+            values.insert(.string(""), at: 2)
+        } else if firstConfiguration {
             guard case .string(let thumb) = values[0], asciiLower(thumb) == "scroll_button.b",
                   case .string(let rail) = values[1], ["scroll_bar_s.b", "scroll_bar.b"].contains(asciiLower(rail)),
                   values[2].integer == 0 else { throw ResourceError.rejected("first_configuration_bar_shape") }

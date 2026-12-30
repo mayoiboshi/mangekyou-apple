@@ -9,13 +9,15 @@ enum FifthSettingsPanel: String, Identifiable {
 
 struct FifthSettings: View {
     let panel: FifthSettingsPanel
+    private let first: Bool
     let apply: (String?) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var choice: String
     private let fonts: [String]
 
-    init(panel: FifthSettingsPanel, initial: String?, apply: @escaping (String?) -> Void) {
+    init(panel: FifthSettingsPanel, initial: String?, first: Bool = false, apply: @escaping (String?) -> Void) {
         self.panel = panel
+        self.first = first
         self.apply = apply
         let families = NSFontManager.shared.availableFontFamilies.filter {
             !$0.hasPrefix(".") && NSFont(name: $0, size: 24) != nil
@@ -49,10 +51,10 @@ struct FifthSettings: View {
                 }
             case .system:
                 Text("系统信息").font(.headline)
-                LabeledContent("游戏", value: FifthTitle.displayName)
+                LabeledContent("游戏", value: first ? FirstLocalLaunch.displayName : FifthTitle.displayName)
                 LabeledContent("系统", value: "macOS " + ProcessInfo.processInfo.operatingSystemVersionString)
                 LabeledContent("画面尺寸", value: "1280 × 720")
-                LabeledContent("存档格式", value: "V11")
+                LabeledContent("存档格式", value: first ? "V10" : "V11")
                 HStack {
                     Spacer()
                     Button("关闭") { dismiss() }.keyboardShortcut(.defaultAction)
