@@ -9,6 +9,7 @@ struct FifthLocalLaunch: Decodable, Sendable {
     let profile: String
     let decoder: String
     let saves: String
+    let simplifiedChineseSaves: String?
 
     static var isBundled: Bool {
         Bundle.main.object(forInfoDictionaryKey: "MangekyouFifthPlayer") as? Bool == true
@@ -33,7 +34,9 @@ struct FifthLocalLaunch: Decodable, Sendable {
             }
             let root = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
             free(canonical)
-            for readOnly in [selected.game, selected.assets, selected.profile, selected.saves] {
+            var protectedPaths = [selected.game, selected.assets, selected.profile, selected.saves]
+            if let chinese = selected.simplifiedChineseSaves { protectedPaths.append(chinese) }
+            for readOnly in protectedPaths {
                 let protected = URL(fileURLWithPath: readOnly).resolvingSymlinksInPath().standardizedFileURL
                 guard !root.pathComponents.starts(with: protected.pathComponents) else {
                     throw ResourceError.rejected("fifth_player_verification_root")
@@ -44,8 +47,23 @@ struct FifthLocalLaunch: Decodable, Sendable {
         } else {
             arguments += ["--save-dir", selected.saves]
         }
-        guard let launch = PlayerLaunch(arguments: arguments) else {
+        guard var launch = PlayerLaunch(arguments: arguments) else {
             throw ResourceError.rejected("fifth_local_paths_unavailable")
+        }
+        if let chinese = selected.simplifiedChineseSaves {
+            guard FifthRoute.selected == nil, let local = launch.saveURL else {
+                throw ResourceError.rejected("fifth_chinese_story_profile")
+            }
+            if selfCheck {
+                // Self-check only uses its temporary bank.
+                launch.simplifiedChineseSaves = local
+            } else {
+                let sibling = local.deletingLastPathComponent().appendingPathComponent("SimplifiedChinese", isDirectory: true)
+                guard local.lastPathComponent == "SaveData", sibling.path == chinese else {
+                    throw ResourceError.rejected("fifth_chinese_bank_invalid")
+                }
+                launch.simplifiedChineseSaves = try SafeDirectory(sibling).root
+            }
         }
         return launch
     }

@@ -16,7 +16,8 @@ struct FifthTitle: Sendable {
     private let index: ScriptModuleCatalog
 
     init(replay: SafeDirectory, game: SafeDirectory, catalog: Data, summary: Data, recipe: Data,
-         decoder: URL, index: ScriptModuleCatalog) throws {
+         decoder: URL, index: inout ScriptModuleCatalog, assets: SafeDirectory,
+         simplifiedChinese: Bool) throws {
         try FifthMediaTools.verify(decoder)
         guard catalog.sha256Hex == "41f814feca927968db6394e5aeeee5031213e9501a594af92df4816451d68432",
               summary.sha256Hex == "13ff8e6886aeab1da60b84c07da3d7a266045b6809952eeae5bb6d95d56e8900",
@@ -25,8 +26,36 @@ struct FifthTitle: Sendable {
               try game.read(Self.executable, limit: 16 * 1024 * 1024).sha256Hex ==
                 "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10"
         else { throw ResourceError.rejected("fifth_title_profile_mismatch") }
+        if simplifiedChinese {
+            try Self.selectChineseStory(in: &index, assets: assets)
+        }
         supplemental = try SafeDirectory(replay.root.appendingPathComponent("additional", isDirectory: true))
         self.index = index
+    }
+
+    // Only change the paired main-story modules in this pinned V11 catalogue.
+    // Preserve the dispatcher, menu, media and original route selections.
+    private static func selectChineseStory(in index: inout ScriptModuleCatalog, assets: SafeDirectory) throws {
+        let originals = index.entries.filter {
+            $0.sourceFile.hasPrefix("data8.pack/scenario/本編/") && $0.sourceFile.hasSuffix(".s")
+        }
+        guard originals.count == 61, FifthRoute.selected == nil else {
+            throw ResourceError.rejected("fifth_chinese_story_profile")
+        }
+        var selected = index
+        for original in originals {
+            try Task.checkCancellation()
+            let path = original.logicalPath
+            guard try index.resolve(path) == original,
+                  let translation = index.reference(forPhysical: "data9.pack/" + path),
+                  translation.logicalPath == path,
+                  let bytes = try? assets.read(translation.sourceFile, limit: 4 * 1024 * 1024),
+                  bytes.sha256Hex == translation.sourceSHA256 else {
+                throw ResourceError.rejected("fifth_chinese_story_unavailable")
+            }
+            try selected.select(sourceFile: translation.sourceFile)
+        }
+        index = selected
     }
 
     /// K20 changes its window namespace to avg2. The selected resources
