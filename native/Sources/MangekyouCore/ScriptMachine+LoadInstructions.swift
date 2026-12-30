@@ -4,6 +4,11 @@ extension ScriptMachine {
     mutating func loadScopedValue(_ step: inout ScriptStep, command: String) throws {
         let loadScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "l", step.storage.isTitle02, loadScope.count == 1,
+           let handle = loadScope.first, step.storage.bars[handle] != nil,
+           record.location.sourceSHA256 == SecondTitleProfile.configLayoutSHA {
+            return try loadBarResources(&step, legacySlider: true)
+        }
         if command == "l", loadScope == [ScriptStorage.systemDataHandle] {
             guard record.fields.count <= 1 else { throw ResourceError.rejected("unsupported_command_arity") }
             var requested = ""
@@ -185,9 +190,17 @@ extension ScriptMachine {
         }
         if command == "l", let handle = loadScope.first,
            loadScope.count == 1, step.storage.movies[handle] != nil {
-            try record.arity(2)
+            // avgsystem_movieobject.s uses path, sound mode and a trailing
+            // default (zero) mode. Other third-operand modes remain unknown.
+            let hasDefaultMode = step.storage.isTitle02 && record.location.lineNumber == 94 &&
+                record.location.sourceFile == "data7.pack/avg/avgsystem_movieobject.s" &&
+                record.location.sourceSHA256 == "75c23d29388cba4be2e4e8386d41a2901c0c3ba9584924731975a34d9b3c28ec"
+            try record.arity(hasDefaultMode ? 3 : 2)
             func operand(_ slot: Int) throws -> ScriptValue {
                 try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_movie_operand_outside_profile")
+            }
+            if hasDefaultMode, try operand(2).integer != 0 {
+                throw ResourceError.rejected("theora_load_mode_outside_profile")
             }
             guard var channel = step.storage.movies[handle], channel.initialized,
                   case .string(let path) = try operand(0), try operand(1).integer == 1,

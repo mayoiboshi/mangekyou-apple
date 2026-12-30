@@ -60,10 +60,7 @@ extension ScriptMachine {
         if currentStoryDialogueWasRead {
             return true
         }
-        let line = labelHistoryProbe.frames.first {
-            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
-                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
-        }
+        let line = labelReadFrame(in: labelHistoryProbe)
         return line?.uniqueLabel == true && line?.logicalPathAvailable == true && line?.candidateReadStatus == 1
     }
 
@@ -73,10 +70,7 @@ extension ScriptMachine {
     }
 
     package var researchDialogueSkipSnapshot: ResearchDialogueSkipSnapshot {
-        let selected = labelHistoryProbe.frames.first {
-            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
-                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
-        }
+        let selected = labelReadFrame(in: labelHistoryProbe)
         let mode = try? storage.read("#SkipMode").integer
         let storyRead = currentStoryDialogueWasRead
         let skipAllowed = allowsDialogueSkipAtCurrentWait

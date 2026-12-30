@@ -252,7 +252,16 @@ extension ScriptRecord {
                 candidate.soundChannels[stream]?.volumeLastDuration = timing[0]
                 candidate.soundChannels[stream]?.volumeDelay = timing[1]
                 candidate.soundChannels[stream]?.savedVolumeRampTarget = nil
-                if let previous, !previous.playing, previous.resource != nil,
+                // The earlier sound script issues a timed setter and play
+                // twice before the host takes the first envelope. Music can
+                // set the very same level immediately, then request a timed
+                // transition. Both starts have an explicit, unclaimed origin.
+                let repeated = candidate.isTitle02 && previous?.volumeChangePending == true &&
+                    previous?.volumeControlToken == nil && previous?.volume == integer &&
+                    previous?.volumeDelay == 0 && timing[1] == 0 &&
+                    (previous?.volumeDuration == 0 ||
+                     (previous?.stoppedStreamVolumeBaseline != nil && previous?.volumeDuration == timing[0]))
+                if let previous, !previous.playing || repeated, previous.resource != nil,
                    timing[0] > 0, (0...ScriptMachine.maximumNativeStreamVolume).contains(integer) {
                     // A stopped stream has no advancing host envelope. Preserve
                     // only a known stable baseline for the first timed setter.

@@ -49,10 +49,10 @@ struct FifthSettings: View {
                 }
             case .system:
                 Text("系统信息").font(.headline)
-                LabeledContent("游戏", value: FifthTitle.displayName)
+                LabeledContent("游戏", value: SecondLocalLaunch.isBundled ? SecondLocalLaunch.displayName : FifthTitle.displayName)
                 LabeledContent("系统", value: "macOS " + ProcessInfo.processInfo.operatingSystemVersionString)
                 LabeledContent("画面尺寸", value: "1280 × 720")
-                LabeledContent("存档格式", value: "V11")
+                LabeledContent("存档格式", value: SecondLocalLaunch.isBundled ? "第二作 Mac 存档 · V10" : "V11")
                 HStack {
                     Spacer()
                     Button("关闭") { dismiss() }.keyboardShortcut(.defaultAction)

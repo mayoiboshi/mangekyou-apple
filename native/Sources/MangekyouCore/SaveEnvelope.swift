@@ -214,6 +214,8 @@ public struct SaveEnvelope: Encodable {
         let offset: Int
         let version: Int32
         switch binary.sha256Hex {
+        case SecondTitleProfile.executableSHA256:
+            return .init(template: SecondTitleProfile.slotMarker, version: 10)
         case "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5":
             offset = 2_686_116
             version = 10

@@ -520,6 +520,13 @@ extension ScriptMachine {
         guard storage.enabledButtons.contains(handle), var message = storage.buttonText[handle],
               let bounds = storage.buttonTextBounds[handle], bounds.count == 4,
               message.pendingOutput.isEmpty, !message.committedOutput.isEmpty else { return nil }
+        if storage.isTitle02, let language=repository?.secondLocalization,
+           storage.buttonResources[handle]?.sourceSHA256 == SecondTitleProfile.trackSHA {
+            message.committedOutput = message.committedOutput.map { item in
+                if case .text(let title) = item { return .text(language.track(title)) }
+                return item
+            }
+        }
         message.textBounds = bounds
         message.placement = [0, 0, 0]
         message.enabled = true
@@ -713,6 +720,12 @@ extension ScriptMachine {
     public struct DialogueHistoryLine: Sendable {
         public let speaker: String
         public let text: String
+        package var voice: String = ""
+    }
+
+    package var secondReadingHistory: [DialogueHistoryLine] {
+        guard storage.isTitle02 else { return recentDialogueHistory }
+        return storage.dialogueLogEntries.map { .init(speaker:$0.speaker,text:$0.text,voice:$0.voice) }
     }
 
     public var recentDialogueHistory: [DialogueHistoryLine] {

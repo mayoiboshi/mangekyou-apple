@@ -67,6 +67,7 @@ struct ImageMemberRecipe: Decodable, Sendable {
             return tick
         }
     }
+    let second_title_scene: SecondTitleScene?
     let imoavi_frame_references: [FrameReference]?
     let motion_canvas_inputs: MotionCanvasInputs?
     struct MotionDurationInputs: Decodable, Sendable { let duration: Int32; let loop_start: Int32 }

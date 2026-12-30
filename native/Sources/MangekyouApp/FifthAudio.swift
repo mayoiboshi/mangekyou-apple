@@ -15,6 +15,35 @@ struct FifthMenuSound {
     let pan: Float
     let isVoice: Bool
 
+    init?(secondTask task: ScriptMachine, entry: String?) throws {
+        guard task.phase == .waitingForMedia, let source = task.soundPlaybackRequest,
+              let channel = task.soundPlaybackChannel else { return nil }
+        if ScriptMachine.directSoundChannelIndex(channel) == 12 {
+            guard source.sourceFile == "data7.pack/misc/sys_cancel.wav",
+                  source.sourceSHA256 == "8e5b4fd237334e4e97d911db6534809e6cac09bff847e2f13addf2fbb8f02ca5",
+                  task.activeDirectPlaybackSnapshots[channel]?.source == source else {
+                throw ResourceError.rejected("second_menu_cancel_identity")
+            }
+        } else if entry?.lowercased() == "@@!config", ScriptMachine.streamSaveChannelIndex(channel) == 14 {
+            guard source.sourceFile == "data7.pack/script/config/soundtest.ogg",
+                  source.sourceSHA256 == "e2b894389ffa44c1acc6a0ea17299a4eb20b48c5d73916e6d57c08e53fbee183" else {
+                throw ResourceError.rejected("second_menu_preview_identity")
+            }
+        } else { return nil }
+        guard task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
+              let category = try task.soundCategoryGains(only:[channel])[channel],
+              let volume = task.soundPlaybackInitialVolume ?? task.immediateSoundVolumes[channel],
+              let position = task.immediateSoundPans[channel] else {
+            throw ResourceError.rejected("second_menu_sound_state")
+        }
+        self.source = source
+        self.channel = channel
+        filter = .current(in:task,channel:channel)
+        isVoice = false
+        gain = Float(category) / 256 * Float(max(0, volume)) / 256
+        pan = Float(min(256, max(-256,position))) / 256
+    }
+
     init?(_ task: ScriptMachine, entry: String?) throws {
         guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel,
               let index = ScriptMachine.streamSaveChannelIndex(channel) else { return nil }

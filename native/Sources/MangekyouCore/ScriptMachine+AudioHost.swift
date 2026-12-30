@@ -222,6 +222,7 @@ extension ScriptMachine {
         }
         soundPlaybackRequest = nil
         soundPlaybackChannel = nil
+        replacedStreamStartStep = nil
         soundPlaybackPreservesPosition = false
         if phaseAfterSavedAudioStarts != nil {
             startNextSavedAudio()

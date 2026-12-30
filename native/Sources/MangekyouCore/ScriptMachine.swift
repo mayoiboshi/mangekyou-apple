@@ -408,6 +408,9 @@ public struct ScriptMachine: Sendable {
     public internal(set) var soundPlaybackRequest: ScriptLocation?
     public internal(set) var soundPlaybackChannel: UInt64?
     public internal(set) var soundPlaybackPreservesPosition = false
+    /// Only the host owning this exact earlier stream can supply a live
+    /// envelope when a second-title restart replaces an active player.
+    package internal(set) var replacedStreamStartStep: Int?
 
     public var allowLiveSoundPositionQuery = false
     public var allowLiveSoundSwapHandoff = false
@@ -461,8 +464,7 @@ public struct ScriptMachine: Sendable {
         self.imageLayerClockAdvance = imageLayerClockAdvance
         self.saveTextureJPEGEncoder = saveTextureJPEGEncoder
         storage.configuration = configuration
-        storage.isTitle02 = configuration?.summary?.source.sourceSHA256 ==
-            "5f1ba4cb1642dd21fb25b67bb42518318a0110d40b17284a100d035e124bc3f3"
+        storage.isTitle02 = configuration?.summary?.source.sourceSHA256 == SecondTitleProfile.configSHA256
         var pinnedRepository = repository
         let prepared = try pinnedRepository?.attachRoot(program) ?? program
         self.program = prepared; self.repository = pinnedRepository

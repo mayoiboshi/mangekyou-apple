@@ -1,10 +1,10 @@
 import Foundation
 
 extension ScriptMachine {
-    mutating func loadBarResources(_ step: inout ScriptStep) throws {
+    mutating func loadBarResources(_ step: inout ScriptStep, legacySlider: Bool = false) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        try record.arity(4)
+        try record.arity(legacySlider ? 3 : 4)
         guard entryScope.count == 1,
               let handle = entryScope.first, step.storage.bars[handle] != nil,
               var activeRepository = step.repository, let imageLoader else {
@@ -14,7 +14,14 @@ extension ScriptMachine {
         func barOperand(_ slot: Int) throws -> ScriptValue {
             try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_bar_operand")
         }
-        let values = try (0..<4).map { try barOperand($0) }
+        var values = try record.fields.indices.map { try barOperand($0) }
+        if legacySlider {
+            // Early horizontal bars carry knob, rail and mode with no
+            // progress texture. Map only the nine original layout records.
+            guard [46,56,66,76,86,96,106,116,126].contains(record.location.lineNumber),
+                  values[2].integer == 0 else { throw ResourceError.rejected("second_slider_shape") }
+            values.insert(.string(""),at:2)
+        }
         guard case .string(let first) = values[0],
               case .string(let second) = values[1], !second.isEmpty,
               case .string(let third) = values[2], let mode = values[3].integer,
@@ -37,6 +44,11 @@ extension ScriptMachine {
             }
             references[index] = ScriptLocation(sourceFile: reference.sourceFile, sourceSHA256: reference.sourceSHA256,
                 byteOffset: 0, byteLength: data.count, rangeSHA256: data.sha256Hex, lineNumber: 1)
+        }
+        if legacySlider {
+            guard references[0]?.sourceSHA256 == SecondTitleProfile.configKnobSHA,
+                  let track = references[1], let width = SecondTitleProfile.configTracks[track.sourceSHA256],
+                  hitTrackSize == SIMD2(width,32) else { throw ResourceError.rejected("second_slider_identity") }
         }
         var bar = ScriptStorage.BarObject(resources: references, resourceLoadMode: mode)
         bar.hitTrackSize = hitTrackSize

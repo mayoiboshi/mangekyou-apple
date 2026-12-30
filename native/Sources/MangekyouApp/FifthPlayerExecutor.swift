@@ -1,4 +1,4 @@
-#if TITLE05_DESKTOP
+#if TITLE05_DESKTOP || TITLE02_DESKTOP
 import Foundation
 
 /// Keep the script VM and the synchronous Core Graphics compositor on a

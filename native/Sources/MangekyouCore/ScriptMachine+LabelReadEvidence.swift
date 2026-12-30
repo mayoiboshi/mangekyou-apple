@@ -30,10 +30,7 @@ extension ScriptMachine {
 
     mutating func recordResearchLabelRead(record: ScriptRecord, outcome: Int32?) {
         guard researchLabelReadTraceEnabled, researchLabelReadTraceCount < 512 else { return }
-        let selected = labelHistoryProbe.frames.first {
-            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
-                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
-        }
+        let selected = labelReadFrame(in: labelHistoryProbe)
         struct Evidence: Encodable {
             let step: Int
             let location: ScriptLocation

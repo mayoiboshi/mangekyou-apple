@@ -91,6 +91,8 @@ extension ScriptMachine {
             try storeScopedValue(&step, command: command)
         case "?k2":
             try queryLabelRead(&step)
+        case "?md" where step.storage.isTitle02:
+            try queryMovieDecoder(&step)
         case "?mcw", "?ap":
             try queryAutoPlay(&step, command: command)
         case "?cv", "?cvv", "?cvm", "cvv", "cvm":

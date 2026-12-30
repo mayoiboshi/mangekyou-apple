@@ -434,6 +434,21 @@ extension ScriptMachine {
         storage.bars[handle]?.movePointer(to: value, changeCycles: 4)
     }
 
+    // The second title samples the pointer from ViewScroll, even if no
+    // button event is delivered. Sample once per presented window frame.
+    package var secondTitleViewTimerActive: Bool {
+        guard storage.isTitle02, timerReturn == nil else { return false }
+        let live = storage.timers.values.filter { $0.enabled && $0.callback != nil }
+        return live.count == 1 && live[0].interval == 0 &&
+            live[0].callback?.label.lowercased() == "@@!viewscroll"
+    }
+
+    package mutating func updateSecondTitlePointer(x: Int32, y: Int32) {
+        guard secondTitleViewTimerActive, (0..<1280).contains(x), (0..<720).contains(y) else { return }
+        lastPointerPosition = (x,y)
+        pointerPosition = (x,y)
+    }
+
     /// The most recent explicit host sample survives a stop-callback handoff.
     package var currentPointerSample: (x: Int32, y: Int32)? { pointerPosition ?? lastPointerPosition }
 

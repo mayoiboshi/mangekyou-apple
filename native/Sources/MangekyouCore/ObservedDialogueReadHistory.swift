@@ -14,10 +14,18 @@ package enum ObservedDialogueReadHistory {
     }
 
     package static func record(_ key: String, in directory: SafeDirectory) throws -> Set<String> {
-        try directory.withExclusiveSaveAccess {
+        try recordBatch([key], in: directory)
+    }
+
+    package static func recordBatch(_ additions: Set<String>, in directory: SafeDirectory) throws -> Set<String> {
+        guard additions.count <= maximumCount, additions.allSatisfy({ $0.utf8.count == 64 &&
+              $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } })
+        else { throw ResourceError.rejected("mac_dialogue_read_history_invalid") }
+        return try directory.withExclusiveSaveAccess {
             let previous = try directory.readIfPresent(name, limit: maximumBytes)
-            var keys = try decode(previous)
-            guard keys.count < maximumCount, keys.insert(key).inserted else { return keys }
+            let saved = try decode(previous)
+            let keys = saved.union(additions)
+            guard keys.count <= maximumCount, keys.count > saved.count else { return saved }
             let data = try JSONEncoder().encode(keys.sorted())
             try directory.replaceAtomically(name, data: data, limit: maximumBytes,
                                             expectedDestination: previous.map { .sha256($0.sha256Hex) } ?? .absent)

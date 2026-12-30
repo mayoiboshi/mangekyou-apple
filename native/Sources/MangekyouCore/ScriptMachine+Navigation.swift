@@ -8,7 +8,8 @@ extension ScriptMachine {
 
     static func isStartupCleanupSite(_ location: ScriptLocation, line: Int) -> Bool {
         location.sourceFile == "data0.pack/startup.s" &&
-            location.sourceSHA256 == "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1" &&
+            (location.sourceSHA256 == "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1" ||
+             location.sourceSHA256 == SecondTitleProfile.startupSHA256) &&
             location.lineNumber == line
     }
 
@@ -72,6 +73,8 @@ extension ScriptMachine {
         switch (location.sourceFile, location.lineNumber) {
         case ("data8.pack/script/title/main.s", 81):
             return location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
+        case ("data7.pack/script/title/main.s", 69):
+            return location.sourceSHA256 == SecondTitleProfile.titleSHA256
         case ("data7.pack/script/title/main.s", 96):
             return location.sourceSHA256 == "90b4c2a8ab7a4c63c2579ebd779771655d85b7ff5b49f81b8d5813c64f8eaee3"
         default:
@@ -80,7 +83,10 @@ extension ScriptMachine {
     }
 
     static func isTitleQuitCompletion(_ location: ScriptLocation) -> Bool {
-        (location.sourceFile == "data8.pack/script/sequence/onquit.s" ||
+        if location.sourceFile == "data7.pack/script/sequence/onquit.s", location.lineNumber == 19 {
+            return location.sourceSHA256 == SecondTitleProfile.quitSHA256
+        }
+        return (location.sourceFile == "data8.pack/script/sequence/onquit.s" ||
          location.sourceFile == "data7.pack/script/sequence/onquit.s") && location.lineNumber == 23 &&
             location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98"
     }
@@ -331,7 +337,8 @@ extension ScriptMachine {
 extension ScriptMachine {
     package var atSoundMenu: Bool {
         guard phase == .waitingForEvent, let site = playbackStatus.currentLocation else { return false }
-        return site.sourceSHA256 == "5ebcf8c924b57b75e92fdf74095812778a54d5f12f8e98f1156effded947f2aa" &&
+        return (site.sourceSHA256 == "5ebcf8c924b57b75e92fdf74095812778a54d5f12f8e98f1156effded947f2aa" ||
+                storage.isTitle02 && site.sourceSHA256 == SecondTitleProfile.musicSHA) &&
             site.lineNumber == 15 && stopCallbackFrameDepth == nil
     }
 

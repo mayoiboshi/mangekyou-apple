@@ -29,6 +29,7 @@ extension ScriptRecord {
 extension ScriptExpression {
     func readOnly(in candidate: ScriptStorage, rejectingMutation issue: String) throws -> ScriptValue {
         try evaluate(
+            secondTitleComparisons: candidate.isTitle02,
             read: { try candidate.read($0) },
             write: { _, _ in throw ResourceError.rejected(issue) },
             readIndexed: { try candidate.readIndexed($0, $1) })

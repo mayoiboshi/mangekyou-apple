@@ -13,6 +13,7 @@ final class FifthSceneStream: @unchecked Sendable {
     let frames: Int64
     let width: Int
     let height: Int
+    private let second: SecondClip?
     private let space: CGColorSpace
     private let embeddedFile: FileHandle?
     private let lock = NSLock()
@@ -24,7 +25,8 @@ final class FifthSceneStream: @unchecked Sendable {
     private var frameBytes: Int { width * height * 4 }
 
     init(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
-         embedded: (offset:Int,length:Int,sha256:String)? = nil) throws {
+         embedded: (offset:Int,length:Int,sha256:String)? = nil,
+         second: SecondClip? = nil) throws {
         let container = try assets.read(source.sourceFile, limit: ScriptMovieHeader.standaloneVideoByteLimit)
         guard source.byteOffset == 0, source.byteLength == container.count,
               source.sourceSHA256 == source.rangeSHA256, container.sha256Hex == source.sourceSHA256,
@@ -32,7 +34,17 @@ final class FifthSceneStream: @unchecked Sendable {
             throw ResourceError.rejected("fifth_scene_movie_source_changed")
         }
         let bytes: Data
-        if let part = embedded {
+        self.second = second
+        if let member = second {
+            guard embedded == nil, source.sourceFile.hasPrefix("data3.pack/image/"),
+                  source.sourceFile.hasSuffix(".b"), member.offset > 0, member.bytes > 0,
+                  member.offset <= container.count-member.bytes else {
+                throw ResourceError.rejected("second_video_range")
+            }
+            bytes = container.subdata(in:member.offset..<(member.offset+member.bytes))
+            guard bytes.sha256Hex == member.sha else { throw ResourceError.rejected("second_video_identity") }
+            embeddedFile = try Self.privateInput(bytes)
+        } else if let part = embedded {
             guard source.sourceSHA256 == "5f4b9bacbe549982b734330d89648bb41bcdbadbbfb7ea136ad3eb59d1d47af0",
                   part.offset == 5_612_531, part.length == 3_299_259, part.offset + part.length <= container.count,
                   part.sha256 == "5a9a7153d6fb4b1de8052f83ac659e2ddfcef65e9deab04852773262d4351407" else {
@@ -50,11 +62,18 @@ final class FifthSceneStream: @unchecked Sendable {
         }
         let (w,h) = try ScriptMovieHeader.theoraDimensions(bytes)
         let rate = try ScriptMovieHeader.theoraFrameRate(bytes)
-        guard w == 1280, [720,1440].contains(h), rate.numerator == 30, rate.denominator == 1 else {
-            throw ResourceError.rejected("fifth_scene_movie_geometry")
+        if let member = second {
+            guard w == member.width, h == member.height, w <= 1280, h <= 720,
+                  rate.numerator == member.numerator, rate.denominator == member.denominator,
+                  (1...3200).contains(member.frames) else { throw ResourceError.rejected("second_clip_geometry") }
+        } else {
+            guard w == 1280, [720,1440].contains(h), rate.numerator == 30, rate.denominator == 1 else {
+                throw ResourceError.rejected("fifth_scene_movie_geometry")
+            }
         }
         let count: Int64
-        if embedded != nil {
+        if let second { count=second.frames }
+        else if embedded != nil {
             guard h == 720 else { throw ResourceError.rejected("fifth_title_stream_dimensions") }
             count = 300
         } else if source.sourceSHA256 == "0e4e9364c1b179729a6d0357e3b1c57910e36022c6dacdbd83d12a97dbc429fa" {
@@ -115,7 +134,8 @@ final class FifthSceneStream: @unchecked Sendable {
         FifthMediaTools.configure(worker, decoder:ffmpeg)
         // Theora represents repeated images by timestamps. Resolve its
         // 30 Hz presentation slots before trimming an arbitrary saved seek.
-        let timeline = "fps=fps=30:start_time=0:round=near,trim=start_frame=\(index)"
+        let timeline = second == nil ? "fps=fps=30:start_time=0:round=near,trim=start_frame=\(index)"
+            : "trim=start_frame=\(index)"
         worker.arguments = ["-nostdin","-v","error","-xerror","-protocol_whitelist","fd",
             "-threads","1","-fd","0","-i","fd:","-an","-map","0:v:0","-filter_threads","1",
             "-vf",timeline,"-fps_mode","passthrough","-frames:v",String(frames-index),

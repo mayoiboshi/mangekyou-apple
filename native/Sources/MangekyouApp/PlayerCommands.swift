@@ -30,8 +30,22 @@ struct PlayerCommands: Commands {
     @AppStorage("player.masterVolume") private var masterVolume: Double = 1
     @AppStorage("player.isMuted") private var isMuted = false
 
+    @AppStorage("orchard.second.language") private var secondLanguage = "zh-Hans"
+
     var body: some Commands {
         CommandMenu("游戏") {
+            if SecondLocalLaunch.isBundled && !SecondLocalLaunch.checking {
+                Menu("游戏语言") {
+                    Picker("下次启动时使用", selection: $secondLanguage) {
+                        Text("简体中文 · 1.03").tag("zh-Hans")
+                        Text("日本語").tag("ja")
+                    }
+                    .pickerStyle(.inline)
+                    Divider()
+                    Text("重启后生效，两种语言分别存档")
+                }
+                Divider()
+            }
             if let menu {
                 ForEach(menu.titleItems) { item in
                     menuButton(item)
@@ -75,7 +89,15 @@ struct PlayerCommands: Commands {
 
     @ViewBuilder
     private func menuButton(_ item: PlayerMenuItem) -> some View {
-        switch FifthLocalLaunch.isBundled ? item.id : "" {
+        switch FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled ? item.id : "" {
+        case "player.second.auto":
+            menuAction(item).keyboardShortcut("a",modifiers:[.command,.shift])
+        case "player.forward.all","player.forward.stop":
+            menuAction(item).keyboardShortcut(.rightArrow, modifiers:.command)
+        case "player.forward.read":
+            menuAction(item).keyboardShortcut(.rightArrow, modifiers:[.command,.shift])
+        case "player.history" where SecondLocalLaunch.isBundled:
+            menuAction(item).keyboardShortcut("h",modifiers:[.command,.shift])
         case "player.windowSaveButton":
             menuAction(item).keyboardShortcut("s", modifiers: .command)
         case "player.windowLoadButton":

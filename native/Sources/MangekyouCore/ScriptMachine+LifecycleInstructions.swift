@@ -225,7 +225,9 @@ extension ScriptMachine {
         if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil,
            ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
               .contains(asciiLower(record.location.sourceFile)),
-           record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
+           record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" ||
+            (record.location.sourceFile == "data7.pack/script/sequence/onreset.s" &&
+             record.location.lineNumber == 19 && record.location.sourceSHA256 == SecondTitleProfile.resetSHA256) {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true
             phase = .finished

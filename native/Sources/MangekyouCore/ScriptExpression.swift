@@ -90,11 +90,12 @@ public indirect enum ScriptExpression: Sendable {
         }
     }
 
-    public func evaluate(read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
+    public func evaluate(secondTitleComparisons: Bool = false,
+                         read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
                          readIndexed: ((String, Int32) throws -> ScriptValue)? = nil,
                          writeIndexed: ((String, Int32, ScriptValue) throws -> Void)? = nil) throws -> ScriptValue {
         func evaluateChild(_ expression: ScriptExpression) throws -> ScriptValue {
-            try expression.evaluate(read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
+            try expression.evaluate(secondTitleComparisons: secondTitleComparisons, read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
         }
         func indexValue(_ expression: ScriptExpression) throws -> Int32 {
             let value = try evaluateChild(expression)
@@ -152,30 +153,16 @@ public indirect enum ScriptExpression: Sendable {
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
             }
-            // inferred title-02: gvar,str declares ExtraMode as string, cal writes a
-            // numeric value, and title/main.s:219 compares ExtraMode==1. The mirror
-            // path in writeElement fills the numeric field of string values, so the
-            // candidate equality compares that numeric field when one side is integer
-            // and the string side has an integer text cache.
-            if op == "==" || op == "!=", case .string(let left) = av, case .integer(let right) = bv,
-               let number = Self.integerTextCache(left) {
-                return .integer((op == "==" ? number == right : number != right) ? 1 : 0)
-            }
-            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv,
-               let number = Self.integerTextCache(right) {
-                return .integer((op == "==" ? left == number : left != number) ? 1 : 0)
-            }
-            // inferred title-02: avg/imoscripter_chara.s:301 compares the integer
-            // ResultInt[0] with the empty string literal. No other title-02 script
-            // mixes integer and non-numeric text in ==/!=. Use the decimal text
-            // form of the integer for this otherwise-unverified mixed comparison.
-            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv {
-                let equal = asciiLower(String(left)).utf8.elementsEqual(asciiLower(right).utf8)
-                return .integer((op == "==" ? equal : !equal) ? 1 : 0)
-            }
-            if op == "==" || op == "!=", case .string(let left) = av, case .integer(let right) = bv {
-                let equal = asciiLower(left).utf8.elementsEqual(asciiLower(String(right)).utf8)
-                return .integer((op == "==" ? equal : !equal) ? 1 : 0)
+            // The second title compares ExtraMode with an integer and a
+            // character result with empty text. Keep these conversions out
+            // of the shared strict expression dialect.
+            if secondTitleComparisons, op == "==" || op == "!=" {
+                switch (av, bv) {
+                case (.integer(let number), .string(let text)), (.string(let text), .integer(let number)):
+                    let equal = Self.integerTextCache(text).map { $0 == number } ?? (text == String(number))
+                    return .integer((op == "==" ? equal : !equal) ? 1 : 0)
+                default: break
+                }
             }
             guard let left = av.integer, let right = bv.integer else { throw ResourceError.rejected("unverified_string_or_object_operator") }
             let value: Int32
@@ -235,7 +222,7 @@ private struct ExpressionToken {
 private struct ExpressionParser {
     static let groups = [["*","/","%"],["+","-"],["<<",">>"],["^","&","|"],["==","!=","<=",">=",">","<"],["&&","||"],["="]]
     static let binding = Dictionary(uniqueKeysWithValues: groups.enumerated().flatMap { i, group in group.map { ($0,(groups.count-i)*10) } })
-    static let operators = (groups.flatMap { $0 } + ["++","--","!"]).sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
+    static let operators = (groups.flatMap { $0 } + ["++","--"]).sorted { $0.count != $1.count ? $0.count > $1.count : $0 < $1 }
     var tokens: [ExpressionToken] = []
     var index = 0
     var nodes = 0
@@ -272,14 +259,7 @@ private struct ExpressionParser {
         nodes += 1; guard nodes <= 2048 else { throw ResourceError.rejected("expression_node_limit") }
         let token = tokens[index]; index += 1
         var left: ScriptExpression
-        if token.kind == 2, token.text == "!" {
-            // inferred title-02: avg/imoscripter_custom.s:531 and :572 test
-            // ResultInt[0]==! immediately after querying ?skp (0 or 1) and
-            // return when the skip flag is set. The bare bang is treated as
-            // the truthy integer 1 used by the surrounding ?skp checks.
-            left = .literal("1")
-        }
-        else if token.kind == 1 { left = .string(token.text) }
+        if token.kind == 1 { left = .string(token.text) }
         else if token.kind == 0 {
             if token.text.first?.isNumber == true || token.text.first == "$" { left = .literal(token.text) }
             else {

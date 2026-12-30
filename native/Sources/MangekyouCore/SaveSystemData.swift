@@ -110,6 +110,8 @@ package struct SaveSystemData {
     package static func headerTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
         switch binary.sha256Hex {
+        case SecondTitleProfile.executableSHA256:
+            return SecondTitleProfile.systemMarker
         case "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5":
             return binary.subdata(in: 2_810_220..<(2_810_220 + 40)) +
                 binary.subdata(in: 946_567..<(946_567 + 4))

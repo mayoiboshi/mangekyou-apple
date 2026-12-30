@@ -33,6 +33,9 @@ extension ScriptMachine {
             }
             scalars.savedTextureData = savedTextureData
             scalars.configuration = step.storage.configuration
+            // The script dialect belongs to this verified installation;
+            // a resumed frame must use the same condition parser as its caller.
+            scalars.isTitle02 = step.storage.isTitle02
             // These are live registrations, not paths from the save payload.
             // Preserve the exact optional lock so unknown state still rejects.
             scalars.fileLogPaths = step.storage.fileLogPaths

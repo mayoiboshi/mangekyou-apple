@@ -357,6 +357,9 @@ extension ScriptMachine {
                 step.action = "sound_empty_playback_ignored_candidate"
                 return
             }
+            let previous = step.storage.soundChannels[stream]
+            replacedStreamStartStep = step.storage.isTitle02 && previous?.playing == true
+                ? previous?.playbackStartStep : nil
             // 0x6b51aa tests for exactly one, and 0x573648
             // translates that flag to the indefinite loop count.
             step.storage.soundChannels[stream]?.loopRequest = loop == 1 ? -1 : 0
