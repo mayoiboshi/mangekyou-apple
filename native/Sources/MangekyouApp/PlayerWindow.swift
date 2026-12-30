@@ -964,7 +964,7 @@ private actor PlayerSession {
 
     init(assets: SafeDirectory, replayDirectory: URL, gameDirectory: URL, ffmpeg: URL, saveURL: URL?, accelerated: Bool,
          skipAudioForChoiceProbe: Bool, allowSaveAdoption: Bool, allowLabelHistoryCandidate: Bool = false,
-         recoverAutosaveSlot: String? = nil, resourceProvider: URL? = nil) throws {
+         recoverAutosaveSlot: String? = nil, resourceProvider: URL? = nil, simplifiedChinese: Bool = false) throws {
         self.assets = assets
         saveDirectory = try saveURL.map { try SafeDirectory($0) }
         self.ffmpeg = ffmpeg
@@ -1117,8 +1117,10 @@ private actor PlayerSession {
         if selection.profile == FifthTitle.profileID {
             guard resourceProvider == nil else { throw ResourceError.rejected("fifth_external_provider") }
             fifth = try FifthTitle(replay: replay, game: game, catalog: catalogData, summary: summaryData,
-                                   recipe: recipeData, decoder: ffmpeg, index:catalog)
+                                   recipe: recipeData, decoder: ffmpeg, index: &catalog, assets: assets,
+                                   simplifiedChinese: simplifiedChinese)
         } else {
+            guard !simplifiedChinese else { throw ResourceError.rejected("fifth_chinese_story_profile") }
             fifth = nil
         }
         self.fifthTitle = fifth
@@ -2958,6 +2960,15 @@ private actor PlayerSession {
                 }
             }
             if fifthTitle != nil {
+                // A prepared movie has its own video view. Only exclude the matching
+                // movie object from raster decoding, never other Theora image layers.
+                if movie != nil, layer.isTheoraResource,
+                   let request = machine.moviePlaybackRequest, layer.resource == request.resource {
+                    let owners = machine.theoraObjectSnapshots.filter {
+                        $0.enabled && $0.sourceFile == request.resource.sourceFile && $0.placement == request.placement
+                    }
+                    if owners.count == 1, owners[0].id == layer.id { return nil }
+                }
                 // A default text effect with no bound message exposes a sample
                 // JPEG. V11 thumbnails and the compositor both omit that sample.
                 if textEffectTime(layer) != nil, layer.priority == 1109,
@@ -6040,6 +6051,7 @@ private actor PlayerSession {
 }
 
 struct PlayerLaunch: Sendable {
+    var simplifiedChineseSaves: URL?
     static let homebrewDecoder = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
 
     static func isDecoder(_ url: URL) -> Bool {
@@ -6565,15 +6577,27 @@ struct PlayerWindow: View {
         }
         if FifthLocalLaunch.isBundled && !FifthLocalLaunch.selfCheck, let active = currentReplay?.saveURL {
             if state?.fifthTitleMenu == true && state?.canStartFromTitle == true {
-                let onCopy = active.lastPathComponent == "OriginalProgress"
-                playbackItems.append(.init(id: "player.saveBank.local", title: "本机独立进度",
-                    enabled: work == nil && onCopy, isSelected: !onCopy) {
-                    if onCopy { switchFifthBank(useCopy: false) }
-                })
-                playbackItems.append(.init(id: "player.saveBank.copy", title: "原版进度副本",
-                    enabled: work == nil && !onCopy, isSelected: onCopy) {
-                    if !onCopy { switchFifthBank(useCopy: true) }
-                })
+                if let chinese = launch?.simplifiedChineseSaves {
+                    let onChinese = active == chinese
+                    playbackItems.append(.init(id: "player.story.zh", title: "简体中文（独立进度）",
+                        enabled: work == nil && !onChinese, isSelected: onChinese) {
+                        switchFifthBank(to: .chinese)
+                    })
+                    playbackItems.append(.init(id: "player.story.ja", title: "日本語（独立进度）",
+                        enabled: work == nil && onChinese, isSelected: !onChinese) {
+                        switchFifthBank(to: .local)
+                    })
+                } else {
+                    let onCopy = active.lastPathComponent == "OriginalProgress"
+                    playbackItems.append(.init(id: "player.saveBank.local", title: "本机独立进度",
+                        enabled: work == nil && onCopy, isSelected: !onCopy) {
+                        if onCopy { switchFifthBank(to: .local) }
+                    })
+                    playbackItems.append(.init(id: "player.saveBank.copy", title: "原版进度副本",
+                        enabled: work == nil && !onCopy, isSelected: onCopy) {
+                        if !onCopy { switchFifthBank(to: .imported) }
+                    })
+                }
             }
             playbackItems.append(.init(id: "player.saveFolder", title: "在访达中显示当前存档", enabled: true) {
                 NSWorkspace.shared.open(active)
@@ -7321,8 +7345,9 @@ struct PlayerWindow: View {
             launched = true
             do {
                 let assets = try SafeDirectory(launch.assets)
-                var bank = launch.saveURL
-                if FifthLocalLaunch.isBundled, !FifthLocalLaunch.selfCheck, FifthRoute.selected == nil, preferImported, let local = bank {
+                var bank = launch.simplifiedChineseSaves ?? launch.saveURL
+                if launch.simplifiedChineseSaves == nil, FifthLocalLaunch.isBundled, !FifthLocalLaunch.selfCheck,
+                   FifthRoute.selected == nil, preferImported, let local = bank {
                     do {
                         let folders = FifthSaveLibrary(game: launch.game, local: local)
                         if let previous = try folders.existingCopy() { bank = previous }
@@ -7895,9 +7920,9 @@ struct PlayerWindow: View {
                 return
             }
         }
-        if (name == "copybank" || name == "localbank"), current.canStartFromTitle {
+        if (name == "copybank" || name == "localbank" || name == "chinesebank"), current.canStartFromTitle {
             auditInputIndex += 1
-            switchFifthBank(useCopy: name == "copybank")
+            switchFifthBank(to: name == "copybank" ? .imported : (name == "chinesebank" ? .chinese : .local))
             return
         }
         let input: PlayerSession.Input?
@@ -8346,6 +8371,8 @@ struct PlayerWindow: View {
         "fifth_media_tool_identity": "本机媒体工具与已验证版本不符。",
         "fifth_decoder_dependency_changed": "媒体工具依赖已发生变化，请重新核对本机配置。",
         "fifth_title_profile_mismatch": "第五作的资源清单或原作版本与本机播放配置不一致。",
+        "fifth_chinese_story_profile": "当前版本不支持这套简体中文剧情，请检查播放配置。",
+        "fifth_chinese_story_unavailable": "简体中文剧本缺失或版本不匹配，请检查 data9.pack。",
         "research_config_overlay_identity_or_bounds": "本机设置与当前游戏配置不一致。",
         "game_thread_image_capture_required": "此画面需要从主游戏画布生成快照。",
         "player_replay_file_read_failed": "无法读取试玩配置文件，请检查所选回放目录。",
@@ -8485,10 +8512,14 @@ struct PlayerWindow: View {
         }
     }
 
-    private func switchFifthBank(useCopy: Bool) {
+    private enum FifthBank: Sendable { case local, imported, chinese }
+
+    private func switchFifthBank(to bank: FifthBank) {
         guard let current = currentReplay, let main = launch?.saveURL, let session, work == nil,
               let frame = state, frame.fifthTitleMenu, frame.canStartFromTitle,
               !frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation else { return }
+        let chinese = launch?.simplifiedChineseSaves
+        guard bank != .imported || chinese == nil else { return }
         let folders = FifthSaveLibrary(game: current.game, local: main)
         let id = UUID()
         idleVisuals?.cancel()
@@ -8496,8 +8527,13 @@ struct PlayerWindow: View {
         work = Task {
             do {
                 let request = Task.detached(priority: .userInitiated) {
-                    if useCopy { return try folders.selectCopy() }
-                    return try SafeDirectory(main).root
+                    switch bank {
+                    case .imported: return try folders.selectCopy()
+                    case .local: return try SafeDirectory(main).root
+                    case .chinese:
+                        guard let chinese else { throw ResourceError.rejected("fifth_chinese_bank_invalid") }
+                        return try SafeDirectory(chinese).root
+                    }
                 }
                 let destination = try await withTaskCancellationHandler {
                     try await request.value
@@ -8512,9 +8548,9 @@ struct PlayerWindow: View {
                     throw ResourceError.rejected(reason)
                 }
                 try Task.checkCancellation()
-                if FifthLocalLaunch.isBundled && !FifthLocalLaunch.selfCheck { preferImported = useCopy }
+                if chinese == nil, FifthLocalLaunch.isBundled && !FifthLocalLaunch.selfCheck { preferImported = bank == .imported }
                 #if TITLE05_CHECKS
-                FileHandle.standardError.write(Data("audit_selected_copy=\(useCopy)\n".utf8))
+                FileHandle.standardError.write(Data("audit_selected_copy=\(bank == .imported)\n".utf8))
                 #endif
                 work = nil
                 stopSession()
@@ -11722,6 +11758,7 @@ struct PlayerWindow: View {
         work = Task {
             defer { finishWork(id) }
             let skipAudioForChoiceProbe = launch?.advanceToChoice == true
+            let simplifiedChinese = saveURL != nil && saveURL == launch?.simplifiedChineseSaves
             #if TITLE05_CHECKS
             let probeFast = ProcessInfo.processInfo.environment["MANGEKYOU_GUI_ACTIONS"]?.contains("fast") == true
             #else
@@ -11750,7 +11787,8 @@ struct PlayerWindow: View {
                                              allowLabelHistoryCandidate: allowSaveAdoption ||
                                                  launch?.researchLabelReadStatus == true,
                                              recoverAutosaveSlot: launch?.recoverAutosaveSlot,
-                                             resourceProvider: launch?.resourceProvider)
+                                             resourceProvider: launch?.resourceProvider,
+                                             simplifiedChinese: simplifiedChinese)
                 }
                 let opened = try await withTaskCancellationHandler {
                     try await opening.value
