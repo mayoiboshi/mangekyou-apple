@@ -1,5 +1,15 @@
 import SwiftUI
 
+extension View {
+    @ViewBuilder func firstPlayerTitle(chinese: Bool) -> some View {
+        if FirstLocalLaunch.isBundled {
+            navigationTitle(chinese ? FirstLocalLaunch.chineseDisplayName : FirstLocalLaunch.displayName)
+        } else {
+            self
+        }
+    }
+}
+
 struct PlayerMenuItem: Identifiable {
     let id: String
     let title: String
@@ -12,6 +22,7 @@ struct PlayerMenuContext {
     let titleItems: [PlayerMenuItem]
     let playbackItems: [PlayerMenuItem]
     let loadPages: [PlayerMenuItem]
+    var languages: [PlayerMenuItem] = []
 }
 
 private struct PlayerMenuContextKey: FocusedValueKey {
@@ -33,6 +44,12 @@ struct PlayerCommands: Commands {
     var body: some Commands {
         CommandMenu("游戏") {
             if let menu {
+                if !menu.languages.isEmpty {
+                    Menu("语言（独立存档）") {
+                        ForEach(menu.languages) { item in menuButton(item) }
+                    }
+                    Divider()
+                }
                 ForEach(menu.titleItems) { item in
                     menuButton(item)
                 }

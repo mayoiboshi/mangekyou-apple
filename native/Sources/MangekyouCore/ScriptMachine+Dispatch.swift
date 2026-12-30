@@ -56,7 +56,7 @@ extension ScriptMachine {
         case "o" where entryScope == [ScriptStorage.dialogueLogHandle]:
             try initializeObject(&step, command: command)
         case "o", "n":
-            step.action = try record.outputMessage(command, to: &step.storage)
+            step.action = try record.outputMessage(command, to: &step.storage, chinese: step.repository?.catalog.firstChinese)
         case "?in", "?out", "dc", "bg", "in", "out", "ps":
             step.action = try record.configureDrawing(command, to: &step.storage)
         case "fdi", "fdo", "fdm", "fdp":
