@@ -34,6 +34,7 @@ final class ThirdComposites {
         "bec439059b878c98dba37969b30e1cd87e689a385ada55d908d9aa5ed74ca786"
     ]
     private static let flashes: Set<String> = [
+        "fec9d49e9c5fe248bb6ec76d6c60b87f93c87ed70533a9c829c6e8621d811370",
         "dea47b18a5dac17a733523ca0a8c00167bf24217b168bf5330e8f11097f0d354",
         "1ac81465631f953bcd762639ea41a940a5c9ae1bc42ce438fdf776a88f4ab497",
         "7f71b227e46a73da8b74bb720dafc1875ff971eaf85e1dc10a12a5a9a51e69c1"

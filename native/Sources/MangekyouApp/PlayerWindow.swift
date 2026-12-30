@@ -289,6 +289,8 @@ private struct PlayerLayer: Sendable, Identifiable {
     var thirdAngle: Double?
     var thirdDraws: [ThirdDraw]?
     var objectRoll: Double = 0
+    var thirdChoice = false
+    var thirdVoiceRow = false
 
     var bounds: CGRect {
         if let textures = dialogueFrameTextures { return (textures.first?.bounds ?? .zero).applying(cameraTransform) }
@@ -296,7 +298,21 @@ private struct PlayerLayer: Sendable, Identifiable {
     }
 
     func containsInteractivePoint(_ point: CGPoint) -> Bool {
-        opacity > 0 && bounds.contains(point)
+        opacity > 0 && hitArea.contains(point)
+    }
+
+    var hitArea: CGRect {
+        if thirdChoice {
+            // The texture includes a three-pixel side margin and seven
+            // pixels top and bottom outside the 570 × 50 type-6 hit box.
+            let r = bounds
+            return r.insetBy(dx: r.width * 3 / 576, dy: r.height * 7 / 64)
+        }
+        if thirdVoiceRow {
+            // The speaker icon also activates its associated history row.
+            return CGRect(x: CGFloat(x)-20, y: CGFloat(y)-70, width: 840, height: 140)
+        }
+        return bounds
     }
 
 
@@ -392,7 +408,7 @@ private struct PlayerState: Sendable {
     let windowSaveButton: UInt64?
     let dialogueWindowHidden: Bool
     let dialogueAutoActive: Bool
-    let dialogueFastForwardActive: Bool
+    var dialogueFastForwardActive: Bool
     let isSystemLoadFrame: Bool
     let isSystemSaveTask: Bool
     let loadConfirmationButtons: [UInt64: Bool]
@@ -2910,7 +2926,7 @@ private actor PlayerSession {
                     "63215beb5843f6cf52577c8202e350e80baaa8fc6b808255e093e125084383fa"
                 let systemButton = layer.resource.sourceSHA256 ==
                     "fbdc9326ec004de7c81fe0e38724ab16ec1564349a01543444d8773bddd35e7a"
-                if systemButton || volumeButton {
+                if systemButton || volumeButton || (thirdTitle && layer.resource.sourceSHA256 == ThirdDesktop.choicePlate) {
                     // The slot-0 and slot-1 texture keys both anchor at their center.
                     alignmentX = 50
                     alignmentY = 50
@@ -2965,7 +2981,8 @@ private actor PlayerSession {
                                    isFastForwardButton: systemButton &&
                                     layer.boundTextureLocations[0]?.sourceFile.hasSuffix("/スキップ_off.png") == true,
                                    isDialogueCursor: isDialogueCursor,
-                                   titleHoverMark: titleIdleTexture != nil ? titleHoverMark(layer.resource) : nil)
+                                   titleHoverMark: titleIdleTexture != nil ? titleHoverMark(layer.resource) : nil,
+                                   thirdChoice: thirdTitle && layer.resource.sourceSHA256 == ThirdDesktop.choicePlate)
                 if renderedLayer.isFastForwardButton, !isSystemLoadFrame, machine.hidesUnreadDialogueSkipButton {
                     return nil
                 }
@@ -3356,7 +3373,8 @@ private actor PlayerSession {
         let hover = back || voice ? try image(1) : nil
         return PlayerLayer(id: layer.id, image: face, hoverImage: hover, x: layer.x, y: layer.y,
             priority: layer.priority, opacity: alpha, scaleXPercent: 100, scaleYPercent: 100,
-            alignmentXPercent: 50, alignmentYPercent: 50, usesVolumeButtonOffsets: false, isWindowControl: false)
+            alignmentXPercent: 50, alignmentYPercent: 50, usesVolumeButtonOffsets: false, isWindowControl: false,
+            thirdVoiceRow: voice)
     }
 
     private func dialogueLogScrollbarLayers(_ bar: PlayerHistoryBar) throws -> [PlayerLayer] {
@@ -5956,6 +5974,9 @@ struct PlayerWindow: View {
                                         GeometryReader { hitGeometry in
                                             let canvasBounds = CGRect(x: 0, y: 0,
                                                 width: PlayerViewport.width, height: PlayerViewport.height)
+                                            if ThirdDesktop.bundled, state.waitingForChoice {
+                                                thirdChoiceTargets(state, viewport: PlayerViewport(hitGeometry.size))
+                                            }
                                             if upperDialogueMenuVisible(state),
                                                let layer = state.layers.first(where: { $0.isUpperScreenToggle && $0.opacity > 0 }) {
                                                 let bounds = PlayerViewport(hitGeometry.size).displayRect(layer.bounds)
@@ -6210,7 +6231,7 @@ struct PlayerWindow: View {
                     }
                     .disabled(work != nil)
                 }
-                if !state.isSystemLoadFrame, !state.choices.isEmpty {
+                if !ThirdDesktop.bundled, !state.isSystemLoadFrame, !state.choices.isEmpty {
                     HStack {
                         ForEach(state.choices, id: \.self) { choice in
                             Button(state.choiceText[choice] ?? "选项 \(choice + 1)") {
@@ -6222,7 +6243,7 @@ struct PlayerWindow: View {
                             .keyboardShortcut(KeyEquivalent(Character(String(choice + 1))), modifiers: [])
                         }
                     }.disabled(work != nil)
-                } else if !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
+                } else if !ThirdDesktop.bundled && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
                             (result.phase == .waitingForEvent || state.waitingForClick) {
                     Button(state.dialogueWindowHidden ? "恢复对话窗口" : "继续") { send(.click) }
                         .keyboardShortcut(ThirdDesktop.bundled ? .return : .space, modifiers: [])
@@ -6450,6 +6471,29 @@ struct PlayerWindow: View {
         else if let handle = frame.windowViewButton { send(.windowViewButton(handle)) }
     }
 
+    @ViewBuilder
+    private func thirdChoiceTargets(_ frame: PlayerState, viewport: PlayerViewport) -> some View {
+        ForEach(frame.choices, id: \.self) { option in
+            if let label = frame.choiceText[option],
+               let id = frame.visibleChoiceButtons.first(where: { $0.value == option })?.key,
+               let view = frame.layers.first(where: { $0.id == id && $0.thirdChoice && $0.opacity > 0 }) {
+                let rect = viewport.displayRect(view.hitArea)
+                Button {
+                    playButtonAudio(frame.buttonSounds[id]?[1])
+                    send(.choice(option))
+                } label: {
+                    Color.clear.contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut(KeyEquivalent(Character(String(option + 1))), modifiers: [])
+                .accessibilityLabel(Text(label))
+                .accessibilityIdentifier("player.thirdChoice.\(option)")
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+            }
+        }
+    }
+
     private func thirdSkipInput(_ frame: PlayerState) -> PlayerSession.Input? {
         // Only the script's currently selectable SysButton[3] may start
         // skipping. In read-only mode the first unread stop blocks Ctrl.
@@ -6471,7 +6515,13 @@ struct PlayerWindow: View {
             send(input)
         } else {
             thirdControlHeld = false
-            if let session { Task { await session.stopDialogueFastForward() } }
+            if let session {
+                Task {
+                    await session.stopDialogueFastForward()
+                    guard self.session === session, !thirdControlHeld else { return }
+                    state?.dialogueFastForwardActive = false
+                }
+            }
         }
     }
 
@@ -6502,6 +6552,10 @@ struct PlayerWindow: View {
             return true
         }
         guard !frame.textInProgress, work == nil || runningIdleTimer else { return false }
+        if key == .return, frame.waitingForClick {
+            send(.click)
+            return true
+        }
         if key == .space {
             guard !frame.isSystemLoadFrame, frame.windowViewButton != nil || frame.dialogueWindowHidden else { return false }
             toggleThirdText(frame)
@@ -8173,7 +8227,20 @@ struct PlayerWindow: View {
                         thirdTestStage = 3
                         pending = .click
                         continue
-                    } else if thirdTestStage == 3 && !next.messages.isEmpty {
+                    } else if (thirdTestStage == 3 || thirdTestStage == 4) && !next.messages.isEmpty {
+                        let active = thirdTestStage == 4
+                        guard next.dialogueAutoActive == active,
+                              let target = next.stopCallbackButtons.first(where: {
+                                  $0.value.array == "sysbutton" && $0.value.index == 2
+                              }), let view = next.layers.first(where: { $0.id == target.key && $0.opacity > 0 }) else {
+                            throw ResourceError.rejected("third_autoplay_button_\(thirdTestStage)")
+                        }
+                        thirdTestStage += 1
+                        pending = .scriptButtonClick(x: Int32(view.bounds.midX), y: Int32(view.bounds.midY),
+                                                     array: target.value.array, index: target.value.index)
+                        continue
+                    } else if thirdTestStage == 5 && !next.messages.isEmpty && !next.dialogueAutoActive {
+                        FileHandle.standardError.write(Data("third_auto=started_and_stopped\n".utf8))
                         thirdCheckFinishing = true
                         canvasPointer = CGPoint(x: 960, y: 48)
                         FileHandle.standardError.write(Data("third_controls=hidden_restored_advanced\n".utf8))
@@ -8197,6 +8264,25 @@ struct PlayerWindow: View {
                     }
                     let item = ThirdDesktop.journeyChoices[choiceCursor]
                     guard next.choices.contains(item) else { throw ResourceError.rejected("third_journey_choice_unavailable") }
+                    let visible = next.layers.filter { $0.thirdChoice && $0.opacity > 0 && next.visibleChoiceButtons[$0.id] != nil }
+                    let canvas = CGRect(x: 0, y: 0, width: 1280, height: 720)
+                    guard visible.count == next.choices.count,
+                          visible.allSatisfy({ layer in
+                              guard let index = next.visibleChoiceButtons[layer.id], let text = next.choiceText[index] else { return false }
+                              let rect = layer.hitArea
+                              return !text.isEmpty && layer.hoverImage != nil && canvas.contains(rect) &&
+                                  rect.midX == 640 && rect.width == 570 && rect.height == 50
+                          }),
+                          let selected = visible.first(where: { next.visibleChoiceButtons[$0.id] == item }) else {
+                        throw ResourceError.rejected("third_choice_not_on_canvas")
+                    }
+                    let hit = CGPoint(x: selected.hitArea.midX, y: selected.hitArea.midY)
+                    let matches = visible.filter { $0.containsInteractivePoint(hit) }
+                    guard matches.count == 1, matches.first?.id == selected.id else {
+                        throw ResourceError.rejected("third_choice_hit_collision")
+                    }
+                    let position = "third_choice_hit=\(item) x=\(Int(hit.x)) y=\(Int(hit.y)) visible=\(visible.count)\n"
+                    FileHandle.standardError.write(Data(position.utf8))
                     let trace = "third_choice=\(item) index=\(choiceCursor) at=\(thirdTestStage) options=\(next.choices.count)\n"
                     FileHandle.standardError.write(Data(trace.utf8))
                     choiceCursor += 1
