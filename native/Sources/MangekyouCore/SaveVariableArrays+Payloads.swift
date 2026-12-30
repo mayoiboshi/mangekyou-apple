@@ -192,6 +192,17 @@ extension SaveVariableArrays {
                                                  textureSlots: [TextureSlot]) -> Bool {
             source == nil && textureSlots.isEmpty
         }
+
+        // An early V10 desktop writer serialized a clear for unassigned
+        // slot zero. Require the verified UTF-16 marker and no pixel data.
+        static func isUnbackedSlotClear(source: SaveReaderCursor.Reference?,
+                                        textureSlots: [TextureSlot], state: Data) -> Bool {
+            guard source == nil, textureSlots.count == 1, let slot = textureSlots.first,
+                  slot.index == 0, slot.embeddedLength == 0, let name = slot.name, name.length == 2 else {
+                return false
+            }
+            return (try? name.utf16Text(in: state)) == "@"
+        }
     }
 
     struct ButtonPayload: Encodable, Sendable {

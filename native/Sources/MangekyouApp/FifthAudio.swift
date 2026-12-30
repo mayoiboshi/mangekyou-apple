@@ -21,10 +21,29 @@ struct FifthMenuSound {
         "data7.pack/misc/sys_onmouse.ogg": "93ba2d39db12dde7adf8e42f59976e2797ebb75d37d821a658dabeed953a3e21"
     ]
 
-    init?(_ task: ScriptMachine, entry: String?) throws {
+    init?(_ task: ScriptMachine, entry: String?, secondTitle: Bool = false) throws {
         guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel else { return nil }
         let stream = ScriptMachine.streamSaveChannelIndex(channel)
-        if task.usesFirstTitleWindow {
+        if secondTitle {
+            guard task.phase == .waitingForMedia else { return nil }
+            if ScriptMachine.directSoundChannelIndex(channel) == 12 {
+                guard source.sourceFile == "data7.pack/misc/sys_cancel.wav",
+                      source.sourceSHA256 == "8e5b4fd237334e4e97d911db6534809e6cac09bff847e2f13addf2fbb8f02ca5",
+                      task.activeDirectPlaybackSnapshots[channel]?.source == source else {
+                    throw ResourceError.rejected("second_menu_cancel_identity")
+                }
+            } else if entry?.lowercased() == "@@!config", stream == 14 {
+                guard source.sourceFile == "data7.pack/script/config/soundtest.ogg",
+                      source.sourceSHA256 == "e2b894389ffa44c1acc6a0ea17299a4eb20b48c5d73916e6d57c08e53fbee183" else {
+                    throw ResourceError.rejected("second_menu_preview_identity")
+                }
+            } else { return nil }
+            guard task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
+                  source.sourceSHA256 == source.rangeSHA256 else {
+                throw ResourceError.rejected("second_menu_sound_state")
+            }
+            isVoice = false
+        } else if task.usesFirstTitleWindow {
             // The first title’s system scripts request their own short, single-shot
             // effects. Keep the task channel separate from story playback.
             guard let entry = entry?.lowercased(),
@@ -64,10 +83,14 @@ struct FifthMenuSound {
         self.source = source
         self.channel = channel
         filter = .current(in: task, channel: channel)
-        let category = try task.soundCategoryGains(only: [channel])[channel] ?? 256
-        let volume = task.soundPlaybackInitialVolume ?? task.immediateSoundVolumes[channel] ?? 256
-        gain = Float(category) / 256 * Float(min(ScriptMachine.maximumNativeStreamVolume, max(0, volume))) / 256
-        pan = Float(min(256, max(-256, task.immediateSoundPans[channel] ?? 0))) / 256
+        let category = try task.soundCategoryGains(only: [channel])[channel]
+        let volume = task.soundPlaybackInitialVolume ?? task.immediateSoundVolumes[channel]
+        let position = task.immediateSoundPans[channel]
+        if secondTitle && (category == nil || volume == nil || position == nil) {
+            throw ResourceError.rejected("second_menu_sound_state")
+        }
+        gain = Float(category ?? 256) / 256 * Float(min(ScriptMachine.maximumNativeStreamVolume, max(0, volume ?? 256))) / 256
+        pan = Float(min(256, max(-256, position ?? 0))) / 256
     }
 }
 

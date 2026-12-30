@@ -9,10 +9,15 @@ extension ScriptMachine {
             return try loadBarResources(&step, firstLog: true)
         }
         if command == "l", loadScope.count == 1, let handle = loadScope.first,
-           step.storage.bars[handle] != nil, usesFirstTitleWindow,
-           record.location.sourceSHA256 == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487",
-           [100, 116, 152, 220, 230, 253, 276, 299, 322].contains(record.location.lineNumber) {
-            return try loadBarResources(&step, firstConfiguration: true)
+           step.storage.bars[handle] != nil {
+            let layout = record.location.sourceSHA256
+            let line = record.location.lineNumber
+            let first = usesFirstTitleWindow &&
+                layout == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487" &&
+                [100,116,152,220,230,253,276,299,322].contains(line)
+            let second = step.storage.isTitle02 && layout == SecondTitleProfile.configLayoutSHA &&
+                [46,56,66,76,86,96,106,116,126].contains(line)
+            if first || second { return try loadBarResources(&step, configuration: true) }
         }
         if command == "l", loadScope == [ScriptStorage.systemDataHandle] {
             guard record.fields.count <= 1 else { throw ResourceError.rejected("unsupported_command_arity") }
@@ -226,6 +231,16 @@ extension ScriptMachine {
             let arg2 = record.fields.count >= 3 ? try operand(2).integer : nil
             let arg1Valid = record.fields.count < 2 || arg1 == 0 || arg1 == 1
             let arg2Valid = record.fields.count < 3 || arg2 != nil
+            if step.storage.isTitle02 {
+                // This edition uses the third operand only as a trailing zero.
+                let defaultMode = record.location.lineNumber == 94 &&
+                    record.location.sourceFile == "data7.pack/avg/avgsystem_movieobject.s" &&
+                    record.location.sourceSHA256 == "75c23d29388cba4be2e4e8386d41a2901c0c3ba9584924731975a34d9b3c28ec"
+                guard step.storage.movies[handle]?.initialized == true, arg1 == 1,
+                      defaultMode ? arg2 == 0 : record.fields.count == 2 else {
+                    throw ResourceError.rejected("theora_load_mode_outside_profile")
+                }
+            }
             guard var channel = step.storage.movies[handle],
                   case .string(let path) = try operand(0), arg1Valid, arg2Valid,
                   var activeRepository = step.repository else {

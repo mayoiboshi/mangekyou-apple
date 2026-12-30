@@ -4,6 +4,19 @@ import MangekyouMedia
 @testable import MangekyouCore
 
 final class SaveEnvelopeTests: XCTestCase {
+    func testUnbackedImageRequiresAnExactClearWithoutPixels() {
+        typealias Image = SaveVariableArrays.ImagePayload
+        let state = Data([0x40, 0])
+        let name = SaveReaderCursor.Reference(decodedOffset: 0, length: 2, sha256: state.sha256Hex)
+        let slot = Image.TextureSlot(index: 0, name: name, embeddedOffset: 2, embeddedLength: 0)
+        XCTAssertTrue(Image.isUnbackedSlotClear(source: nil, textureSlots: [slot], state: state))
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: name, textureSlots: [slot], state: state))
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: nil, textureSlots: [slot,slot], state: state))
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: nil, textureSlots: [slot], state: Data([0x41, 0])))
+        let pixels = Image.TextureSlot(index: 0, name: name, embeddedOffset: 2, embeddedLength: 1)
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: nil, textureSlots: [pixels], state: state))
+    }
+
     func testK04RandomBezierUsesAuditedTableAndClock() throws {
         let prefix = "mode:randombezier,cycle:"
         let tail = ",fade:out,time:0,delay:0,infinity:true,target:position,x:10,y:10,z:0"

@@ -10,7 +10,7 @@ enum ScriptRegexSubstitution {
         "＋$"
     ]
 
-    /// Parse Title 01's 2-argument BREGEXP form `s/<pattern>/<replacement>/<flags>`.
+    /// Parse the first two titles' 2-argument BREGEXP form `s/<pattern>/<replacement>/<flags>`.
     static func replaceExpression(_ expression: String, input: String) throws -> String {
         guard expression.utf8.count <= 8192, expression.hasPrefix("s/") else {
             throw ResourceError.rejected("regex_substitution_pattern_outside_profile")

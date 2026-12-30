@@ -347,6 +347,7 @@ private struct ScriptIncludeState {
 
 public struct ScriptRepository: Sendable {
     public var reportsMissingLocalResources = false
+    package var secondLocalization: SecondLocalization?
     public let directory: SafeDirectory
     public private(set) var catalog: ScriptModuleCatalog
     private var cache: [Data: ScriptProgram] = [:]

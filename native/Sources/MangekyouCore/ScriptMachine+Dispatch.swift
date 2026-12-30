@@ -85,6 +85,8 @@ extension ScriptMachine {
             try storeScopedValue(&step, command: command)
         case "?k2":
             try queryLabelRead(&step)
+        case "?md" where step.storage.isTitle02:
+            try queryMovieDecoder(&step)
         case "?mcw", "?ap":
             try queryAutoPlay(&step, command: command)
         case "?cv", "?cvv", "?cvm", "cvv", "cvm":
@@ -177,6 +179,8 @@ extension ScriptMachine {
             step.action = try record.queryDuration(to: &step.storage)
         case "p4":
             try placeExtended(&step)
+        case "?p4" where step.storage.isTitle02:
+            try queryExtendedPlacement(&step)
         case "p2":
             try placeScaled(&step)
         case "p", "m":

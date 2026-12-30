@@ -4,6 +4,7 @@ struct TextureQuadRaster {
     enum Blend {
         case normal
         case additive
+        case subtractive
         case screen
     }
 
@@ -128,15 +129,17 @@ struct TextureQuadRaster {
                         UInt8(clamping: (Int(pixel.z) * multipliers.z) >> 7),
                         UInt8(alpha))
                     canvas[y][x] = TwoTexturePixel.screenOntoTarget(source: source, target: canvas[y][x])
-                case .additive:
-                    // Backend mode 9 (0x533341 -> 0x532c74) scales the
-                    // source lanes by the adjusted alpha, then saturates.
+                case .additive, .subtractive:
+                    // Title 02 maps raw 8 through backend 10 to callback
+                    // 0x4c938c. It uses the same alpha weight as the add
+                    // path, but saturates destination minus weighted source.
                     let weight = alpha + (alpha >> 7)
                     let source = SIMD4((Int(pixel.x) * multipliers.x) >> 7,
                         (Int(pixel.y) * multipliers.y) >> 7, (Int(pixel.z) * multipliers.z) >> 7, alpha)
                     let destination = canvas[y][x]
                     for lane in 0..<4 {
-                        canvas[y][x][lane] = UInt8(clamping: Int(destination[lane]) + ((source[lane] * weight) >> 8))
+                        let delta = (source[lane] * weight) >> 8
+                        canvas[y][x][lane] = UInt8(clamping: Int(destination[lane]) + (blend == .subtractive ? -delta : delta))
                     }
                 }
                 covered = true

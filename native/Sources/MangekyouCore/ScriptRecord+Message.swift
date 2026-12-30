@@ -172,7 +172,17 @@ extension ScriptRecord {
             default: message.prohibitedLineEnd = string
             }
         case "kwl":
-            guard let length = value.integer else {
+            // inferred title-02: misc/value.s:21 declares #KinsokuWordLength as
+            // svar,str and :22 assigns 3, so the read value here is text "3"
+            // (write converts integer to its decimal string). Accept the same
+            // numeric-text cache the neighboring spacing path uses.
+            let length: Int32?
+            switch value {
+            case .integer(let integer): length = integer
+            case .string(let text): length = ScriptExpression.integerTextCache(text)
+            default: length = nil
+            }
+            guard let length else {
                 throw ResourceError.rejected("message_layout_requires_integer")
             }
             message.kinsokuWordLength = length // 0x6c90a3

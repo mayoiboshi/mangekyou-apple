@@ -326,7 +326,19 @@ extension ScriptMachine {
                 step.storage.frames[frame].controls = destinationScopes
                 step.action = "local_jump"
             } else {
-                guard step.nextProgram.ancestors[destination].isEmpty else {
+                // SelectReturn and BranchReturn each leave a single case
+                // in the dispatcher. Do not carry that source-local block
+                // into the top-level label of another program.
+                let active = step.storage.frames.count - 1
+                if step.storage.isTitle02, step.storage.frames[active].controls.count == 1,
+                   let control = step.storage.frames[active].controls.last, program.blocks[control]?.family == "case",
+                   SecondTitleProfile.leavesRouteCase(record.location,
+                       from: program.document.records[control].location,
+                       to: step.nextProgram.document.records[destination].location) {
+                    step.storage.frames[active].controls.removeLast()
+                }
+                guard (!step.storage.isTitle02 || step.storage.frames.last?.controls.isEmpty == true),
+                      step.nextProgram.ancestors[destination].isEmpty else {
                     throw ResourceError.rejected("jump_crosses_control_scope")
                 }
                 let frame = step.storage.frames.count - 1

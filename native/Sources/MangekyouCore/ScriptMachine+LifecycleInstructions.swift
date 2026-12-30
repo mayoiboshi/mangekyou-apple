@@ -170,7 +170,11 @@ extension ScriptMachine {
         }
         if entryScope.count == 1,
            let handle = entryScope.first, let timer = step.storage.timers[handle] {
-            guard timer.interval > 0, timer.callback != nil, timer.argument.isEmpty else {
+            // inferred: second title Script\Title\main.s:172-173 enables a
+            // timer that was just given interval 0. The callback takes one
+            // tick before it is due (see dispatchDueTimer).
+            guard timer.interval > 0 || (step.storage.isTitle02 && timer.interval == 0),
+                  timer.callback != nil, timer.argument.isEmpty else {
                 throw ResourceError.rejected("timer_enable_outside_profile")
             }
             // 0x6ac823 sets the underlying enable byte.
@@ -290,7 +294,9 @@ extension ScriptMachine {
         let standardReset = ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
             .contains(resetFile) &&
             record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"
-        if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil, firstReset || standardReset {
+        let secondReset = step.storage.isTitle02 && resetFile == "data7.pack/script/sequence/onreset.s" &&
+            record.location.lineNumber == 19 && record.location.sourceSHA256 == SecondTitleProfile.resetSHA256
+        if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil, firstReset || secondReset || standardReset {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true
             phase = .finished

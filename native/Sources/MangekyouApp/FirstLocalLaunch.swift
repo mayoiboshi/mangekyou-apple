@@ -1,12 +1,19 @@
 import Foundation
 import MangekyouCore
 
-enum FirstLanguage: String, CaseIterable, Sendable {
+enum BundledPlayer {
+    static let active = FirstLocalLaunch.isBundled || SecondLocalLaunch.isBundled || FifthLocalLaunch.isBundled
+}
+
+enum PlayerLanguage: String, CaseIterable, Sendable {
     case chinese = "zh"
     case japanese = "jp"
 
     var label: String { self == .chinese ? "简体中文" : "日本語" }
-    var bank: String { self == .chinese ? "player-zh-Hans" : "player" }
+}
+
+private extension PlayerLanguage {
+    var firstBank: String { self == .chinese ? "player-zh-Hans" : "player" }
 }
 
 /// An Orchard development bundle points at its original task. Copying the
@@ -28,9 +35,9 @@ struct FirstLocalLaunch: Decodable {
 
     // Finder and CLI launches share a preference outside both save banks.
     // Test windows never write this file.
-    static func remember(_ language: FirstLanguage, slots: URL) throws {
+    static func remember(_ language: PlayerLanguage, slots: URL) throws {
         let bank = slots.deletingLastPathComponent()
-        guard !isChecking, slots.lastPathComponent == "slots", bank.lastPathComponent == language.bank,
+        guard !isChecking, slots.lastPathComponent == "slots", bank.lastPathComponent == language.firstBank,
               bank.deletingLastPathComponent().lastPathComponent == "title01" else {
             throw ResourceError.rejected("first_language_invalid_bank")
         }
@@ -41,7 +48,7 @@ struct FirstLocalLaunch: Decodable {
         }
     }
 
-    static func load(language requested: FirstLanguage? = nil, testSlots: URL? = nil) throws -> PlayerLaunch {
+    static func load(language requested: PlayerLanguage? = nil, testSlots: URL? = nil) throws -> PlayerLaunch {
         guard isBundled, let resources = Bundle.main.resourceURL else {
             throw ResourceError.rejected("first_player_not_bundled")
         }
@@ -58,10 +65,10 @@ struct FirstLocalLaunch: Decodable {
             throw ResourceError.rejected("first_mount_changed")
         }
         let data = base.appendingPathComponent("repos/Mangekyou/private/title-01")
-        let explicit = ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_LANGUAGE"].flatMap(FirstLanguage.init(rawValue:))
+        let explicit = ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_LANGUAGE"].flatMap(PlayerLanguage.init(rawValue:))
         let settings = try SafeDirectory(base.appendingPathComponent("state/title01/desktop"))
         let saved = (try? settings.read("language.txt", limit: 8))
-            .flatMap { FirstLanguage(rawValue: String(decoding: $0, as: UTF8.self)) }
+            .flatMap { PlayerLanguage(rawValue: String(decoding: $0, as: UTF8.self)) }
         let language = requested ?? explicit ?? (profile.chineseManifest == nil ? .japanese : saved ?? .chinese)
         let chinese = language == .chinese
         let path = chinese ? "repos/Mangekyou/private/title-01/desktop-zh-Hans/profile" :
@@ -91,7 +98,7 @@ struct FirstLocalLaunch: Decodable {
             saves = try test.ensureSubdirectory(original == language.rawValue ? "slots" : "slots-" + language.rawValue)
         } else {
             let parent = try SafeDirectory(base.appendingPathComponent("state/title01"))
-            saves = try parent.ensureSubdirectory(language.bank).ensureSubdirectory("slots")
+            saves = try parent.ensureSubdirectory(language.firstBank).ensureSubdirectory("slots")
         }
         guard let launch = PlayerLaunch(arguments:[
             "--game-dir",game.path,"--assets-dir",data.appendingPathComponent("desktop/assets").path,

@@ -363,14 +363,14 @@ public struct ScriptMachine: Sendable {
     public var ticksUntilTimer: Int32? {
         guard timerReturn == nil else { return nil }
         return storage.timers.values.filter { $0.enabled && $0.callback != nil }
-            .map { $0.interval - $0.elapsed }.min()
+            .map { max(1, $0.interval) - $0.elapsed }.min()
     }
 
     package var researchHasOnlyDispatchableActiveTimers: Bool {
         let active = storage.timers.values.filter(\.enabled)
         return !active.isEmpty && active.allSatisfy { timer in
-            timer.callback != nil && timer.argument.isEmpty && timer.interval > 0 &&
-                timer.elapsed >= 0 && timer.elapsed < timer.interval
+            timer.callback != nil && timer.argument.isEmpty && (timer.interval > 0 || (storage.isTitle02 && timer.interval == 0)) &&
+                timer.elapsed >= 0 && timer.elapsed < max(1, timer.interval)
         }
     }
 
@@ -410,6 +410,9 @@ public struct ScriptMachine: Sendable {
     public internal(set) var soundPlaybackRequest: ScriptLocation?
     public internal(set) var soundPlaybackChannel: UInt64?
     public internal(set) var soundPlaybackPreservesPosition = false
+    /// Only the host owning this exact earlier stream can supply a live
+    /// envelope when a second-title restart replaces an active player.
+    package internal(set) var replacedStreamStartStep: Int?
 
     public var allowLiveSoundPositionQuery = false
     public var allowLiveSoundSwapHandoff = false
@@ -466,6 +469,7 @@ public struct ScriptMachine: Sendable {
         self.imageLayerClockAdvance = imageLayerClockAdvance
         self.saveTextureJPEGEncoder = saveTextureJPEGEncoder
         storage.configuration = configuration
+        storage.isTitle02 = configuration?.summary?.source.sourceSHA256 == SecondTitleProfile.configSHA256
         var pinnedRepository = repository
         let prepared = try pinnedRepository?.attachRoot(program) ?? program
         self.program = prepared; self.repository = pinnedRepository

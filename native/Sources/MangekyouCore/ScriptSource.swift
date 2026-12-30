@@ -61,10 +61,14 @@ public struct ScriptSource: Sendable {
         self.relativePath = relativePath
         sha256 = data.sha256Hex
         let bytes = Array(data)
+        // This edition replaces seven font values with a GBK name in an
+        // otherwise CP932 file. The longer slots retain bytes after a NUL.
+        let patchedFonts = relativePath == "GameData/System/config.txt"
+            && sha256 == SecondTitleProfile.configSHA256
         if data.starts(with: [0xff,0xfe]) { encoding = "utf-16-le"; bomBytes = 2 }
         else if data.starts(with: [0xfe,0xff]) { encoding = "utf-16-be"; bomBytes = 2 }
         else if data.starts(with: [0xef,0xbb,0xbf]) { encoding = "utf-8"; bomBytes = 3 }
-        else { encoding = "cp932"; bomBytes = 0 }
+        else { encoding = patchedFonts ? "cp932+gbk-fonts" : "cp932"; bomBytes = 0 }
         encodingStatus = bomBytes == 0 ? .inferred : .verified
         scalars = try Self.decodeScalars(bytes: bytes, encoding: encoding, bomBytes: bomBytes,
                                          allowGB18030Fallback: relativePath == "GameData/System/config.txt")
@@ -80,6 +84,7 @@ public struct ScriptSource: Sendable {
             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
         let littleEndian = bytes.starts(with: [0xff, 0xfe])
         var cache: [UInt16: Unicode.Scalar] = [:]
+        let patchedFonts = encoding == "cp932+gbk-fonts"
         var usingGB18030Line = false
         while offset < bytes.count {
             if output.count % 4096 == 0 {
@@ -88,6 +93,15 @@ public struct ScriptSource: Sendable {
             }
             let start = offset
             let scalar: Unicode.Scalar
+            if patchedFonts, bytes[offset...].starts(with: [0xba, 0xda, 0xcc, 0xe5]) {
+                output.append(ScriptScalar(value: "黑", bytes: offset..<offset+2))
+                output.append(ScriptScalar(value: "体", bytes: offset+2..<offset+4))
+                offset += 4
+                if offset < bytes.count, bytes[offset] == 0 {
+                    while offset < bytes.count, bytes[offset] != 13, bytes[offset] != 10 { offset += 1 }
+                }
+                continue
+            }
             if encoding.hasPrefix("utf-16") {
                 func unit(_ at: Int) throws -> UInt16 {
                     guard at < bytes.count - 1 else { throw ResourceError.rejected("odd_utf16_length") }

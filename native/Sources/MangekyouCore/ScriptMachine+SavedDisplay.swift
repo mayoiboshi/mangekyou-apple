@@ -140,7 +140,8 @@ extension ScriptMachine {
     package var verifiedEmptyImageResourceCounts: (total: Int, active: Int) {
         guard let boundary = saveResumeBoundary else { return (0, 0) }
         let emptyOffsets = Set((boundary.savedImageResourceChecks ?? []).compactMap { check in
-            check.resource.resolution == "empty_filename_and_no_serialized_texture_slots"
+            check.resource.resolution == "empty_filename_and_no_serialized_texture_slots" ||
+            check.resource.resolution == "empty_filename_and_verified_clear"
                 ? check.objectDecodedOffset : nil
         })
         let active = (boundary.savedImageVisibility ?? []).count {

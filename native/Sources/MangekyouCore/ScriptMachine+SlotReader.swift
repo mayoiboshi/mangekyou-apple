@@ -80,6 +80,7 @@ extension ScriptMachine {
         let buttonSounds: [Int: [Int32: ScriptLocation]]
         let visualResources: [Int: ScriptStorage.SavedImageResource]
         let theoraResources: [Int: ScriptStorage.SavedTheoraResource]
+        let unbackedClears: Set<Int>
     }
 
     private mutating func inspectSlot(_ step: inout ScriptStep, bytes: Data, template: Data?,

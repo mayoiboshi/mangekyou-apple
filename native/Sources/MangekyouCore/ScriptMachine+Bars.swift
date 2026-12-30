@@ -82,7 +82,9 @@ extension ScriptMachine {
             let first = knob?.sourceSHA256 == "b0b2fa43b568b49fbcabfe8e0d9ce24ab07ad8e326ef8e5e3c75f9e9f1e89248" &&
                 Self.firstConfigurationTracks[track.sourceSHA256] == size.x &&
                 bar.resourceLoadMode == 0 && bar.resources[2] == nil && bar.maximum == 20 && usesFirstTitleWindow
-            let isConfiguration = (standard || first) && size.y == 32 &&
+            let second = storage.isTitle02 && knob?.sourceSHA256 == SecondTitleProfile.configKnobSHA &&
+                SecondTitleProfile.configTracks[track.sourceSHA256] == size.x
+            let isConfiguration = (standard || first || second) && size.y == 32 &&
                 Self.configurationBarCallbacks.contains(asciiLower(callback))
             guard isConfiguration || SoundmodeBarPointerCandidate.supports(callback: callback,
                 trackSHA256: track.sourceSHA256, trackSize: size) else { return nil }

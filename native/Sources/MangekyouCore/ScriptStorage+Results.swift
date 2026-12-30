@@ -76,9 +76,27 @@ extension ScriptStorage {
         try validate()
     }
 
+    /// The native reset walks the existing result arrays in place: strings
+    /// become empty, integers zero and object slots null (TValueArrayString
+    /// `0x69e310`, TValueArrayInteger `0x69e134`, reached through `0x6c1be4`
+    /// → `0x6caee8` → virtual slot 0). The binding and its element count stay,
+    /// so reading an existing slot after a clear yields the default value
+    /// rather than an unbound-name error.
     mutating func clearResultBindings() {
-        for name in ["resultstr", "resultint", "resultobj"] {
-            global.removeValue(forKey: Data(name.utf8))
+        guard isTitle02 else {
+            for name in ["resultstr", "resultint", "resultobj"] {
+                global.removeValue(forKey: Data(name.utf8))
+            }
+            return
+        }
+        for (name, replacement) in [
+            ("resultstr", ScriptValue.string("")),
+            ("resultint", .integer(0)),
+            ("resultobj", .object(Self.nullHandle)),
+        ] {
+            let key = Data(name.utf8)
+            guard let binding = global[key] else { continue }
+            global[key] = ScriptBinding(elements: binding.elements.map { _ in replacement })
         }
     }
 
@@ -134,7 +152,11 @@ extension ScriptStorage {
             throw ResourceError.rejected("saved_result_object_count")
         }
         let names = try results.map { value -> String in
-            guard case .object(let handle) = value, lists[handle] != nil || tables[handle] != nil else {
+            guard case .object(let handle) = value else {
+                throw ResourceError.rejected("saved_result_object_kind_unsupported")
+            }
+            if isTitle02 && handle == Self.nullHandle { return "" }
+            guard lists[handle] != nil || tables[handle] != nil else {
                 throw ResourceError.rejected("saved_result_object_kind_unsupported")
             }
             let candidates = global.keys.filter { key in

@@ -150,6 +150,12 @@ extension ScriptStorage {
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
+                if fields == ["f"] {
+                    // title-02: "[f,6]０[f]" closes a slot-scoped font run.
+                    output.append(.directive(name: "f", operands: []))
+                    remaining = remaining[remaining.index(after: end)...]
+                    continue
+                }
                 if fields == ["spd"] || fields == ["spd", "0"] {
                     // Fifth title 0x69f40e stores the explicit value; 0x69f41d restores -1.
                     output.append(.directive(name: "spd", operands: [fields.count == 1 ? -1 : 0]))

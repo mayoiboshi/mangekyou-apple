@@ -201,8 +201,15 @@ extension ScriptStorage {
             } else {
                 reference = value
             }
+            // inferred title-02: imoscripter_message.s:162 passes the bare
+            // undefined name "a" for Imo_EventHook_Message's second object
+            // parameter (the caller only declares \var,obj,p). Our call
+            // parameter model preserves the raw name; the callee assigns
+            // a=ParamStr[1] ("a"), which reads back its own declared object
+            // alias still holding the null declaration handle. Accept that
+            // null alias reference (the hook never uses a below).
             guard case .object(let handle)? = reference,
-                  isAliasTarget(handle) else {
+                  isAliasTarget(handle) || (isTitle02 && handle == Self.nullHandle) else {
                 throw ResourceError.rejected("object_alias_target_outside_profile")
             }
             let references = localAlias ? frames[i].objectAliasReferences[name] : globalAliasReferences[name]

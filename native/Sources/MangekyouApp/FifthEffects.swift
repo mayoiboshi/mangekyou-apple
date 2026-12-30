@@ -427,14 +427,15 @@ final class FifthEffectCache {
 /// The selection animation carries a sample Frame.jpg texture. The live
 /// buttons are separate script objects. The observed state keys provide a
 /// 200 ms scale/opacity curve for the group, centered in the game viewport.
-struct FifthChoiceMotion: Sendable {
+struct ChoiceGroupMotion: Sendable {
     static let source = "fb5447fa373ecc9aef1718d2cb2ff5f4b44f77c5e302bf88ac526cadb38208bb"
     let scale: CGFloat
     let alpha: UInt8
 
-    init?(_ layer: ScriptMachine.StaticImageLayer) {
+    init?(_ layer: ScriptMachine.StaticImageLayer, second: Bool) {
+        // Both scripts use this exact group transition, at different priorities.
         guard layer.resource.sourceSHA256 == Self.source, layer.resource.rangeSHA256 == Self.source,
-              layer.priority == 2000, layer.boundTextureLocations.isEmpty, layer.boundRasterPreview == nil,
+              layer.priority == (second ? 1500 : 2000), layer.boundTextureLocations.isEmpty, layer.boundRasterPreview == nil,
               let member = layer.selectedMember, (0...1).contains(member),
               let clock = layer.motionElapsedTicks, clock >= 0 else { return nil }
         let fraction = Double(min(200,clock)) / 200

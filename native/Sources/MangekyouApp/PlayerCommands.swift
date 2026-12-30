@@ -1,9 +1,11 @@
 import SwiftUI
 
 extension View {
-    @ViewBuilder func firstPlayerTitle(chinese: Bool) -> some View {
+    @ViewBuilder func playerTitle(chinese: Bool) -> some View {
         if FirstLocalLaunch.isBundled {
             navigationTitle(chinese ? FirstLocalLaunch.chineseDisplayName : FirstLocalLaunch.displayName)
+        } else if SecondLocalLaunch.isBundled {
+            navigationTitle(SecondLocalLaunch.name(chinese: chinese))
         } else {
             self
         }
@@ -92,7 +94,15 @@ struct PlayerCommands: Commands {
 
     @ViewBuilder
     private func menuButton(_ item: PlayerMenuItem) -> some View {
-        switch (FifthLocalLaunch.isBundled || FirstLocalLaunch.isBundled) ? item.id : "" {
+        switch BundledPlayer.active ? item.id : "" {
+        case "player.second.auto":
+            menuAction(item).keyboardShortcut("a",modifiers:[.command,.shift])
+        case "player.forward.all","player.forward.stop":
+            menuAction(item).keyboardShortcut(.rightArrow, modifiers:.command)
+        case "player.forward.read":
+            menuAction(item).keyboardShortcut(.rightArrow, modifiers:[.command,.shift])
+        case "player.history" where SecondLocalLaunch.isBundled:
+            menuAction(item).keyboardShortcut("h",modifiers:[.command,.shift])
         case "player.windowSaveButton":
             menuAction(item).keyboardShortcut("s", modifiers: .command)
         case "player.windowLoadButton":
