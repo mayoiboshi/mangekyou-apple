@@ -705,6 +705,7 @@ private actor PlayerSession {
     private let thirdPortrait: ThirdPortrait?
     private var textureMovies: [ScriptLocation: ThirdSceneStream] = [:]
     private var lastTextureFrame: [UInt64: Int64] = [:]
+    private var thirdMotionOnset = false
     private var sceneVideoOrder: [ScriptLocation] = []
     private var activeSceneVideos: [UInt64: ScriptLocation] = [:]
     private var sceneVideoCycles: [UInt64: Int64] = [:]
@@ -1594,7 +1595,18 @@ private actor PlayerSession {
                 tracedWait = nil
                 let before = traceStartup ? machine.playbackStatus : nil
                 let started = traceStartup ? ProcessInfo.processInfo.systemUptime : 0
+                #if TITLE03_DESKTOP
+                if thirdTitle {
+                    if let delay = try machine.runDesktopBatch(stepQuota: 10_000), ThirdDesktop.check != nil {
+                        let ms = Int64((delay / .milliseconds(1)).rounded())
+                        FileHandle.standardError.write(Data("third_script_delay_ms=\(ms)\n".utf8))
+                    }
+                } else {
+                    try machine.run(stepQuota: 10_000)
+                }
+                #else
                 try machine.run(stepQuota: 10_000)
+                #endif
                 if let before {
                     let after = machine.playbackStatus
                     let milliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
@@ -1665,10 +1677,12 @@ private actor PlayerSession {
                         }
                     }
                 }
-                let frameStart = !accelerated && (thirdTitle || isTitleEntranceWait || isTitleExitWait)
+                var frameStart = !accelerated && (thirdTitle || isTitleEntranceWait || isTitleExitWait)
                     ? ProcessInfo.processInfo.systemUptime : nil
                 let sample = samplesAcceleratedVisualWait
-                if !accelerated || sample || sampledPreviousWait { await presentTimedFrame(playbackSnapshot()) }
+                if !accelerated || sample || sampledPreviousWait {
+                    frameStart = await presentWaitFrame(from: frameStart, present: presentTimedFrame)
+                }
                 sampledPreviousWait = sample
                 let ticks = try await waitTicks(remaining, sampleAccelerated: sample, frameStart: frameStart)
                 try machine.advanceClickWait(ticks: ticks)
@@ -1676,7 +1690,7 @@ private actor PlayerSession {
                 continue
             }
             if machine.phase == .waitingForEvent, let request = machine.timedStopRequest, request.duration >= 0 {
-                let frameStart = !accelerated && (thirdTitle || isDialoguePresentationWait)
+                var frameStart = !accelerated && (thirdTitle || isDialoguePresentationWait)
                     ? ProcessInfo.processInfo.systemUptime : nil
                 if traceStartup, request.duration >= 250,
                    let location = machine.playbackStatus.currentLocation, location != tracedWait {
@@ -1687,7 +1701,7 @@ private actor PlayerSession {
                 let committedCenterText = try machine.commitTimedCenterText()
                 let sample = samplesAcceleratedVisualWait
                 if committedCenterText || !accelerated || sample || sampledPreviousWait {
-                    await presentTimedFrame(playbackSnapshot())
+                    frameStart = await presentWaitFrame(from: frameStart, present: presentTimedFrame)
                 }
                 sampledPreviousWait = sample
                 let wallTicks = try await waitTicks(request.duration, sampleAccelerated: sample, frameStart: frameStart)
@@ -1897,6 +1911,10 @@ private actor PlayerSession {
         let index = decoder.index(for: layer)
         let held = ThirdSceneStream.boundPlayers.contains(layer.resource.sourceSHA256) && index == decoder.frames-1
         let image = try decoder.frame(at: index, advancing: !accelerated && layer.motionIsAdvancing && !held)
+        if !accelerated, index == 0, lastTextureFrame[layer.id] != index, layer.motionIsAdvancing,
+           (layer.standaloneVideoLayerTicks ?? layer.motionElapsedTicks) == 0 {
+            thirdMotionOnset = true
+        }
         if ThirdDesktop.check != nil, lastTextureFrame[layer.id] != index {
             let tick = layer.standaloneVideoLayerTicks ?? layer.motionElapsedTicks ?? 0
             let line = "third_video=\(source.sourceSHA256) rate=\(timing.rate) frames=\(timing.frames) tick=\(tick) index=\(index) bound=\(ThirdSceneStream.boundPlayers.contains(layer.resource.sourceSHA256))\n"
@@ -2303,6 +2321,9 @@ private actor PlayerSession {
     private func displaySample() -> DisplaySample {
         #if TITLE03_DESKTOP
         if thirdTitle, let plane = machine.desktopPlane() {
+            if !accelerated, plane.rolls.keys.contains(where: { machine.desktopPlacement($0)?.elapsed == 0 }) {
+                thirdMotionOnset = true
+            }
             if ThirdDesktop.check == "journey" {
                 for (handle, angle) in plane.rolls {
                     if let sample = machine.desktopPlacement(handle) {
@@ -5252,6 +5273,18 @@ private actor PlayerSession {
                 (cutinSource != nil && pendingOpacity.contains(layer.id) &&
                  layer.resource.sourceSHA256 == PlayerCutinSource.sha256)
         }
+    }
+
+    // Starting a decoder or composing the first rotated background can take
+    // longer than the motion itself. Start that clock at first presentation.
+    // Subsequent frames still include the cost of rendering in elapsed time.
+    private func presentWaitFrame(from start: Double?,
+            present: @MainActor @Sendable (PlayerState) -> Void) async -> Double? {
+        thirdMotionOnset = false
+        let frame = playbackSnapshot()
+        let begins = thirdTitle && start != nil && thirdMotionOnset
+        await present(frame)
+        return begins ? ProcessInfo.processInfo.systemUptime : start
     }
 
     private func waitTicks(_ remaining: Int32, sampleAccelerated: Bool = false,
