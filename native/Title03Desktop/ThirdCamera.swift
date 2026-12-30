@@ -5,6 +5,57 @@ import CoreGraphics
 // front-facing camera keeps Z separate from the authored draw priority.
 // The VM, checkpoint encoder and CLI continue to see the original pose.
 extension ScriptMachine {
+    /// A timed placement may outlive the current action. Read its original
+    /// endpoints even when motion_basicset switches to the idle drawing key.
+    /// Never commit a presentation sample to the script or its checkpoints.
+    package func desktopPortraitPlacement(_ handle: UInt64)
+        -> (mode: UInt8, position: SIMD2<Float>, scale: SIMD2<Float>, elapsed: Int32, duration: Int32)? {
+        guard nativeCommandProfile == .title03,
+              let image = storage.images[handle], let origin = image.placement, origin.count == 3,
+              storage.visualAnchorNames[handle] == nil,
+              let motion = storage.placementTransitions[handle],
+              motion.destination.count == 3, origin[2] == motion.destination[2],
+              (1...60_000).contains(motion.duration), (0...motion.duration).contains(motion.elapsed),
+              let end = motion.destinationTransform else { return nil }
+        let start = image.transform ?? .identity
+        func planar(_ value: ScriptStorage.ImageTransform) -> Bool {
+            guard value.loop == 0, value.rotation == [0, 0, 0] else { return false }
+            return value.scale.count == 3 && value.scale[2] == 100
+        }
+        guard planar(start), planar(end) else { return nil }
+        let mode = motion.savedMode ?? image.motion?.mode ?? image.savedPlacementMode ?? 1
+        let strength = image.motion?.strength ?? image.savedPlacementStrength ?? 100
+        guard (0...1000).contains(strength) else { return nil }
+        let t = motion.quantizedProgress
+        let weight: Double?
+        switch mode {
+        case 1, 3, 7:
+            weight = nil  // Use the same rounding and phase as the V5 sampler.
+        case 4:
+            weight = pow(t, 1 + 1.4 * Double(strength) / 100)
+        case 8:
+            let a = pow(2 * min(t, 1-t), 1 + 1.4 * Double(strength) / 100) / 2
+            weight = t < 0.5 ? a : 1-a
+        case 17, 18:
+            // The supplied move table names outback and inback. Their
+            // overshoot coefficient is a host approximation, as for camera motion.
+            let a = mode == 17 ? 1-t : t
+            let overshoot = 1.70158 * Double(strength) / 100
+            let b = a * a * ((overshoot + 1) * a - overshoot)
+            weight = mode == 17 ? 1-b : b
+        default: return nil
+        }
+        func axis(_ from: Int32, _ to: Int32) -> Float {
+            if let weight { return Float(Double(from) + (Double(to) - Double(from)) * weight) }
+            return motion.sampleAxis(from: from, to: to, mode: mode, strength: strength)
+        }
+        let position = SIMD2(axis(origin[0], motion.destination[0]), axis(origin[1], motion.destination[1]))
+        let scale = SIMD2(axis(start.scale[0], end.scale[0]), axis(start.scale[1], end.scale[1]))
+        guard abs(position.x) <= 32_768, abs(position.y) <= 32_768,
+              abs(scale.x) <= 6400, (0...6400).contains(scale.y) else { return nil }
+        return (mode, position, scale, motion.elapsed, motion.duration)
+    }
+
     package func desktopPlane() -> (view: ScriptMachine, transforms: [UInt64: CGAffineTransform],
                                     depth: Float?, objects: Int, rolls: [UInt64: Double])? {
         guard nativeCommandProfile == .title03, let range = storage.cameraPriorities,

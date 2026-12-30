@@ -3,6 +3,59 @@ import CoreGraphics
 import MangekyouCore
 import MangekyouMedia
 
+/// The two settings tracks have transparent texture margins. The script
+/// places the logical canvas, and the knob is anchored at its center.
+/// Share this geometry between drawing, pointer input and accessibility.
+struct PlayerBarLayout {
+    let track: SIMD2<Int32>
+    let control: SIMD2<Int32>
+    let size: SIMD2<Int32>
+    let maximum: Int32
+    private var knobWidth: Int32 = 32
+
+    init(_ bar: ScriptMachine.SoundmodeBarControl) {
+        maximum = bar.maximum
+        if ThirdDesktop.bundled, bar.knob == nil, bar.progress != nil {
+            // Both V5 music tracks bind a left-to-right fill. The seek
+            // strip is 400 × 16, the volume strip is 192 × 16.
+            let seek = bar.callbackName == "@@!seek"
+            track = bar.origin &- (seek ? SIMD2(0, 6) : SIMD2(6, 8))
+            control = bar.origin &+ (seek ? SIMD2(0, 2) : SIMD2(2, 0))
+            size = SIMD2(seek ? 400 : 192, 16)
+            knobWidth = 0
+            return
+        }
+        guard ThirdDesktop.bundled, bar.knob != nil else {
+            track = bar.origin
+            control = bar.origin
+            size = bar.trackSize
+            return
+        }
+        // Raw type-4 offsets, motion_canvas_inputs and the knob's 50/50
+        // anchor from the two V5 tracks accepted by soundmodeBarControls.
+        let wide = bar.trackSize.x == 480
+        track = bar.origin &- (wide ? SIMD2(10, 11) : SIMD2(8, 10))
+        control = bar.origin &- SIMD2(16, 10)
+        size = SIMD2((wide ? 461 : 241) + 32, 32)
+    }
+
+    var hitRect: CGRect {
+        CGRect(x: Int(control.x), y: Int(control.y), width: Int(size.x), height: Int(size.y))
+    }
+
+    func knob(at value: Int32) -> SIMD2<Int32> {
+        let offset = Double(size.x - 32) * Double(value) / Double(max(1, maximum))
+        return control &+ SIMD2(Int32(offset.rounded(.toNearestOrEven)), 0)
+    }
+
+    func value(at fraction: CGFloat) -> Int32? {
+        guard fraction.isFinite, let geometry = BarPointerGeometry(
+            knobLength: knobWidth, trackLength: size.x, maximum: maximum) else { return nil }
+        let x = Int32((min(1, max(0, fraction)) * CGFloat(size.x)).rounded())
+        return geometry.value(pointer: x, origin: 0, rounding: .nearestEven)
+    }
+}
+
 extension ScriptMachine.StaticImageLayer {
     /// The V5 sampler includes the nearest integral camera translation in
     /// (x,y). The game canvas is pixel-aligned. Never consume unknown 3D

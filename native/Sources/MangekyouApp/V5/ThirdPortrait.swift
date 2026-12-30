@@ -96,16 +96,20 @@ struct ThirdPortrait: Sendable {
     }
 
     func draws(_ layer: ScriptMachine.StaticImageLayer, recipe: ScriptImageRecipe,
+               position: SIMD2<Float>?, scale: SIMD2<Float>?,
                raster: (ScriptLocation,String?) throws -> CGImage) throws -> [ThirdDraw] {
-        let preciseScale = layer.fractionalScalePercent != nil &&
+        let preciseScale = (scale != nil || layer.fractionalScalePercent != nil) &&
             layer.unappliedTransformReasons == ["scale_transition_unresolved"]
         guard !layer.playerNeedsTransform || preciseScale, let tick = layer.motionElapsedTicks,
               let member = layer.selectedMember, layer.filterOverrides.keys.allSatisfy({ $0 == 0 }),
               let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: tick) else {
-            throw ResourceError.rejected("third_portrait_placement")
+            let info = layer.unappliedTransformReasons.joined(separator: ",")
+            throw ResourceError.rejected("third_portrait_placement_\(info)")
         }
-        let sx = CGFloat(layer.fractionalScalePercent?.x ?? Float(layer.scaleXPercent))/100
-        let sy = CGFloat(layer.fractionalScalePercent?.y ?? Float(layer.scaleYPercent))/100
+        let widthScale = scale?.x ?? layer.fractionalScalePercent?.x ?? Float(layer.scaleXPercent)
+        let heightScale = scale?.y ?? layer.fractionalScalePercent?.y ?? Float(layer.scaleYPercent)
+        let sx = CGFloat(widthScale) / 100, sy = CGFloat(heightScale) / 100
+        let px = CGFloat(position?.x ?? Float(layer.x)), py = CGFloat(position?.y ?? Float(layer.y))
         var result: [ThirdDraw] = []
         for key in keys where key.type != 0 {
             guard key.type == 4, key.texture_numbers?.first == 0,
@@ -116,8 +120,8 @@ struct ThirdPortrait: Sendable {
                   let mode = recipe.composedRasterModes(texture: key, states: []), mode.blend == 1 else {
                 throw ResourceError.rejected("third_portrait_texture_\(key.offset)")
             }
-            let x = try entry.value("0x84", time: tick) * sx + CGFloat(layer.x)
-            let y = try entry.value("0x88", time: tick) * sy + CGFloat(layer.y)
+            let x = try entry.value("0x84", time: tick) * sx + px
+            let y = try entry.value("0x88", time: tick) * sy + py
             let scaleX = try entry.value("0x90", time: tick) * sx / 100
             let scaleY = try entry.value("0x94", time: tick) * sy / 100
             if scaleX == 0 || scaleY == 0 || opacity == 0 { continue }

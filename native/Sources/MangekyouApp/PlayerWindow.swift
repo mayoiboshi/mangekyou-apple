@@ -514,6 +514,7 @@ private actor PlayerSession {
         case click
         case timerTick
         case dialogueClock(Int32)
+        case thirdMusicClock(x: Int32, y: Int32)
         case canvasClick(x: Int32, y: Int32, titleButton: Int32?)
         case scriptButtonClick(x: Int32, y: Int32, array: String, index: Int32)
         case scriptBarValueChange(handle: UInt64, value: Int32)
@@ -1370,6 +1371,14 @@ private actor PlayerSession {
                 }
             }
         case .timerTick, nil: break
+        case .thirdMusicClock(let x, let y):
+            guard thirdTitle, machine.phase == .waitingForEvent,
+                  machine.soundmodeBarControls.contains(where: { $0.callbackName == "@@!seek" && !$0.locked }) else {
+                throw ResourceError.rejected("third_music_clock_unavailable")
+            }
+            // The script refreshes every fourth stop callback. Position
+            // queries go through the live player's clock, just as on click.
+            try machine.dispatchStopCallback(pointer: (x, y))
         }
         var sampledPreviousWait = false
         let traceStartup = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_STARTUP_TIMING"] == "1"
@@ -1928,13 +1937,18 @@ private actor PlayerSession {
     private static let selectionTransitionDigest = "fb5447fa373ecc9aef1718d2cb2ff5f4b44f77c5e302bf88ac526cadb38208bb"
 
     private func dialogueSurfaceOrigin(_ layer: ScriptMachine.StaticImageLayer) -> CGPoint? {
-        guard isDialogueFrame(layer), let member = layer.selectedMember, let ticks = layer.motionElapsedTicks,
+        let source = layer.resource.sourceSHA256
+        let preview = thirdTitle && (source == ScriptMachine.configurationOpacityPreviewDigest ||
+                                     source == ScriptMachine.configurationFontPreviewDigest)
+        guard isDialogueFrame(layer) || preview, let member = layer.selectedMember, let ticks = layer.motionElapsedTicks,
               let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
               let entry = recipe.scopedTextureKeys(keys)?.first(where: {
-                  $0.texture.texture_numbers?.first == 1 && $0.states.isEmpty
+                  guard $0.states.isEmpty, let slot = $0.texture.texture_numbers?.first else { return false }
+                  return recipe.embeddedTexture(layer.resource, slot: slot)?.name.hasPrefix("*MesSurface") == true
               }),
-              recipe.embeddedTexture(layer.resource, slot: 1)?.name.hasPrefix("*MesSurface") == true,
-              let bounds = recipe.fullTextureRectangle(entry.texture, size: CGSize(width: 300, height: 50),
+              let slot = entry.texture.texture_numbers?.first,
+              let texture = recipe.embeddedTexture(layer.resource, slot: slot),
+              let bounds = recipe.fullTextureRectangle(entry.texture, size: texture.size ?? CGSize(width: 300, height: 50),
                   host: CGAffineTransform(translationX: CGFloat(layer.x), y: CGFloat(layer.y))) else { return nil }
         return bounds.origin
     }
@@ -1977,13 +1991,18 @@ private actor PlayerSession {
             // These configuration containers reserve textures for the host's
             // message surface and opacity callback. Draw the script text once.
             if configurationPreview &&
-                (texture.name.hasPrefix("*MesAlpha") || texture.name.hasPrefix("*MesSurface")) { continue }
+                ((!thirdTitle && texture.name.hasPrefix("*MesAlpha")) || texture.name.hasPrefix("*MesSurface")) { continue }
             // WindowFrame_Window's *MesSurface is a script-owned text
             // surface. Its embedded sample contains placeholder squares.
             // The canvas draws live text when the next message is committed.
             if isDialogueFrame(layer) &&
                 texture.name.hasPrefix("*MesSurface") { continue }
-            guard texture.hasZeroAnchorOffset else { return nil }
+            // The font preview and opacity preview bind the very same
+            // gradient. In the font copy all three anchor words are nonzero
+            // floats below 1e-30, with no effect on pixel coordinates.
+            let previewGradient = thirdTitle && configurationPreview && slot == 1 &&
+                texture.name.hasPrefix("*MesAlpha") && recipe.hasTinyAnchorOffsetCandidate(layer.resource, slot: slot)
+            guard texture.hasZeroAnchorOffset || previewGradient else { return nil }
             let source = layer.boundTextureLocations[slot] ?? texture.location
             let image = try staticRaster(source, selectedMember: nil).image
             guard let rawBounds = recipe.fullTextureRectangle(key, size: CGSize(width: image.width, height: image.height),
@@ -1998,7 +2017,11 @@ private actor PlayerSession {
             }
             let pixelBounds = CGRect(x: bounds.minX.rounded(), y: bounds.minY.rounded(),
                                      width: bounds.width.rounded(), height: bounds.height.rounded())
-            let previewAlpha = opacityPreview && slot == 0 ? machine.configurationMessageAlpha : nil
+            // V5 darkens the preview with its independent gradient, while
+            // the image, frame and sample text stay at full opacity.
+            let changesWithAlpha = thirdTitle ? configurationPreview && texture.name.hasPrefix("*MesAlpha")
+                                               : opacityPreview && slot == 0
+            let previewAlpha = changesWithAlpha ? machine.configurationMessageAlpha : nil
             var level = previewAlpha ?? alpha
             #if TITLE03_DESKTOP
             if thirdTitle && isDialogueFrame(layer) && texture.name.hasPrefix("*MesAlpha") {
@@ -2863,9 +2886,13 @@ private actor PlayerSession {
             if let resolved = resolveLayer(layer) { rendered.append(resolved) }
         }
         let barControls = machine.soundmodeBarControls
-        for bar in barControls where bar.knob != nil {
+        for bar in barControls where bar.knob != nil || (thirdTitle && bar.progress != nil) {
             do {
-                rendered.append(contentsOf: try configurationBarLayers(bar))
+                if bar.knob != nil {
+                    rendered.append(contentsOf: try configurationBarLayers(bar))
+                } else {
+                    rendered.append(contentsOf: try thirdMusicBarLayers(bar))
+                }
             } catch {
                 unavailableLayers.append("设置滑杆 · \(bar.callbackName) · \(error)")
             }
@@ -3102,6 +3129,38 @@ private actor PlayerSession {
                            audioCacheHits: audioCacheHits, audioConversions: audioConversions)
     }
 
+    private func thirdMusicBarLayers(_ bar: ScriptMachine.SoundmodeBarControl) throws -> [PlayerLayer] {
+        guard let progress = bar.progress, bar.maximum > 0, (0...bar.maximum).contains(bar.value),
+              SoundmodeBarPointerCandidate.supports(callback: bar.callbackName, trackSHA256: bar.track.sourceSHA256,
+                                                   trackSize: bar.trackSize) else {
+            throw ResourceError.rejected("third_music_bar_layout")
+        }
+        let layout = PlayerBarLayout(bar)
+        func raster(_ source: ScriptLocation, _ slot: Int32, _ size: SIMD2<Int32>) throws -> CGImage {
+            guard let texture = recipe.embeddedTexture(source, slot: slot), texture.hasZeroAnchorOffset,
+                  texture.size == CGSize(width: Int(size.x), height: Int(size.y)) else {
+                throw ResourceError.rejected("third_music_bar_texture")
+            }
+            return try staticRaster(texture.location, selectedMember: nil).image
+        }
+        let track = try raster(bar.track, 0, bar.trackSize)
+        let hover = bar.locked ? nil : try raster(bar.track, 1, bar.trackSize)
+        let base = PlayerLayer(id: bar.handle, image: track, hoverImage: hover,
+            x: layout.track.x, y: layout.track.y, priority: bar.priority, opacity: 255,
+            scaleXPercent: 100, scaleYPercent: 100, alignmentXPercent: 0, alignmentYPercent: 0,
+            usesVolumeButtonOffsets: false, isWindowControl: false)
+        let width = Int((Double(layout.size.x) * Double(bar.value) / Double(bar.maximum)).rounded())
+        guard width > 0 else { return [base] }
+        let full = try raster(progress, 0, layout.size)
+        guard let fill = full.cropping(to: CGRect(x: 0, y: 0, width: width, height: full.height)) else {
+            throw ResourceError.rejected("third_music_bar_crop")
+        }
+        return [base, PlayerLayer(id: UInt64.max / 2 + bar.handle, image: fill, hoverImage: nil,
+            x: layout.control.x, y: layout.control.y, priority: bar.priority + 1, opacity: 255,
+            scaleXPercent: 100, scaleYPercent: 100, alignmentXPercent: 0, alignmentYPercent: 0,
+            usesVolumeButtonOffsets: false, isWindowControl: false)]
+    }
+
     private func configurationBarLayers(_ bar: ScriptMachine.SoundmodeBarControl) throws -> [PlayerLayer] {
         func raster(_ container: ScriptLocation, member name: String) throws -> CGImage {
             guard let member = try recipe.member(container, name) else {
@@ -3116,16 +3175,15 @@ private actor PlayerSession {
         let name = bar.trackSize.x == 480 ? "音量_メーター_off.png" : "不透明度・フォント_メーター_off.png"
         let track = try raster(bar.track, member: name)
         let thumb = try raster(knob, member: "メーターつまみ_off.png")
-        let offset = Int32((Double(bar.trackSize.x - 32) * Double(bar.value) / Double(bar.maximum))
-            .rounded(.toNearestOrEven))
-        func layer(_ id: UInt64, _ image: CGImage, x: Int32, priority: Int32) -> PlayerLayer {
-            PlayerLayer(id: id, image: image, hoverImage: nil, x: x, y: bar.origin.y,
+        let layout = PlayerBarLayout(bar)
+        func layer(_ id: UInt64, _ image: CGImage, at point: SIMD2<Int32>, priority: Int32) -> PlayerLayer {
+            PlayerLayer(id: id, image: image, hoverImage: nil, x: point.x, y: point.y,
                         priority: priority, opacity: 255, scaleXPercent: 100, scaleYPercent: 100,
                         alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false,
                         isWindowControl: false)
         }
-        return [layer(bar.handle, track, x: bar.origin.x, priority: bar.priority),
-                layer(UInt64.max / 2 + bar.handle, thumb, x: bar.origin.x + offset, priority: bar.priority + 1)]
+        return [layer(bar.handle, track, at: layout.track, priority: bar.priority),
+                layer(UInt64.max / 2 + bar.handle, thumb, at: layout.knob(at: bar.value), priority: bar.priority + 1)]
     }
 
     private func dialogueLogScrollbarLayers(_ bar: ScriptMachine.DialogueLogScrollbar) throws -> [PlayerLayer] {
@@ -3336,7 +3394,19 @@ private actor PlayerSession {
 
     private func thirdEffectLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
         if ThirdPortrait.supports(layer), let thirdPortrait {
-            let draws = try thirdPortrait.draws(layer, recipe: recipe) { location, descriptor in
+            var position: SIMD2<Float>?
+            var scale: SIMD2<Float>?
+            #if TITLE03_DESKTOP
+            if let pose = machine.desktopPortraitPlacement(layer.id) {
+                position = pose.position
+                scale = pose.scale
+                if ThirdDesktop.check == "journey", pose.elapsed > 0 {
+                    let sample = "third_placement=\(pose.mode) at=\(pose.elapsed) duration=\(pose.duration) x=\(pose.position.x) y=\(pose.position.y) sx=\(pose.scale.x) sy=\(pose.scale.y)\n"
+                    FileHandle.standardError.write(Data(sample.utf8))
+                }
+            }
+            #endif
+            let draws = try thirdPortrait.draws(layer, recipe: recipe, position: position, scale: scale) { location, descriptor in
                 try self.staticRaster(location, selectedMember: nil, blur: descriptor).image
             }
             guard let first = draws.first else { return nil }
@@ -5282,6 +5352,9 @@ struct PlayerWindow: View {
     @State private var thirdPage = 0
     @State private var thirdNotice: String?
     @State private var thirdTestStage = 0
+    @State private var thirdMusicStage = 0
+    @State private var thirdMusicFirst: String?
+    @State private var thirdMusicVolume: Int32?
     @State private var thirdRevealTapped = false
     @State private var thirdWheelTime: TimeInterval = 0
     @State private var thirdWheelEvent: TimeInterval = 0
@@ -5607,9 +5680,7 @@ struct PlayerWindow: View {
                                                 }
                                                 ForEach(state.soundmodeBarControls) { bar in
                                                     let label = barLabel(bar.callbackName)
-                                                    let bounds = PlayerViewport(accessibilityGeometry.size).displayRect(CGRect(
-                                                        x: CGFloat(bar.origin.x), y: CGFloat(bar.origin.y),
-                                                        width: CGFloat(bar.trackSize.x), height: CGFloat(bar.trackSize.y)))
+                                                    let bounds = PlayerViewport(accessibilityGeometry.size).displayRect(PlayerBarLayout(bar).hitRect)
                                                     Slider(value: soundBarSliderBinding(bar), in: 0...Double(bar.maximum),
                                                            onEditingChanged: { editing in
                                                         if !editing { commitSoundBarSlider(bar) }
@@ -5644,19 +5715,16 @@ struct PlayerWindow: View {
                                                 .frame(width: bounds.width, height: bounds.height)
                                                 .position(x: bounds.midX, y: bounds.midY)
                                             }
-                                            ForEach(state.soundmodeBarControls.filter { $0.knob != nil && !$0.locked }) { bar in
-                                                let bounds = PlayerViewport(hitGeometry.size).displayRect(CGRect(
-                                                    x: Int(bar.origin.x), y: Int(bar.origin.y),
-                                                    width: Int(bar.trackSize.x), height: Int(bar.trackSize.y)))
+                                            ForEach(state.soundmodeBarControls.filter {
+                                                !$0.locked && ($0.knob != nil || (ThirdDesktop.bundled && $0.progress != nil))
+                                            }) { bar in
+                                                let layout = PlayerBarLayout(bar)
+                                                let bounds = PlayerViewport(hitGeometry.size).displayRect(layout.hitRect)
                                                 Color.clear
                                                     .contentShape(Rectangle())
                                                     .gesture(DragGesture(minimumDistance: 0).onEnded { event in
                                                         guard bounds.width > 0, event.location.x.isFinite else { return }
-                                                        let localX = min(max(0, event.location.x), bounds.width)
-                                                        let x = Int32((localX / bounds.width * CGFloat(bar.trackSize.x)).rounded())
-                                                        guard let geometry = BarPointerGeometry(
-                                                            knobLength: 32, trackLength: bar.trackSize.x, maximum: bar.maximum),
-                                                            let value = geometry.value(pointer: x, origin: 0, rounding: .nearestEven),
+                                                        guard let value = layout.value(at: event.location.x / bounds.width),
                                                             value != bar.value else { return }
                                                         send(.scriptBarValueChange(handle: bar.handle, value: value))
                                                     })
@@ -6402,7 +6470,7 @@ struct PlayerWindow: View {
             if (runningIdleTimer || (state?.isSystemLoadFrame == true && state?.status.phase == .waitingForEvent)),
                inputDuringIdleTimer == nil {
                 switch input {
-                case .scriptButtonClick, .canvasClick, .windowViewButton, .restoreDialogueWindow, .windowTask,
+                case .scriptButtonClick, .scriptBarValueChange, .canvasClick, .windowViewButton, .restoreDialogueWindow, .windowTask,
                      .loadMenuButton, .loadConfirmation, .loadMenuEscape:
                     inputDuringIdleTimer = input
                     if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
@@ -6460,7 +6528,7 @@ struct PlayerWindow: View {
         }
         idleVisuals?.cancel()
         switch input {
-        case .timerTick, .dialogueClock:
+        case .timerTick, .dialogueClock, .thirdMusicClock:
             runningIdleTimer = true
         default:
             issue = nil
@@ -6576,6 +6644,16 @@ struct PlayerWindow: View {
             send(.movieFinished(duration))
         } else if let session, video == nil {
             idleVisuals?.cancel()
+            if ThirdDesktop.bundled, let frame = state, !frame.isSystemLoadFrame,
+               frame.soundmodeBarControls.contains(where: { $0.callbackName == "@@!seek" && !$0.locked }) {
+                idleVisuals = Task {
+                    do { try await Task.sleep(for: .milliseconds(65)) } catch { return }
+                    guard self.session === session, work == nil, state?.status.steps == frame.status.steps else { return }
+                    let point = canvasPointer ?? CGPoint(x: -1, y: -1)
+                    send(.thirdMusicClock(x: Int32(point.x), y: Int32(point.y)))
+                }
+                return
+            }
             idleVisuals = Task {
                 let clock = ContinuousClock()
                 var lastTick = clock.now
@@ -7242,7 +7320,67 @@ struct PlayerWindow: View {
         return .canvasClick(x: Int32(view.bounds.midX), y: Int32(view.bounds.midY), titleButton: index)
     }
 
+    private func checkThirdMusic(_ frame: PlayerState) throws -> PlayerSession.Input? {
+        let bars = frame.soundmodeBarControls
+        guard let seek = bars.first(where: { $0.callbackName == "@@!seek" }),
+              let volume = bars.first(where: { $0.callbackName == "@@!volume" }),
+              volume.maximum == 100, !volume.locked,
+              [seek, volume].allSatisfy({ bar in frame.layers.contains { $0.id == bar.handle } }) else {
+            throw ResourceError.rejected("third_music_controls_missing_\(bars.count)")
+        }
+        func click(_ name: String, _ index: Int32) throws -> PlayerSession.Input {
+            guard let button = frame.stopCallbackButtons.first(where: {
+                $0.value.array == name && $0.value.index == index
+            }), let view = frame.layers.first(where: { $0.id == button.key }), view.opacity > 0,
+                CGRect(x: 0, y: 0, width: 1280, height: 720).contains(CGPoint(x: view.bounds.midX, y: view.bounds.midY))
+            else { throw ResourceError.rejected("third_music_button_\(name)_\(index)") }
+            return .scriptButtonClick(x: Int32(view.bounds.midX), y: Int32(view.bounds.midY), array: name, index: index)
+        }
+        defer { thirdMusicStage += 1 }
+        if thirdMusicStage == 0 {
+            guard seek.locked else { throw ResourceError.rejected("third_music_initial_seek") }
+            thirdMusicVolume = volume.value
+            return try click("soundbutton", 0)
+        }
+        guard let (channel, _) = channelTypes.first(where: { $0.value == 5 }),
+              let player = audio[channel], player.isPlaying, player.volume == 0,
+              let source = audioSources[channel], let original = thirdMusicVolume, !seek.locked,
+              seek.maximum > 5000 else { throw ResourceError.rejected("third_music_playback_\(thirdMusicStage)") }
+        let position = try sampledStreamPosition(player).milliseconds
+        let level = busLevels[5] ?? -1
+        let event = "third_music_test=\(thirdMusicStage) source=\(source.rangeSHA256) position=\(position) seek=\(seek.value) duration=\(seek.maximum) level=\(level) slider=\(volume.value)\n"
+        FileHandle.standardError.write(Data(event.utf8))
+        switch thirdMusicStage {
+        case 1:
+            thirdMusicFirst = source.rangeSHA256
+            return .scriptBarValueChange(handle: volume.handle, value: original == 50 ? 40 : 50)
+        case 2:
+            guard volume.value != original else { throw ResourceError.rejected("third_music_volume_unchanged") }
+            return .scriptBarValueChange(handle: volume.handle, value: original)
+        case 3:
+            guard volume.value == original else { throw ResourceError.rejected("third_music_volume_restore") }
+            return .scriptBarValueChange(handle: seek.handle, value: seek.maximum / 2)
+        case 4...7:
+            let bounds = PlayerBarLayout(seek).hitRect
+            return .thirdMusicClock(x: Int32(bounds.midX), y: Int32(bounds.midY))
+        case 8:
+            guard abs(Int64(position) - Int64(seek.maximum / 2)) < 4000,
+                  abs(Int64(seek.value) - Int64(position)) < 1800 else {
+                throw ResourceError.rejected("third_music_playhead_difference")
+            }
+            return try click("controlbutton", 2)
+        case 9:
+            guard source.rangeSHA256 != thirdMusicFirst else { throw ResourceError.rejected("third_music_next") }
+            return try click("controlbutton", 0)
+        case 10:
+            guard source.rangeSHA256 == thirdMusicFirst else { throw ResourceError.rejected("third_music_previous") }
+            return nil
+        default: throw ResourceError.rejected("third_music_navigation_limit")
+        }
+    }
+
     private func checkExtraInput(_ frame: PlayerState, mode: String, label: String) throws -> PlayerSession.Input? {
+        if mode == "sound", thirdTestStage == 2, let input = try checkThirdMusic(frame) { return input }
         defer { thirdTestStage += 1 }
         guard thirdTestStage <= 4 else { throw ResourceError.rejected("third_extra_navigation_limit") }
         switch thirdTestStage {
@@ -7282,19 +7420,48 @@ struct PlayerWindow: View {
         FileHandle.standardError.write(Data("third_config_bars=\(bars.count)\n".utf8))
         try await Task.sleep(for: .milliseconds(550))
         ThirdDesktop.inspectWindow("config")
-        guard let control = bars.first(where: { $0.callbackName == "@@!bgmvolume" && !$0.locked }),
-              control.maximum > 0 else { throw ResourceError.rejected("third_config_slider_missing") }
-        let temporary = control.value == 0 ? 1 : control.value - 1
         let originalMusic = frame.buses.levels[0]
-        for value in [temporary, control.value] {
-            try await drive(session, input: .scriptBarValueChange(handle: control.handle, value: value))
-            guard let current = state, current.isSystemLoadFrame,
-                  current.soundmodeBarControls.first(where: { $0.handle == control.handle })?.value == value else {
-                throw ResourceError.rejected("third_config_slider_mismatch")
+        guard bars.count == 9, Set(bars.map(\.callbackName)).count == 9 else {
+            throw ResourceError.rejected("third_config_slider_missing")
+        }
+        for control in bars {
+            let layout = PlayerBarLayout(control)
+            guard !control.locked, control.maximum == 20, control.knob != nil else {
+                throw ResourceError.rejected("third_config_slider_profile")
             }
-            let changed = current.buses.levels[0] ?? -1
-            let record = "third_music_slider=\(value) initial=\(originalMusic ?? -1) script=\(changed) host=\(busLevels[0] ?? -1)\n"
-            FileHandle.standardError.write(Data(record.utf8))
+            for value in 0...control.maximum {
+                let x = CGFloat(layout.knob(at: value).x + 16) - layout.hitRect.minX
+                guard layout.value(at: x / layout.hitRect.width) == value else {
+                    throw ResourceError.rejected("third_config_slider_geometry")
+                }
+            }
+            let temporary = control.value == 0 ? 1 : control.value - 1
+            for value in [temporary, control.value] {
+                try await drive(session, input: .scriptBarValueChange(handle: control.handle, value: value))
+                guard let current = state, current.isSystemLoadFrame,
+                      current.soundmodeBarControls.first(where: { $0.handle == control.handle })?.value == value else {
+                    throw ResourceError.rejected("third_config_slider_mismatch")
+                }
+                if control.callbackName == "@@!bgmvolume" {
+                    let changed = current.buses.levels[0] ?? -1
+                    let record = "third_music_slider=\(value) initial=\(originalMusic ?? -1) script=\(changed) host=\(busLevels[0] ?? -1)\n"
+                    FileHandle.standardError.write(Data(record.utf8))
+                }
+                if control.callbackName == "@@!windowalpha" {
+                    let alpha = UInt8(value * 255 / control.maximum)
+                    let matches = current.layers.filter { layer in
+                        guard let textures = layer.dialogueFrameTextures, textures.count == 3,
+                              layer.messageSurfaceOrigin != nil else { return false }
+                        return textures[0].alpha == 255 && textures[1].alpha == alpha && textures[2].alpha == 255
+                    }
+                    guard matches.count == 2 else { throw ResourceError.rejected("third_config_preview_alpha") }
+                    FileHandle.standardError.write(Data("third_config_preview=\(alpha) surfaces=\(matches.count)\n".utf8))
+                }
+            }
+            FileHandle.standardError.write(Data("third_config_checked=\(control.callbackName) positions=21 restored=\(control.value)\n".utf8))
+        }
+        guard state?.soundmodeBarControls.map(\.value) == bars.map(\.value) else {
+            throw ResourceError.rejected("third_config_slider_restore_mismatch")
         }
         FileHandle.standardError.write(Data("third_config_slider_restored=1\n".utf8))
         // The original Return button is centered in the lower right. Match
