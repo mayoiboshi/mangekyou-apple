@@ -301,6 +301,10 @@ extension ScriptMachine {
                     objectNames[Data(asciiLower(name).utf8)] = handle
                 }
             }
+            if let localized = step.repository?.catalog.firstChinese?.dialog(record.location, original: strings[0]),
+               ["@@!dialogshowanswer", "@@!dialogshowmessage", "@@!dialogkeepmessageenable"].contains(asciiLower(label)) {
+                strings[0] = localized
+            }
             step.storage.frames.append(ScriptFrame(returnIndex: pc+1,returnProgram: program,entryLabel: label,parameterCount: Int32(arguments.count),integerParameters: parameters,objectParameterNames: objectNames,stringParameters: strings))
             let callAction = activeCallerLabelResolved ? "ancestor_module_call_candidate" :
                 (Data(step.nextProgram.document.source.relativePath.utf8) == Data(program.document.source.relativePath.utf8)

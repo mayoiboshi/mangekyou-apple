@@ -70,6 +70,28 @@ extension ScriptMachine {
 
     package var firstDialogueFont: String? { Self.messageFontName(0, storage: storage) }
 
+    /// The first dialog's [pc,%s] carries a literal phrase, unlike the
+    /// numeric pc instruction. Project the active call's text on its own
+    /// surface without changing numeric text handling or the saved VM.
+    package var firstDisplayMessages: [MessageTextLayer] {
+        guard usesFirstTitleWindow,
+              let frame = storage.frames.reversed().first(where: { frame in
+                  guard let label = frame.entryLabel.map(asciiLower) else { return false }
+                  return ["@@!dialogshowanswer", "@@!dialogshowmessage", "@@!dialogkeepmessageenable"].contains(label)
+              }),
+              let prompt = frame.stringParameters?.first, !prompt.isEmpty, prompt.utf8.count <= 8192
+        else { return messageTextLayers }
+        return storage.messages.keys.sorted().compactMap { handle in
+            guard var message = storage.messages[handle] else { return nil }
+            if message.background?.sourceSHA256 == Self.firstDialogSurface {
+                message.committedOutput = message.committedOutput.map { $0 == .text("_") ? .text(prompt) : $0 }
+            }
+            return projectedMessageTextLayer(handle: handle, message: message)
+        }
+    }
+
+    package static let firstDialogSurface = "2c306a6587b2c1c198ee4c9d3f7617dd53607556e0da544bef527cda66ee0ff5"
+
     /// Expose only the live script's navigation bindings and enabled tab stops.
     /// The player intersects these with its current visible hit regions.
     package struct FirstMenuKeys: Sendable {

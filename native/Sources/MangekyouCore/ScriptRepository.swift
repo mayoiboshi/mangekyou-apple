@@ -65,6 +65,7 @@ public struct ScriptCatalogSelectionManifestSummary: Encodable, Sendable {
 
 /// Host-supplied mapping. No PACK mount precedence is inferred from directory or filename order.
 public struct ScriptModuleCatalog: Sendable {
+    package var firstChinese: FirstChinesePatch?
     private static let maximumResourceReferences = 50_000
     public let entries: [ScriptModuleReference]
     private var indexedResourceKeys: Set<Data>?

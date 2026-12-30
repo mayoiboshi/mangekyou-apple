@@ -56,7 +56,8 @@ extension ScriptMachine {
         }
         let first = lower
         while lower < source.scalars.count, source.scalars[lower].bytes.lowerBound < end { lower += 1 }
-        let text = source.string(first..<lower)
+        let translated = record.kind == .text ? step.repository?.catalog.firstChinese?.text(record.location) : nil
+        let text = translated ?? source.string(first..<lower)
         let label = String(fields[1])
         let destination = try program.label(label)
         guard text.utf8.count <= 8192, program.ancestors[destination].isEmpty,
@@ -94,15 +95,19 @@ extension ScriptMachine {
         var strings = Array(repeating: "", count: 16)
         var integers = Array(repeating: Int32(0), count: 16)
         let arguments: [(text: String, parameterExpression: String?)]
+        let translated = step.repository?.catalog.firstChinese?.arguments(record)
         if packed {
-            var tail = fields.dropFirst(3).map(String.init) + record.fields.map(\.raw)
+            var tail = fields.dropFirst(3).map(String.init) + (translated ?? record.fields.map(\.raw))
             while tail.last == "" { tail.removeLast() }
             arguments = tail.isEmpty ? [] : [(tail.joined(separator: ","), nil)]
         } else {
             guard record.fields.allSatisfy({ $0.key == nil }) else {
                 throw ResourceError.rejected("line_tag_argument_outside_profile")
             }
-            arguments = record.fields.map { field in
+            arguments = record.fields.enumerated().map { offset, field in
+                if let translated {
+                    return (translated[offset].replacingOccurrences(of: "\"", with: ""), nil)
+                }
                 let carriesStringParameter = field.raw.range(
                     of: #"(?i)ParamStr\s*\[\s*[0-9]+\s*\]"#,
                     options: .regularExpression) != nil

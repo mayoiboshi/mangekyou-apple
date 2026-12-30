@@ -258,7 +258,8 @@ extension ScriptRecord {
         return "message_flush_output_candidate"
     }
 
-    func outputMessage(_ command: String, to candidate: inout ScriptStorage) throws -> String {
+    func outputMessage(_ command: String, to candidate: inout ScriptStorage,
+                       chinese: FirstChinesePatch? = nil) throws -> String {
         let action: String
         try arity(command == "n" ? 0 : 1)
         let scope = try candidate.requireTableScope()
@@ -277,7 +278,7 @@ extension ScriptRecord {
             guard case .string(let output) = value, output.utf8.count <= 8192 else {
                 throw ResourceError.rejected("message_output_requires_bounded_directive_string")
             }
-            text = output
+            text = chinese?.output(output, at: location) ?? output
         }
         // A blank save display field contributes no operations to the preview queue.
         if text.isEmpty {

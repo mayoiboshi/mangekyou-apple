@@ -369,6 +369,7 @@ private struct PlayerState: Sendable {
     let presentationStamp: UInt64 = FifthRoute.selected == nil && !FirstLocalLaunch.isChecking
         ? 0 : DispatchTime.now().uptimeNanoseconds
     let first: Bool
+    let firstChinese: Bool
     let firstMenuKeys: ScriptMachine.FirstMenuKeys?
     let firstAlbumViewer: Bool
     let canHideFirstWindow: Bool
@@ -422,6 +423,19 @@ private struct PlayerState: Sendable {
     let systemTaskSlotAccessibilityLabels: [UInt64: String]
     let saveWriteWarning: String?
     var systemTaskMenuButtons: Set<UInt64> { loadMenuButtons.union(saveMenuButtons).union(dialogueLogButtons) }
+    // Both first-title save layouts initialize NoText and MessageText with
+    // these cell sizes. Clearing an empty slot removes the inline size tags.
+    // The default 24 pt Chinese font then yields zero lines in the 32 px box.
+    func firstSlotTextSize(_ layer: ScriptMachine.MessageTextLayer) -> (width: Int32, height: Int32)? {
+        guard first, isSystemLoadFrame, !loadPageIndices.isEmpty, layer.priority == 110,
+              let bounds = layer.canvasBounds, bounds.count == 4, bounds[3] - bounds[1] == 32 else { return nil }
+        switch bounds[2] - bounds[0] {
+        case 400: return (16, 14)
+        case 600: return (18, 18)
+        default: return nil
+        }
+    }
+
     var acceptsLoadEscape: Bool { isWaitingForLoadConfirmation || isDialogueLogFrame || !systemTaskMenuButtons.isEmpty }
     var firstMenuCancel: PlayerSession.Input? {
         guard first, status.phase == .waitingForEvent else { return nil }
@@ -801,6 +815,8 @@ private actor PlayerSession {
     private var systemCaptureThumbnail: Data?
     private let assets: SafeDirectory
     private let firstTitle: Bool
+    private let firstTranslation: FirstChinesePatch?
+    private var seenChineseRasters = Set<String>()
     private let fifthTitle: FifthTitle?
     private var preferencesSHA: String?
     private let recipe: ScriptImageRecipe
@@ -932,6 +948,7 @@ private actor PlayerSession {
         }
 
         let profile: String?
+        let first_chinese_sha256: String?
         let attempts: [Attempt]
         let story_choices: [Int32]
         let corpus_report_sha256: String
@@ -1003,7 +1020,8 @@ private actor PlayerSession {
         guard configurationData.sha256Hex == reference.sha256 else {
             throw ResourceError.rejected("player_configuration_identity_mismatch")
         }
-        let firstTitle = selection.profile == "title01-jp-v1"
+        let chinese = selection.profile == FirstChinesePatch.profile
+        let firstTitle = selection.profile == "title01-jp-v1" || chinese
         self.firstTitle = firstTitle
         if firstTitle {
             guard configurationData.sha256Hex == "7b4c68ccc67cbb52f93f45c0bffa7b6f10d3642a9e5977ce785c14b97c3919ad",
@@ -1017,6 +1035,22 @@ private actor PlayerSession {
         let configuration = try ScriptTable(data: configurationData, relativePath: configurationPath)
         try Task.checkCancellation()
         var catalog = try ScriptModuleCatalog(entries: file.items, indexedResourceNames: file.indexedResourceNames)
+        if chinese {
+            guard selection.first_chinese_sha256 == FirstChinesePatch.mapDigest else {
+                throw ResourceError.rejected("first_chinese_profile_required")
+            }
+            let patch = try FirstChinesePatch(
+                index: readReplay("first-zh.json", limit: 2 * 1024 * 1024),
+                archive: game.read("GameData/data8.pack", limit: 16 * 1024 * 1024),
+                catalogSHA256: catalogData.sha256Hex)
+            catalog.firstChinese = patch
+            firstTranslation = patch
+        } else {
+            firstTranslation = nil
+        }
+        if firstTitle && FirstLocalLaunch.isChecking {
+            writeDisplayConfigurationTrace("player_first_language=\(chinese ? "zh" : "jp") bank=\(saveURL?.lastPathComponent ?? "-")")
+        }
         if let host = selection.derived_host_selection {
             guard host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
                   host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" else {
@@ -2864,10 +2898,12 @@ private actor PlayerSession {
             points[handle] = CGPoint(x: CGFloat(x), y: CGFloat(y))
         }
         #if TITLE05_DESKTOP
-        let messages = fifthTitle == nil ? machine.messageTextLayers : machine.fifthDisplayMessages
+        let messages = firstTitle ? machine.firstDisplayMessages :
+            (fifthTitle == nil ? machine.messageTextLayers : machine.fifthDisplayMessages)
         let selectedFont = firstTitle ? machine.firstDialogueFont : (fifthTitle == nil ? nil : machine.fifthDialogueFont)
         #else
-        let messages = machine.messageTextLayers.filter { !firstAlbum || machine.isVisibleInActiveOutputMask($0.id) }
+        let messages = (firstTitle ? machine.firstDisplayMessages : machine.messageTextLayers)
+            .filter { !firstAlbum || machine.isVisibleInActiveOutputMask($0.id) }
         let selectedFont: String? = firstTitle ? machine.firstDialogueFont : nil
         #endif
         let openingWhite = layers.contains { $0.resource.sourceSHA256 == Self.openingWhiteDigest }
@@ -3449,6 +3485,7 @@ private actor PlayerSession {
                 if fifthSelection || usesBoundRaster && dialogButtonTexture != nil ||
                     isSystemLoadFrame && raster.originOffset == .zero &&
                         (layer.resource.sourceSHA256 == Self.saveSlotFrameDigest ||
+                         (firstTitle && layer.resource.sourceSHA256 == Self.firstSlotFrameDigest) ||
                          Self.saveFooterButtonDigests.contains(layer.resource.sourceSHA256) ||
                          machine.isLoadPageChecked(layer.id)) {
                     // The dialog script positions these raw rasters by their center.
@@ -3789,7 +3826,8 @@ private actor PlayerSession {
         // drain the one-shot volume request for the next playable frame.
         let musicHandshake = firstTitle && current == ScriptMachine.firstMusicPage &&
             (machine.phase == .waitingForSoundPosition || machine.phase == .waitingForSoundSeek)
-        return PlayerState(first: firstTitle, firstMenuKeys: firstTitle ? machine.firstMenuKeys : nil,
+        return PlayerState(first: firstTitle, firstChinese: firstTranslation != nil,
+                           firstMenuKeys: firstTitle ? machine.firstMenuKeys : nil,
                            firstAlbumViewer: firstTitle && machine.isFirstAlbumViewer,
                            canHideFirstWindow: firstTitle && !isSystemLoadFrame && machine.firstCanHideWindow,
                            canOpenFirstConfig: firstTitle && !isSystemLoadFrame && machine.firstCanOpenConfiguration,
@@ -5548,6 +5586,12 @@ private actor PlayerSession {
         guard payload.sha256Hex == source.rangeSHA256 else {
             throw ResourceError.rejected("player_image_range_identity")
         }
+        if let localized = firstTranslation?.raster(source) {
+            if FirstLocalLaunch.isChecking && seenChineseRasters.insert(source.rangeSHA256).inserted {
+                writeDisplayConfigurationTrace("player_first_zh_raster=\(source.rangeSHA256) mapped=\(localized.sha256Hex)")
+            }
+            return localized
+        }
         return payload
     }
 
@@ -5894,6 +5938,9 @@ private actor PlayerSession {
 
     private static let saveSlotFrameDigest =
         "95d1f278b398031e26ae93d5a7c40774979a79ce2012010e9708b99bc455c60d"
+    // Title 01 Button_Data.b has two 624 × 128 rasters with a (50, 50) anchor.
+    private static let firstSlotFrameDigest =
+        "f5d0f737188e3737d763e9c9a48ba38d96625e85c45d723c68d31fd457208f45"
     private static let saveFooterButtonDigests: Set<String> = [
         FifthTitleScene.saveFooter,
         "7e647f05361c5f4d828dc1c094ceb5da792c3d0f165d52fd2721ae45d775f7e4",
@@ -6328,7 +6375,7 @@ struct PlayerWindow: View {
     @AppStorage("player.isMuted") private var isMuted = false
     @State private var showingDiagnostics = false
     @AppStorage("player.fifth.useImportedSaves") private var preferImported = false
-    private struct ReplayConfiguration {
+    private struct ReplayConfiguration: Sendable {
         let assets: SafeDirectory
         let replay: URL
         let game: URL
@@ -6363,6 +6410,8 @@ struct PlayerWindow: View {
     #endif
     @State private var settingsPanel: FifthSettingsPanel?
     @State private var titleMenuVisible: Bool?
+    @State private var checkedText = Set<String>()
+    @State private var lastFirstLanguage: FirstLanguage?
     @State private var titleButtonGroup: UInt64?
     @State private var launchClicks = 0
     @State private var observedOpacity = false
@@ -6532,21 +6581,21 @@ struct PlayerWindow: View {
                     let onChinese = active == chinese
                     playbackItems.append(.init(id: "player.story.zh", title: "简体中文（独立进度）",
                         enabled: work == nil && !onChinese, isSelected: onChinese) {
-                        switchFifthBank(to: .chinese)
+                        switchPlayback(to: .fifthBank(.chinese))
                     })
                     playbackItems.append(.init(id: "player.story.ja", title: "日本語（独立进度）",
                         enabled: work == nil && onChinese, isSelected: !onChinese) {
-                        switchFifthBank(to: .local)
+                        switchPlayback(to: .fifthBank(.local))
                     })
                 } else {
                     let onCopy = active.lastPathComponent == "OriginalProgress"
                     playbackItems.append(.init(id: "player.saveBank.local", title: "本机独立进度",
                         enabled: work == nil && onCopy, isSelected: !onCopy) {
-                        if onCopy { switchFifthBank(to: .local) }
+                        if onCopy { switchPlayback(to: .fifthBank(.local)) }
                     })
                     playbackItems.append(.init(id: "player.saveBank.copy", title: "原版进度副本",
                         enabled: work == nil && !onCopy, isSelected: onCopy) {
-                        if !onCopy { switchFifthBank(to: .imported) }
+                        if !onCopy { switchPlayback(to: .fifthBank(.imported)) }
                     })
                 }
             }
@@ -6569,7 +6618,18 @@ struct PlayerWindow: View {
             playbackItems.append(.init(id: "player.stop", title: "停止试玩",
                                        enabled: work != nil || session != nil, perform: stopSession))
         }
-        return .init(titleItems: titleItems, playbackItems: playbackItems, loadPages: loadPages)
+        var languages: [PlayerMenuItem] = []
+        if FirstLocalLaunch.isBundled, FirstLocalLaunch.offersChinese, let frame = state, frame.first {
+            let selected: FirstLanguage = frame.firstChinese ? .chinese : .japanese
+            for choice in FirstLanguage.allCases {
+                languages.append(.init(id: "player.first.language." + choice.rawValue,
+                    title: choice.label, enabled: frame.canStartFromTitle && !frame.isSystemLoadFrame &&
+                        work == nil && selected != choice, isSelected: selected == choice) {
+                    switchPlayback(to: .firstLanguage(choice))
+                })
+            }
+        }
+        return .init(titleItems: titleItems, playbackItems: playbackItems, loadPages: loadPages, languages: languages)
     }
 
     var body: some View {
@@ -7207,7 +7267,7 @@ struct PlayerWindow: View {
                             .keyboardShortcut(KeyEquivalent(Character(String(choice + 1))), modifiers: [])
                         }
                     }.disabled(work != nil)
-                } else if !state.fifth && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
+                } else if !state.fifth && !state.isWaitingForLoadConfirmation && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
                             (result.phase == .waitingForEvent || state.waitingForClick) {
                     Button(state.dialogueWindowHidden ? "恢复对话窗口" : "继续") { send(.click) }
                         .keyboardShortcut(.space, modifiers: [])
@@ -7242,9 +7302,11 @@ struct PlayerWindow: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(bundledPlayer ? Color.black : Color.clear)
         .preferredColorScheme(bundledPlayer ? .dark : nil)
+        .firstPlayerTitle(chinese: state?.firstChinese == true)
         .focusedSceneValue(\.playerMenu, playerMenuContext)
         .sheet(item: $settingsPanel) { panel in
-            FifthSettings(panel: panel, initial: state?.fifthFont, first: state?.first == true) { font in
+            FifthSettings(panel: panel, initial: state?.fifthFont, first: state?.first == true,
+                          chinese: state?.firstChinese == true) { font in
                 send(.chooseFont(font))
             }
         }
@@ -7860,7 +7922,8 @@ struct PlayerWindow: View {
         }
         if (name == "copybank" || name == "localbank" || name == "chinesebank"), current.canStartFromTitle {
             auditInputIndex += 1
-            switchFifthBank(to: name == "copybank" ? .imported : (name == "chinesebank" ? .chinese : .local))
+            let bank: FifthSaveLibrary.Bank = name == "copybank" ? .imported : (name == "chinesebank" ? .chinese : .local)
+            switchPlayback(to: .fifthBank(bank))
             return
         }
         let input: PlayerSession.Input?
@@ -8408,55 +8471,86 @@ struct PlayerWindow: View {
         }
     }
 
-    private enum FifthBank: Sendable { case local, imported, chinese }
+    private enum PlaybackTarget: Sendable {
+        case firstLanguage(FirstLanguage)
+        case fifthBank(FifthSaveLibrary.Bank)
+    }
 
-    private func switchFifthBank(to bank: FifthBank) {
-        guard let current = currentReplay, let main = launch?.saveURL, let session, work == nil,
-              let frame = state, frame.fifthTitleMenu, frame.canStartFromTitle,
-              !frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation else { return }
-        let chinese = launch?.simplifiedChineseSaves
-        guard bank != .imported || chinese == nil else { return }
-        let folders = FifthSaveLibrary(game: current.game, local: main)
+    private func switchPlayback(to target: PlaybackTarget) {
+        guard let session, let current = currentReplay, let frame = state, work == nil,
+              frame.canStartFromTitle, !frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation,
+              !showingHistory, settingsPanel == nil else { return }
+
+        // Resolve the new profile and bank before asking the running session to save.
+        let prepare: @Sendable () throws -> (replay: URL, saves: URL)
+        let chineseSaves = launch?.simplifiedChineseSaves
+        switch target {
+        case .firstLanguage(let language):
+            guard FirstLocalLaunch.isBundled, frame.first,
+                  (language == .chinese) != frame.firstChinese else { return }
+            let testSlots = FirstLocalLaunch.isChecking ? launch?.saveURL : nil
+            prepare = {
+                let next = try FirstLocalLaunch.load(language: language, testSlots: testSlots)
+                // Both languages must refer to the same mounted game and media tools.
+                guard let saves = next.saveURL, next.assets.path == current.assets.root.path,
+                      next.game.path == current.game.path, next.ffmpeg.path == current.ffmpeg.path else {
+                    throw ResourceError.rejected("first_mount_changed")
+                }
+                return (next.replay, saves)
+            }
+        case .fifthBank(let bank):
+            guard frame.fifthTitleMenu, let local = launch?.saveURL,
+                  bank != .imported || chineseSaves == nil else { return }
+            let folders = FifthSaveLibrary(game: current.game, local: local)
+            prepare = { (current.replay, try folders.select(bank, chinese: chineseSaves)) }
+        }
+
         let id = UUID()
         idleVisuals?.cancel()
         workID = id
         work = Task {
+            defer { finishWork(id) }
             do {
                 let request = Task.detached(priority: .userInitiated) {
-                    switch bank {
-                    case .imported: return try folders.selectCopy()
-                    case .local: return try SafeDirectory(main).root
-                    case .chinese:
-                        guard let chinese else { throw ResourceError.rejected("fifth_chinese_bank_invalid") }
-                        return try SafeDirectory(chinese).root
-                    }
+                    try Task.checkCancellation()
+                    return try prepare()
                 }
-                let destination = try await withTaskCancellationHandler {
+                let next = try await withTaskCancellationHandler {
                     try await request.value
                 } onCancel: { request.cancel() }
                 try Task.checkCancellation()
-                guard workID == id, destination.standardizedFileURL != current.saveURL?.standardizedFileURL else {
-                    finishWork(id)
-                    return
-                }
+                guard workID == id,
+                      next.saves.standardizedFileURL.path != current.saveURL?.standardizedFileURL.path else { return }
                 if let reason = try await session.cleanShutdownForWindowClose(identity: frame.playbackIdentity,
                                                                              steps: frame.status.steps) {
                     throw ResourceError.rejected(reason)
                 }
                 try Task.checkCancellation()
-                if chinese == nil, FifthLocalLaunch.isBundled && !FifthLocalLaunch.selfCheck { preferImported = bank == .imported }
-                #if TITLE05_CHECKS
-                FileHandle.standardError.write(Data("audit_selected_copy=\(bank == .imported)\n".utf8))
-                #endif
+                guard workID == id else { return }
+                if case .fifthBank(let bank) = target {
+                    if chineseSaves == nil, FifthLocalLaunch.isBundled, !FifthLocalLaunch.selfCheck {
+                        preferImported = bank == .imported
+                    }
+                    #if TITLE05_CHECKS
+                    FileHandle.standardError.write(Data("audit_selected_copy=\(bank == .imported)\n".utf8))
+                    #endif
+                }
                 work = nil
                 stopSession()
-                openReplay(assets: current.assets, replayURL: current.replay, gameURL: current.game,
-                           ffmpeg: current.ffmpeg, saveURL: destination)
+                openReplay(assets: current.assets, replayURL: next.replay, gameURL: current.game,
+                           ffmpeg: current.ffmpeg, saveURL: next.saves)
+            } catch is CancellationError {
+                return
             } catch {
-                guard workID == id else { return }
-                issue = "无法切换存档，原版文件保持不变。\n\(Self.playbackMessage(String(describing: error)))"
-                FileHandle.standardError.write(Data("player_copy_switch_error=\(error)\n".utf8))
-                finishWork(id)
+                guard workID == id, !Task.isCancelled else { return }
+                let detail = Self.playbackMessage(String(describing: error))
+                switch target {
+                case .firstLanguage:
+                    issue = "无法切换语言，请检查补丁和本机配置。\n\(detail)"
+                case .fifthBank:
+                    issue = "无法切换存档，原版文件保持不变。\n\(detail)"
+                    FileHandle.standardError.write(Data("player_copy_switch_error=\(error)\n".utf8))
+                }
             }
         }
     }
@@ -10700,7 +10794,9 @@ struct PlayerWindow: View {
                 // only the digits. Retain the original size above the rail.
                 let firstClock = state.first && state.musicRoom && layer.x == 300 && layer.y == 78 &&
                     layer.backgroundResource == nil
-                let centered = firstClock || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog
+                let firstPrompt = state.first && layer.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface
+                let slotText = state.firstSlotTextSize(layer)
+                let centered = firstClock || firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog
                 for run in layer.runs {
                     if centered && run.horizontalAdvance != nil { continue }
                     if let advance = run.horizontalAdvance {
@@ -10719,9 +10815,13 @@ struct PlayerWindow: View {
                         }
                         continue
                     }
-                    let fontSize = max(1, CGFloat(firstClock ? 14 : musicCaption ? 16 : run.height) * viewport.scale)
-                    let baseFont = dialogueFont(run.fontName, size: fontSize)
-                    let widthScale = CGFloat(run.width) / CGFloat(run.height)
+                    let height = firstClock ? 14 : musicCaption ? 16 : (slotText?.height ?? run.height)
+                    let fontSize = max(1, CGFloat(height) * viewport.scale)
+                    let fontName = state.firstChinese && (run.fontName == nil || run.fontName == "黑体" ||
+                        run.fontName?.applyingTransform(.fullwidthToHalfwidth, reverse: false)?.hasPrefix("MS ") == true)
+                        ? "PingFangSC-Regular" : run.fontName
+                    let baseFont = dialogueFont(fontName, size: fontSize)
+                    let widthScale = CGFloat(slotText?.width ?? run.width) / CGFloat(slotText?.height ?? run.height)
                     let color = dialogueColor(run.colorARGB)
                     if let reading = run.ruby, !reading.text.isEmpty {
                         let readingSize = reading.height.map { max(1, CGFloat($0) * viewport.scale) } ?? fontSize / 2
@@ -11285,6 +11385,29 @@ struct PlayerWindow: View {
     }
 
     private func show(_ next: PlayerState) {
+        if next.first, FirstLocalLaunch.isBundled {
+            let language: FirstLanguage = next.firstChinese ? .chinese : .japanese
+            if FirstLocalLaunch.isChecking {
+                if next.isWaitingForLoadConfirmation,
+                   let prompt = next.messageLayers.first(where: { $0.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface }) {
+                    writeDisplayConfigurationTrace("player_first_prompt lang=\(language.rawValue) length=\(prompt.text.count) digest=\(Data(prompt.text.utf8).sha256Hex)")
+                }
+                if !next.isSystemLoadFrame && next.titleButtons.isEmpty && next.status.phase == .waitingForEvent {
+                    let lines = next.messages.filter { !$0.isEmpty }.map { Data($0.utf8).sha256Hex }
+                    let choices = next.choiceText.sorted { $0.key < $1.key }.map { Data($0.value.utf8).sha256Hex }
+                    let signature = (lines+choices).joined(separator: ",")
+                    if !signature.isEmpty && (checkedText.count < 8 || !choices.isEmpty) &&
+                        checkedText.insert(signature).inserted {
+                        writeDisplayConfigurationTrace("player_first_visible lang=\(language.rawValue) lines=\(lines.joined(separator: ",")) choices=\(choices.joined(separator: ","))")
+                    }
+                }
+            } else if next.canStartFromTitle, !next.isSystemLoadFrame, lastFirstLanguage != language,
+                      let slots = currentReplay?.saveURL {
+                lastFirstLanguage = language
+                do { try FirstLocalLaunch.remember(language, slots: slots) }
+                catch { issue = "语言已切换，未能记住下次启动的语言。" }
+            }
+        }
         // Keep the complete settings frame visible while AppKit changes the
         // window. The intermediate snapshot has pending display transforms.
         // Publish the newly resolved layers only after the host acknowledges.
@@ -11633,7 +11756,7 @@ struct PlayerWindow: View {
             #endif
             let firstSlotCheck = FirstLocalLaunch.isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1" &&
                 (launch?.checkDialogueSaveWrite == true || launch?.openLoadMenu == true)
-            let accelerated = firstSlotCheck || FirstLocalLaunch.checkSettings || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
+            let accelerated = firstSlotCheck || FirstLocalLaunch.checkSettings || FirstLocalLaunch.fastPreview || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
                 launch?.checkExperimentalSaveAdoption == true || launch?.checkQuickSave == true ||
                 launch?.checkQuickLoadConfirmation != nil || launch?.checkStartupBackupResponse != nil ||
                 (launch?.checkTitleQuitResponse != nil && !FifthLocalLaunch.selfCheck && FifthRoute.selected == nil) || launch?.checkAutosaveRecoveryResponse != nil ||
@@ -11690,6 +11813,7 @@ struct PlayerWindow: View {
                 launchClicks = 0
                 observedOpacity = false
                 loggedLayerIssues.removeAll()
+                checkedText.removeAll()
                 choiceCursor = 0
                 session = opened
                 saveImportIssues = opened.saveImportIssues

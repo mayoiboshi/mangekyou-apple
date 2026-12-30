@@ -5,8 +5,23 @@ import MangekyouMedia
 /// Two independent local banks. Never pass the original save directory
 /// to the live game session or to the transaction recovery code.
 struct FifthSaveLibrary: Sendable {
+    enum Bank: Sendable { case local, imported, chinese }
+
     let game: URL
     let local: URL
+
+    func select(_ bank: Bank, chinese: URL?) throws -> URL {
+        switch bank {
+        case .local:
+            return try SafeDirectory(local).root
+        case .imported:
+            guard chinese == nil else { throw ResourceError.rejected("fifth_chinese_bank_invalid") }
+            return try selectCopy()
+        case .chinese:
+            guard let chinese else { throw ResourceError.rejected("fifth_chinese_bank_invalid") }
+            return try SafeDirectory(chinese).root
+        }
+    }
 
     var imported: URL {
         local.deletingLastPathComponent().appendingPathComponent("OriginalProgress", isDirectory: true)
