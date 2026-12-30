@@ -118,8 +118,12 @@ struct PlayerMovie: Sendable {
     }
 
     static func prepareAudio(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Self {
-        try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a",
-                    options: ["-map", "0:a:0", "-c:a", "alac"])
+        // Some standalone title-03 Vorbis streams start with nonzero
+        // timestamps. On remux the edit list then cuts 128 decoded samples
+        // from the tail. Count decoded samples without changing their rate.
+        let clock = ThirdDesktop.bundled ? ["-af", "asetpts=round(N/SR/TB)"] : []
+        return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a",
+                           options: ["-map", "0:a:0"] + clock + ["-c:a", "alac"])
     }
 
     static func savedDirectBufferBytes(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Int {

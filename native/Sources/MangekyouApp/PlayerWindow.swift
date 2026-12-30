@@ -1854,6 +1854,10 @@ private actor PlayerSession {
         let data = try Data(contentsOf: prepared.url)
         try Task.checkCancellation()
         audioConversions += 1
+        if ThirdDesktop.check != nil {
+            let event = "third_alac=\(source.rangeSHA256) encoded=\(data.sha256Hex)\n"
+            FileHandle.standardError.write(Data(event.utf8))
+        }
         // Long ALAC tracks still play, but must not displace most short clips.
         if data.count <= Self.maximumCachedAudioBytes {
             audioCache.insert(data, for: source, cost: data.count)
