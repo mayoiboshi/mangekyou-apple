@@ -53,7 +53,21 @@ struct PlayerMovie: Sendable {
         let audio = includeAudio ? ["-af", audioFilter, "-c:a", third ? "alac" : "aac"] : []
         let videoTiming = (third || preservesEndingTiming)
             ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
-        let output = ["-pix_fmt", "yuv420p"] + videoTiming + audio
+        // Theora carries trailing repeated pictures as zero-byte packets.
+        // Passthrough preserves all interior PTS but drops holds after the
+        // final coded frame. Pin only the two measured streams. tpad alone
+        // starts at the EOF timestamp and would count that gap twice.
+        let tail: [String]
+        if titleSound {
+            // 145 coded pictures, 48 repeated slots. Last slot is 192/24.
+            tail = ["-vf", "tpad=stop_mode=clone:stop=1,settb=1/24,setpts='if(lt(N,145),PTS,N+47)'"]
+        } else if third && embeddedRange == nil && resource.sourceSHA256 == ThirdDesktop.endingMovie {
+            // 2629 coded pictures, 95 repeats. Preserve slots 2721...2723.
+            tail = ["-vf", "tpad=stop_mode=clone:stop=3,settb=1/30,setpts='if(lt(N,2629),PTS,N+92)'"]
+        } else {
+            tail = []
+        }
+        let output = tail + ["-pix_fmt", "yuv420p"] + videoTiming + audio
         let filename = third ? "movie.mov" : "movie.mp4"
         let hardwareOptions = ["-c:v", "h264_videotoolbox"] + (third ? ["-b:v", "7M"] : [])
         let softwareOptions = ["-c:v", "libx264", "-preset", "veryfast"] + (third ? ["-crf", "15"] : [])
@@ -213,7 +227,9 @@ struct PlayerMovie: Sendable {
             } catch ResourceError.system(_, let code) where code == ENOENT {
                 throw ResourceError.rejected("player_media_output_missing")
             }
-            if ThirdDesktop.check == "live",
+            let sampledEnding = ThirdDesktop.check == "journey" && filename == "movie.mov" &&
+                source.rangeSHA256 == ThirdDesktop.endingMovie
+            if ThirdDesktop.check == "live" || sampledEnding,
                let folder = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_METRICS"],
                filename == "movie.mov" || filename == "sound.m4a" {
                 // The verifier creates this private, temporary directory

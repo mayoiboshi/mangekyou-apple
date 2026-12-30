@@ -7,6 +7,7 @@ import MangekyouMedia
 /// recipe are read directly from the immutable preparation profile.
 enum ThirdDesktop {
     static let title = "美少女万華鏡―神が造りたもうた少女たち―"
+    static let endingMovie = "9414d8ba1d587abba6661f5d3dbdc455c20cd9d8585739ebb8583236d5a54dbf"
     static let titleButton = "2fd8312ab60b139666aa35446036f4d61f6b4286ceba61c18d541ee5431af8da"
     static let menuEffects: Set<String> = [
         "aec28f026750b619ade2c5f40ab7566ee57e6c940e8abaa4a30d5cd61c8cd3ab",
