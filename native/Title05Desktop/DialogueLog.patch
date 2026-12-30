@@ -10,16 +10,16 @@
              }
 --- a/ScriptMachine+SystemTasks.swift
 +++ b/ScriptMachine+SystemTasks.swift
-@@ -264,4 +264,6 @@
-         let startup = try taskRepository.load("sysstartup.s")
-+        // The fifth desktop log appends 50 entries per request, up to the script limit of 200.
-+        let log = asciiLower(request.entryLabel) == "@@!log"
+@@ -294,4 +294,6 @@
+             ["@@!save", "@@!load", "@@!config", "@@!log"].contains(asciiLower(request.entryLabel))
++        // Preserve the first title's interactive budget when building the fifth desktop player.
++        let fifthLog = !usesFirstTitleWindow && asciiLower(request.entryLabel) == "@@!log"
          var task = try ScriptMachine(program: startup, allowExperimental: true, entryLabel: request.entryLabel,
--            maximumSteps: 15_000, maximumFrames: maximumFrames, repository: taskRepository,
-+            maximumSteps: log ? 262_144 : 15_000, maximumFrames: maximumFrames, repository: taskRepository,
+-            maximumSteps: interactive ? maximumSteps : 15_000, maximumFrames: maximumFrames, repository: taskRepository,
++            maximumSteps: interactive ? maximumSteps : (fifthLog ? 262_144 : 15_000), maximumFrames: maximumFrames, repository: taskRepository,
              configuration: storage.configuration, imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
-@@ -409,3 +411,3 @@
+@@ -442,3 +444,3 @@
          }
 -        try task.run(stepQuota: 15_000)
-+        try task.run(stepQuota: task.isLinkedLogTask ? 32_768 : 15_000)
++        try task.run(stepQuota: task.isLinkedLogTask && !usesFirstTitleWindow ? 32_768 : 15_000)
      }
