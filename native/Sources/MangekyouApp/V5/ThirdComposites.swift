@@ -6,7 +6,7 @@ import MangekyouMedia
 /// These draws retain the script's host priority as a unit. A capture
 /// and a visible frame go through the same compositor.
 struct ThirdDraw: Sendable {
-    enum Blend: Sendable { case normal, add, invert }
+    enum Blend: Sendable { case normal, add, invert, multiply }
     let image: CGImage
     let rect: CGRect
     let alpha: UInt8
@@ -15,6 +15,7 @@ struct ThirdDraw: Sendable {
 }
 
 final class ThirdComposites {
+    static let interlude = "1d3177c821779f885768697252a30904d3b366ea69607aa640a242a6d0e2377a"
     private static let characterFade = "8ce147d6ef32c02494e42338acde54015c16cdd672c25572e3484672bd9af6d0"
     private static let rotatingCut = "bef37b56b11bc7752f8954c4b9e72d8a60aeb58c1e04bf94ba5cff5e550bff5f"
     private static let cuts: Set<String> = [
@@ -49,7 +50,7 @@ final class ThirdComposites {
 
     static func supports(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
         let id = layer.resource.sourceSHA256
-        return cuts.contains(id) || flashes.contains(id) || crossfades.contains(id) ||
+        return id == interlude || cuts.contains(id) || flashes.contains(id) || crossfades.contains(id) ||
             [pulse, pulseSmall, pulseLarge].contains(id) || (id == basic && layer.selectedMember == 8)
     }
 
@@ -57,6 +58,7 @@ final class ThirdComposites {
         guard supports(layer), let elapsed = layer.motionElapsedTicks, layer.motionIsAdvancing else { return false }
         let digest = layer.resource.sourceSHA256
         if crossfades.contains(digest) { return true }
+        if digest == interlude { return elapsed < 4750 }
         if digest == pulse { return elapsed < 353 }
         if digest == pulseSmall || digest == pulseLarge { return elapsed < 1000 }
         if digest == characterFade || digest.hasPrefix("85cc78ab") { return elapsed < 21_000 }
@@ -108,6 +110,9 @@ final class ThirdComposites {
         }
         let visible = keys.filter { $0.type != 0 && !recipe.isEmptyFlashTexture($0, layer: layer) }
         guard !visible.isEmpty else { return [] }
+        if id == Self.interlude {
+            return try chapter(visible, at: tick, layer: layer, recipe: recipe, host: canvas, raster: raster)
+        }
         if fade {
             guard visible.count == 1, let key = visible.first,
                   key.type == 9 && key.texture_numbers == [0, 1],
@@ -166,6 +171,68 @@ final class ThirdComposites {
             layers.append(.init(image: image, rect: rect, alpha: alpha))
         }
         return layers
+    }
+
+    /// The parent uses action 0. Unlike the series' other interlude the
+    /// logo here is a single literal texture. The film is a nested pair
+    /// of 640 × 1000 tiles moving vertically along a 1000 ms loop.
+    private func chapter(_ keys: [ScriptImageRecipe.MotionKey], at tick: Int32,
+                         layer: ScriptMachine.StaticImageLayer, recipe: ScriptImageRecipe,
+                         host: CGAffineTransform, raster: (ScriptLocation) throws -> CGImage) throws -> [ThirdDraw] {
+        guard layer.selectedMember == 0, layer.resource.byteLength == 2_355_196 else {
+            throw ResourceError.rejected("third_chapter_profile")
+        }
+        var result: [ThirdDraw] = []
+        for key in keys.sorted(by: { ($0.transform_fields?["0xa8"] ?? 0) < ($1.transform_fields?["0xa8"] ?? 0) }) {
+            guard key.type == 4, let slot = key.texture_numbers?.first,
+                  let alpha = recipe.composedOpacity(texture: key, states: []),
+                  let modes = recipe.composedRasterModes(texture: key, states: []) else {
+                throw ResourceError.rejected("third_chapter_key_\(key.offset)")
+            }
+            if alpha == 0 { continue }
+            switch slot {
+            case 0, 1:
+                guard modes.blend == 1, let source = layer.boundTextureLocations[slot]
+                    ?? recipe.embeddedTexture(layer.resource, slot: slot)?.location else {
+                    throw ResourceError.rejected("third_chapter_texture")
+                }
+                let image = try raster(source)
+                let rect: CGRect
+                if slot == 0 && tick < 500 {
+                    let remaining = pow(1 - Double(tick) / 500, 2.4)
+                    let scale = 1 + 0.1 * remaining
+                    let w = CGFloat(image.width) * scale, h = CGFloat(image.height) * scale
+                    rect = CGRect(x: 640-w/2, y: 360-50*remaining-h/2, width: w, height: h).applying(host)
+                } else {
+                    guard let r = recipe.fullTextureRectangle(key, size: CGSize(width: image.width, height: image.height),
+                                                               host: host) else {
+                        throw ResourceError.rejected("third_chapter_geometry")
+                    }
+                    rect = r
+                }
+                result.append(ThirdDraw(image: image, rect: rect, alpha: alpha))
+            case 2:
+                guard key.offset == 6026, modes.blend == 5,
+                      let film = try recipe.memberLocation(layer.resource, named: "film.png") else {
+                    throw ResourceError.rejected("third_chapter_film")
+                }
+                let strip = try raster(film)
+                guard strip.width == 640, strip.height == 1000 else { throw ResourceError.rejected("third_chapter_film_size") }
+                // Parent keys 6026 and 6466 map 0...3750 to 0...3000 ms.
+                // Child keys 231 and 393 translate 0...-2200 per cycle.
+                let phase = (CGFloat(tick) * 3000 / 3750).truncatingRemainder(dividingBy: 1000)
+                let parent = host.translatedBy(x: 640, y: 360).scaledBy(x: 2.1, y: 2)
+                for y in [CGFloat(0), 2200] {
+                    let local = CGRect(x: -672, y: y-360-2.2*phase, width: 1344, height: 2200)
+                    let rect = local.applying(parent)
+                    if rect.intersects(CGRect(x: 0, y: 0, width: 1280, height: 720)) {
+                        result.append(ThirdDraw(image: strip, rect: rect, alpha: alpha, blend: .multiply))
+                    }
+                }
+            default: throw ResourceError.rejected("third_chapter_unknown_slot")
+            }
+        }
+        return result
     }
 
     // Same straight-BGRA transfer as the fifth-title compositor.

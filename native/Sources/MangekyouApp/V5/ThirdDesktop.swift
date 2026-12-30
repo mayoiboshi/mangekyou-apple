@@ -27,6 +27,21 @@ enum ThirdDesktop {
     static let executable = "美少女万華鏡３.exe"
     static let bundled = Bundle.main.object(forInfoDictionaryKey: "MangekyouThirdPlayer") as? Bool == true
     static let check = bundled ? ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_CHECK"] : nil
+    static let timedJourney = check == "journey" && ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_CLOCK"] == "live"
+    @MainActor private static var presented = 0
+    @MainActor private static var logged = 0
+    @MainActor private static var lastStep: Int?
+
+    /// Long normal-clock runs produce many frames for a single line.
+    /// Count every presentation, keeping new stops and every issue in the log.
+    @MainActor static func shouldLog(step: Int, issue: Bool) -> Bool {
+        guard timedJourney else { return true }
+        presented += 1
+        if !issue && lastStep == step { return false }
+        lastStep = step
+        logged += 1
+        return true
+    }
     static let journeyLimit: Int = {
         guard check == "journey", let input = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_LINES"],
               let limit = Int(input), (1...16000).contains(limit) else { return 0 }
@@ -90,7 +105,7 @@ enum ThirdDesktop {
         switch check {
         case nil: break
         case "quit": args.append("--check-title-quit=yes")
-        case "story", "save", "walk", "live", "shelf", "reveal", "controls": args.append("--advance-to-dialogue")
+        case "story", "save", "walk", "live", "shelf", "reveal", "controls", "history": args.append("--advance-to-dialogue")
         case "journey":
             guard journeyLimit > 0, !journeyChoices.isEmpty else {
                 throw ResourceError.rejected("third_journey_parameters")
@@ -160,6 +175,9 @@ enum ThirdDesktop {
 extension ThirdDesktop {
     @MainActor
     static func finishJourney(count: Int, choices: Int, returned: Bool) {
+        if timedJourney {
+            FileHandle.standardError.write(Data("third_clock=live presented=\(presented) logged=\(logged)\n".utf8))
+        }
         let shown = NSApp.windows.contains { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }
         let line = "third_journey=\(count) choices=\(choices) returned=\(returned) visible=\(shown)\n"
         FileHandle.standardError.write(Data(line.utf8))

@@ -150,7 +150,7 @@ extension ThirdDesktop {
     /// The matched V5 portrait has an embedded RGBA PNG. Preserve its
     /// transparent RGB until all of the scripted operations have run.
     static func filteredPNG(_ payload: Data, descriptor: String) throws -> CGImage {
-        let width, height: Int
+        var width, height: Int
         var pixels: Data
         if payload.starts(with: Data("DPNG".utf8)) {
             let source = try DPNGDescriptor.parse(payload)
@@ -202,7 +202,32 @@ extension ThirdDesktop {
         let ops = descriptor.split(separator: "\\", omittingEmptySubsequences: false)
         guard (1...8).contains(ops.count) else { throw ResourceError.rejected("third_filter_count") }
         for op in ops {
-            if op == "chroma,-100" {
+            if op == "canvas,10,10,10,0" || op == "canvas,20,20,20,0" {
+                // The character filters expand both sides and the top
+                // before blurring. The sprite's bottom-center anchor stays
+                // fixed. Preserve straight RGBA, including transparent RGB.
+                let border = op == "canvas,10,10,10,0" ? 10 : 20
+                let w = width + 2 * border, h = height + border
+                guard w <= 4096, h <= 4096, h <= 4_194_304 / w else {
+                    throw ResourceError.rejected("third_portrait_canvas_dimensions")
+                }
+                var padded = Data(count: w * h * 4)
+                pixels.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                    padded.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                        for y in 0..<height {
+                            let from = y * width * 4, to = ((y+border) * w + border) * 4
+                            let row = UnsafeRawBufferPointer(rebasing: src[from..<(from + width*4)])
+                            UnsafeMutableRawBufferPointer(rebasing: dst[to..<(to + width*4)]).copyMemory(from: row)
+                        }
+                    }
+                }
+                if ThirdDesktop.check != nil {
+                    FileHandle.standardError.write(Data("third_canvas_pad=\(border) before=\(width)x\(height) after=\(w)x\(h)\n".utf8))
+                }
+                pixels = padded
+                width = w
+                height = h
+            } else if op == "chroma,-100" {
                 pixels = try ChromaFilterCandidate.desaturate(pixels, width: width, height: height)
             } else if let blur = BlurFilterCandidate.parameters(String(op)) {
                 pixels = try BlurFilterCandidate.apply(pixels, width: width, height: height,
