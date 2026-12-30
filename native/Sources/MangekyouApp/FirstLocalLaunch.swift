@@ -30,7 +30,7 @@ struct FirstLocalLaunch: Decodable {
             throw ResourceError.rejected("first_mount_changed")
         }
         let data = base.appendingPathComponent("repos/Mangekyou/private/title-01")
-        let replay = try SafeDirectory(base.appendingPathComponent("scratch/gui01/profile"))
+        let replay = try SafeDirectory(base.appendingPathComponent("state/title01/desktop/profile"))
         for name in ["combined-catalog.json", "image-recipe.json", "summary.json"] {
             guard try replay.read(name, limit:32*1024*1024).sha256Hex == profile.manifest[name] else {
                 throw ResourceError.rejected("first_replay_profile_changed")

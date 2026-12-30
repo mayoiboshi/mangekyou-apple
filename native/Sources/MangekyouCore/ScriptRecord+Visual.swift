@@ -436,7 +436,13 @@ extension ScriptRecord {
             // Dispatch 0x6b5226 maps the stream state to stopped,
             // finite playback, or indefinite playback in ResultInt[0].
             let channel = candidate.soundChannels[stream]
-            let status: Int32 = channel?.playing == true ? (channel?.loopRequest == -1 ? 2 : 1) : 0
+            // Only the first music room implements its Pause button by
+            // fading this player to zero. Keep its logical cursor available
+            // for ?sk while reporting the paused state to the transport.
+            let paused = location.sourceSHA256 == ScriptMachine.firstMusicPage &&
+                [102, 191, 247].contains(location.lineNumber) && channel?.volume == 0 &&
+                ScriptMachine.streamSaveChannelIndex(stream) == 0
+            let status: Int32 = channel?.playing == true && !paused ? (channel?.loopRequest == -1 ? 2 : 1) : 0
             candidate.clearResultBindings()
             try candidate.resultInteger(status)
             action = "sound_play_status_query_candidate"

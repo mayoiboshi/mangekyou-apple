@@ -3,6 +3,17 @@ import MangekyouCore
 import MangekyouMedia
 
 enum FirstTitleSurface: String {
+    case albumBack = "29825a0d18818182ad5987e6eeb29409afd806aa7f6cdd3e61c7c3d62009d861"
+    case albumThumb = "c167f36cfd7b316883c36507124b3d4139a176654c071592211a01db890f7e9c"
+    case albumView = "df47a864001f78ff80fb1e1d95a459e2205d3eca0b150a87cb12554d3af5cc66"
+    case albumCounter = "9ef439c55412a293de3c3651dec55077eafa6eebc6b268c6701d898aaa707800"
+    case memoryThumb = "49d93d3cb652ec0add476f4fa7bb04bffa93f58d6b8f326961cc5ddc55476b0b"
+    case soundBack = "356b5c8db6841e8945f1933575f9b73b23879fa29d7e6c05322370b8b46f59ac"
+    case soundTrack = "19f1e7e2d30b6ec988a7c00010f14a23f161a18f2100be4d1eab63ebdb08eefb"
+    case soundPlay = "eacd535ed2516538f24d7e040f873e5bf6c31fb76b65f0e6d1aa8b16711de6e8"
+    case logLine = "67d8c695ea0de7c2dda56b9cd0951158900ea09bbe3eb6e4ac9df09fa25cdfd0"
+    case logBack = "ebc7b94267bd56f2fff8d5a214aa2fd024b8066c6bd02f29cfffc9fb401bd851"
+    case logVoice = "96808f0906efa6ab513e452a5822bbbdf4cb38e79d29f19bb6ec4bad610b3f83"
     case settingButtonLarge = "22b15e24b4d0d3cf55644d5cd0d7f210338c4313569f3cbb54d3d83f8a2f8833"
     case settingButtonMedium = "bf8547f50008e98044460579a4441f2e964dd358ae5dc6c59fefcad1763e11e3"
     case titleButton = "30599b278280cbbd4e04133cdd2ec241b3ed8996051abad0fd922b1112bdbcae"

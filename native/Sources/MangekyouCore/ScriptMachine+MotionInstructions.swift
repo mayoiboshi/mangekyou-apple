@@ -327,11 +327,15 @@ extension ScriptMachine {
             // 0x6b51aa tests for exactly one, and 0x573648
             // translates that flag to the indefinite loop count.
             step.storage.soundChannels[stream]?.loopRequest = loop == 1 ? -1 : 0
-            soundPlaybackPreservesPosition = false
+            let returningToMusic = record.location.sourceSHA256 == Self.firstMusicPage &&
+                record.location.lineNumber == 108 && Self.streamSaveChannelIndex(stream) == 0 &&
+                step.storage.soundChannels[stream]?.playing == true &&
+                step.storage.soundChannels[stream]?.playbackStartStep != nil
+            soundPlaybackPreservesPosition = returningToMusic
             let appliedType = step.storage.soundChannels[stream]?.volumeType ?? 0
             step.storage.soundChannels[stream]?.appliedVolumeType = appliedType
             step.storage.soundChannels[stream]?.playing = true
-            step.storage.soundChannels[stream]?.playbackStartStep = executedSteps + 1
+            if !returningToMusic { step.storage.soundChannels[stream]?.playbackStartStep = executedSteps + 1 }
             step.storage.soundChannels[stream]?.naturalCompletionStep = nil
             step.storage.soundChannels[stream]?.volumeControlToken = nil
             step.storage.soundChannels[stream]?.panControlToken = nil

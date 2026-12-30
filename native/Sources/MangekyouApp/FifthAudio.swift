@@ -27,12 +27,23 @@ struct FifthMenuSound {
         if task.usesFirstTitleWindow {
             // The first title’s system scripts request their own short, single-shot
             // effects. Keep the task channel separate from story playback.
-            guard let entry = entry?.lowercased(), ["@@!load", "@@!save", "@@!config"].contains(entry),
-                  stream != nil || ScriptMachine.directSoundChannelIndex(channel) != nil,
+            guard let entry = entry?.lowercased(),
                   task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
-                  source.sourceSHA256 == source.rangeSHA256,
-                  Self.firstEffects[source.sourceFile] == source.sourceSHA256 else { return nil }
-            isVoice = false
+                  source.sourceSHA256 == source.rangeSHA256 else { return nil }
+            if entry == "@@!config", stream == 14,
+               task.playbackStatus.currentLocation?.sourceSHA256 == ScriptMachine.firstConfigurationPage,
+               source.sourceSHA256 == "4442ed46fc425db55ec727322b1db28b95cb011e0c48f94d719428fa6cd94366" {
+                isVoice = false
+            } else if entry == "@@!log", task.isLinkedLogTask, stream == 14,
+               task.playbackStatus.currentLocation?.sourceSHA256 == ScriptMachine.firstLogScript,
+               source.sourceFile.hasPrefix("data1.pack/voice/"), source.sourceFile.hasSuffix(".ogg") {
+                isVoice = true
+            } else {
+                guard ["@@!load", "@@!save", "@@!config", "@@!reset", "@@!log", "@@!quit"].contains(entry),
+                      stream != nil || ScriptMachine.directSoundChannelIndex(channel) != nil,
+                      Self.firstEffects[source.sourceFile] == source.sourceSHA256 else { return nil }
+                isVoice = false
+            }
         } else {
             guard let index = stream else { return nil }
             switch entry?.lowercased() {

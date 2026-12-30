@@ -38,6 +38,10 @@ extension ScriptMachine {
     }
 
     public mutating func restoreFourthTitleConfiguration(from directory: SafeDirectory) throws -> String? {
+        try restoreDesktopConfiguration(from: directory)
+    }
+
+    package mutating func restoreDesktopConfiguration(from directory: SafeDirectory) throws -> String? {
         guard let bytes = try directory.readIfPresent("Configuration.json", limit: 64 * 1024) else { return nil }
         try applyResearchConfigurationOverlay(bytes)
         return bytes.sha256Hex
@@ -45,6 +49,11 @@ extension ScriptMachine {
 
     public mutating func finishFourthTitleConfiguration(_ task: ScriptMachine, in directory: SafeDirectory,
                                                         expectedSHA256: String?) throws -> String {
+        try finishDesktopConfiguration(task, in: directory, expectedSHA256: expectedSHA256)
+    }
+
+    package mutating func finishDesktopConfiguration(_ task: ScriptMachine, in directory: SafeDirectory,
+                                                     expectedSHA256: String?) throws -> String {
         guard systemTaskEntryLabel.map(asciiLower) == "@@!config" else {
             throw ResourceError.rejected("configuration_system_task_required")
         }

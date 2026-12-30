@@ -4,6 +4,10 @@ extension ScriptMachine {
     mutating func loadScopedValue(_ step: inout ScriptStep, command: String) throws {
         let loadScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "l", isLinkedLogTask, usesFirstTitleWindow, record.location.sourceSHA256 == Self.firstLogLayout,
+           record.location.lineNumber == 80 {
+            return try loadBarResources(&step, firstLog: true)
+        }
         if command == "l", loadScope.count == 1, let handle = loadScope.first,
            step.storage.bars[handle] != nil, usesFirstTitleWindow,
            record.location.sourceSHA256 == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487",

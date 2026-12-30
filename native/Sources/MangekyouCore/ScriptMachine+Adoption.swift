@@ -557,10 +557,9 @@ extension ScriptMachine {
             restored.storage.systemKeyEnabled = storage.systemKeyEnabled
             restored.storage.systemKeyBindings = storage.systemKeyBindings
         } else if restored.storage.systemKeyBindings.isEmpty,
-                  (try? restored.storage.read("Avg_InitFlag").integer) == 1,
                   let destination = try? staged.program.label("@@!Avg_OnKeySet"),
-                  ["data7.pack/avg/avgsystem_custom.s", "data8.pack/avg/avgsystem_custom.s"].contains(
-                    asciiLower(staged.program.document.records[destination].location.sourceFile)) {
+                  staged.program.document.records.indices.contains(destination),
+                  restored.canRestoreStoryKeys(at: staged.program.document.records[destination].location) {
             // The disk candidate lacks the transient input table. Use the same
             // registration routine as Avg_Create, with the staged settings.
             let inputs = try runRestoredSubroutine(at: destination, label: "@@!Avg_OnKeySet", staged: staged,
@@ -572,6 +571,24 @@ extension ScriptMachine {
         }
         self = restored
         return audio
+    }
+
+    private func canRestoreStoryKeys(at location: ScriptLocation) -> Bool {
+        let file = asciiLower(location.sourceFile)
+        if usesFirstTitleWindow {
+            // Title 01 Avg_Create checks vexs (declaration), then creates a
+            // zero-initialized integer. The key table itself isn't serialized.
+            guard storage.global[Data("avg_initflag".utf8)]?.first.integer != nil else { return false }
+            switch file {
+            case "data7.pack/library/avg/avgsystem_custom.s":
+                return location.sourceSHA256 == "461525d07e5911c522442a667a1c70c944c337bd48fce61b2c4963ecdf836c6e"
+            case "data8.pack/library/avg/avgsystem_custom.s":
+                return location.sourceSHA256 == "857c2123cba15b7eb77193129e9d01976df96f16ae238be089fd8796676c3e46"
+            default: return false
+            }
+        }
+        return (try? storage.read("Avg_InitFlag").integer) == 1 &&
+            ["data7.pack/avg/avgsystem_custom.s", "data8.pack/avg/avgsystem_custom.s"].contains(file)
     }
 
     struct SavedExecutionCandidate: Sendable {

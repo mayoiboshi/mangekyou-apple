@@ -219,7 +219,7 @@ extension ScriptMachine {
     public func canDispatchDialogueLogShortcut(keyCode: Int32) -> Bool {
         guard phase == .waitingForEvent, stopCallbackFrameDepth == nil,
               isResearchMessageTextWait || isResearchMessageAutoWait,
-              !isDialogueWindowHidden, storage.systemKeyEnabled == true,
+              !isDialogueWindowHidden, storage.systemKeyEnabled == true || acceptsFirstDialogueInput,
               let binding = storage.systemKeyBindings[keyCode], asciiLower(binding.name) == "log",
               binding.target.map(asciiLower) == "@@!log" else { return false }
         // The native action classifier returns 6 for log and checks lock bit 0x10 at 0x6c08b7.
@@ -402,6 +402,7 @@ extension ScriptMachine {
                 return
             }
         }
+        advanceFirstDialogueWait(elapsed: elapsedTicks, clicked: click)
         if let request = timedStopRequest {
             // The original stop update publishes +0x50 before invoking its callback.
             storage.resultStopInt = request.duration

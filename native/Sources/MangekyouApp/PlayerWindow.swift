@@ -129,6 +129,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
     let onWheel: ((Int32) -> Void)?
     let onDrag: ((Int32) -> Void)?
     let onSecondaryClick: (() -> Void)?
+    let onDialogueTab: (() -> Void)?
     let stopFastForwardTarget: CGRect?
     let onStopFastForward: (() -> Void)?
 
@@ -139,6 +140,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         view.onWheel = onWheel
         view.onDrag = onDrag
         view.onSecondaryClick = onSecondaryClick
+        view.onDialogueTab = onDialogueTab
         view.stopFastForwardTarget = stopFastForwardTarget
         view.onStopFastForward = onStopFastForward
     }
@@ -150,6 +152,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         var onWheel: ((Int32) -> Void)?
         var onDrag: ((Int32) -> Void)?
         var onSecondaryClick: (() -> Void)?
+        var onDialogueTab: (() -> Void)?
         var stopFastForwardTarget: CGRect?
         var onStopFastForward: (() -> Void)?
         var dragTarget: DragTarget?
@@ -163,7 +166,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
             super.viewDidMoveToWindow()
             detach()
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseUp]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseUp, .keyDown]) { [weak self] event in
                 let handled = MainActor.assumeIsolated { self?.handle(event) ?? false }
                 return handled ? nil : event
             }
@@ -182,6 +185,16 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
             guard let window, event.window === window else {
                 if event.type == .leftMouseUp { dragging = false; lastDragY = nil }
                 return false
+            }
+            // AppKit can route Tab to focus traversal after a saved scene
+            // replaces the view. Bind only plain Tab in this game's window
+            // while the story/log shortcut is active. Leave sheets alone.
+            if event.type == .keyDown {
+                guard let onDialogueTab, event.charactersIgnoringModifiers == "\t",
+                      event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+                      window.attachedSheet == nil, !(window.firstResponder is NSTextView) else { return false }
+                if !event.isARepeat { onDialogueTab() }
+                return true
             }
             let position = convert(event.locationInWindow, from: nil)
             let viewport = PlayerViewport(bounds.size)
@@ -293,6 +306,9 @@ private struct PlayerLayer: Sendable, Identifiable {
     var firstPetals: FirstTitlePetals?
     var firstCrossfade: (other: CGImage, transfer: UInt8)?
     var firstTimed = false
+    var firstThumbnail: (rest: CGImage, hover: CGImage, frameOffset: CGPoint, artOffset: CGPoint)?
+    var firstCaption: CGImage?
+    var firstHitSize: CGSize?
     var titleHoverMark: CGImage?
     var firstSelection = false
     var firstTitleHit = false
@@ -301,6 +317,7 @@ private struct PlayerLayer: Sendable, Identifiable {
     var choiceTransition: FifthChoiceMotion? = nil
 
     var bounds: CGRect {
+        if let firstHitSize { return CGRect(origin: CGPoint(x: Int(x), y: Int(y)), size: firstHitSize) }
         if let draws = fifthDraws { return draws.reduce(CGRect.null) { $0.union($1.rect) } }
         if let textures = dialogueFrameTextures { return textures.first?.bounds ?? .zero }
         return bounds(for: image)
@@ -352,6 +369,10 @@ private struct PlayerState: Sendable {
     let presentationStamp: UInt64 = FifthRoute.selected == nil && !FirstLocalLaunch.isChecking
         ? 0 : DispatchTime.now().uptimeNanoseconds
     let first: Bool
+    let firstMenuKeys: ScriptMachine.FirstMenuKeys?
+    let firstAlbumViewer: Bool
+    let canHideFirstWindow: Bool
+    let canOpenFirstConfig: Bool
     let sceneAudio: FirstSceneAudio?
     let fifth: Bool
     let fifthFont: String?
@@ -386,6 +407,7 @@ private struct PlayerState: Sendable {
     let isWaitingForStartupBackupConfirmation: Bool
     let isWaitingForTitleQuitConfirmation: Bool
     let isWaitingForTitleResetConfirmation: Bool
+    let isWaitingForFirstDefaultsConfirmation: Bool
     let titleQuitCompleted: Bool
     let titleQuitCleanupIssue: String?
     let displayConfigurationHostRequest: DisplayConfigurationHostRequest?
@@ -401,6 +423,18 @@ private struct PlayerState: Sendable {
     let saveWriteWarning: String?
     var systemTaskMenuButtons: Set<UInt64> { loadMenuButtons.union(saveMenuButtons).union(dialogueLogButtons) }
     var acceptsLoadEscape: Bool { isWaitingForLoadConfirmation || isDialogueLogFrame || !systemTaskMenuButtons.isEmpty }
+    var firstMenuCancel: PlayerSession.Input? {
+        guard first, status.phase == .waitingForEvent else { return nil }
+        if isWaitingForLoadConfirmation { return .loadConfirmation(false) }
+        if acceptsLoadEscape { return .loadMenuEscape }
+        if firstAlbumViewer { return .albumViewerKey(0x1001b) }
+        guard let page = status.currentLocation?.sourceSHA256 else { return nil }
+        if isSystemLoadFrame {
+            return page == ScriptMachine.firstConfigurationPage ? .firstMenuEscape : nil
+        }
+        return [ScriptMachine.firstAlbumPage, ScriptMachine.firstReplayPage,
+                ScriptMachine.firstMusicPage].contains(page) ? .firstMenuEscape : nil
+    }
     func interactiveTrack(_ bar: ScriptMachine.SoundmodeBarControl) -> CGRect {
         if fifth, bar.knob != nil, let track = layers.first(where: { $0.id == bar.handle }) {
             return track.bounds
@@ -410,9 +444,10 @@ private struct PlayerState: Sendable {
     var fifthTitleMenu: Bool {
         fifth && !titleButtons.isEmpty && status.currentLocation?.sourceSHA256 == FifthTitleScene.script
     }
-    var fifthMusicRoom: Bool {
-        fifth && status.phase == .waitingForEvent &&
-            status.currentLocation?.sourceSHA256 == FifthTitleScene.music && !soundmodeBarControls.isEmpty
+    var musicRoom: Bool {
+        status.phase == .waitingForEvent && !soundmodeBarControls.isEmpty &&
+            ((fifth && status.currentLocation?.sourceSHA256 == FifthTitleScene.music) ||
+             (first && status.currentLocation?.sourceSHA256 == ScriptMachine.firstMusicPage))
     }
     var fifthAlbumViewer: Bool {
         fifth && status.currentLocation?.sourceSHA256 ==
@@ -484,6 +519,49 @@ private struct PlayerState: Sendable {
     let soundSeekSeconds: [UInt64: Double]
     let audioCacheHits: Int
     let audioConversions: Int
+}
+
+private extension PlayerState {
+    // Use the same handle, hit test and dispatch path as a mouse click. A
+    // stale key selection cannot activate a hidden or locked control.
+    func firstKeyAction(_ handle: UInt64) -> PlayerSession.Input? {
+        guard firstMenuKeys?.order[handle] != nil,
+              let layer = layers.last(where: { $0.id == handle }), !layer.isUpperDialogueMenu else { return nil }
+        let pt = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
+        guard CGRect(x: 0, y: 0, width: 1280, height: 720).contains(pt), layer.containsInteractivePoint(pt)
+        else { return nil }
+        let x = Int32(pt.x.rounded()), y = Int32(pt.y.rounded())
+        if isWaitingForLoadConfirmation { return loadConfirmationButtons[handle].map(PlayerSession.Input.loadConfirmation) }
+        if let index = choiceButtons[handle] { return .choice(index) }
+        if let index = titleButtons[handle] { return .canvasClick(x: x, y: y, titleButton: index) }
+        if systemTaskMenuButtons.contains(handle) { return .loadMenuButton(handle, x: x, y: y) }
+        if handle == windowSaveButton { return windowTaskInput(.save,handle:handle) }
+        if handle == windowLoadButton { return windowTaskInput(.load,handle:handle) }
+        guard let button = stopCallbackButtons[handle] else { return nil }
+        return .scriptButtonClick(x: x, y: y, array: button.array, index: button.index)
+    }
+
+    func firstKeyTarget(_ key: Int32, from current: UInt64?) -> UInt64? {
+        guard let keys = firstMenuKeys, let step = keys.movement[key] else { return nil }
+        let targets = keys.order.filter { firstKeyAction($0.key) != nil }
+            .sorted { ($0.value, $0.key) < ($1.value, $1.key) }
+        guard let current, let i = targets.firstIndex(where: { $0.key == current }) else {
+            return step > 0 ? targets.first?.key : targets.last?.key
+        }
+        // SelectTab100 moves between rows. Keep the column when possible,
+        // including when the next row contains locked gallery thumbnails.
+        if abs(step) == 100 {
+            let row = targets[i].value / 100
+            let rows = Set(targets.map { $0.value / 100 }).sorted()
+            if rows.count > 1, let r = rows.firstIndex(of: row) {
+                let target = rows[(r + rows.count + step.signum()) % rows.count]
+                let col = targets[i].value % 100
+                return targets.filter { $0.value / 100 == target }
+                    .min { abs($0.value % 100 - col) < abs($1.value % 100 - col) }?.key
+            }
+        }
+        return targets[(i + targets.count + step.signum()) % targets.count].key
+    }
 }
 
 private func writeDisplayConfigurationTrace(_ message: String) {
@@ -666,6 +744,7 @@ private actor PlayerSession {
         case submitText(String, Bool)
         case albumViewerKey(Int32)
         case musicRefresh(x: Int32, y: Int32)
+        case albumPointer(x: Int32, y: Int32)
         case click
         case timerTick
         case dialogueClock(Int32)
@@ -675,11 +754,13 @@ private actor PlayerSession {
         case loadMenuButton(UInt64, x: Int32, y: Int32)
         case loadConfirmation(Bool)
         case loadMenuEscape
+        case firstMenuEscape
         case navigateDialogueLog(ScriptMachine.DialogueLogNavigation)
         case scrollDialogueLog(Int32)
         case dragDialogueLogScrollbar(Int32)
         case choice(Int32)
         case windowViewButton(UInt64)
+        case toggleFirstWindow
         case restoreDialogueWindow
         case openDialogueLog(playback: UUID, steps: Int)
         case windowTask(WindowTask, handle: UInt64, playback: UUID, steps: Int, phase: ScriptMachinePhase)
@@ -689,6 +770,8 @@ private actor PlayerSession {
     }
     private var machine: ScriptMachine
     private var titleCheckpoint: ScriptMachine?
+    private var firstStartup: ScriptMachine?
+    private var pendingFirstInputCheck = false
     private var lastSafeMacExceptionBackupMachine: ScriptMachine?
     private var lastSafeMacExceptionBackupSample: (identity: UUID, steps: Int, sample: PrimarySaveSample)?
     private var tracedComposedSaveThumbnail = false
@@ -802,6 +885,7 @@ private actor PlayerSession {
     private var sceneVideos: [ScriptLocation: SceneVideo] = [:]
     private var sceneVideoOrder: [ScriptLocation] = []
     private var firstSceneAudio: FirstSceneAudio?
+    private var firstTrackCaptions: [UInt64: (text: String, image: CGImage)] = [:]
     private var activeSceneVideos: [UInt64: ScriptLocation] = [:]
     private var sceneVideoCycles: [UInt64: Int64] = [:]
     private var sceneVideoFailures: [ScriptLocation: String] = [:]
@@ -1070,11 +1154,16 @@ private actor PlayerSession {
             },
             saveTextureJPEGEncoder: ResourceImage.jpegRepresentation,
             retainFullTrace: false)
-        if fifth == nil && !firstTitle {
+        if fifth == nil && (!firstTitle || saveURL != nil) {
             do {
-                let directory = try Self.openConfigurationDirectory(saveDirectory: saveDirectory,
-                    readOnlyRoots: [assets.root, replayDirectory, gameDirectory])
-                configurationDigest = try machine.restoreFourthTitleConfiguration(from: directory)
+                let directory: SafeDirectory
+                if firstTitle, let saveDirectory {
+                    directory = try saveDirectory.ensureSubdirectory("FirstTitleConfiguration")
+                } else {
+                    directory = try Self.openConfigurationDirectory(saveDirectory: saveDirectory,
+                        readOnlyRoots: [assets.root, replayDirectory, gameDirectory])
+                }
+                configurationDigest = try machine.restoreDesktopConfiguration(from: directory)
                 configurationDirectory = directory
                 configurationRestoreIssue = nil
             } catch {
@@ -1228,6 +1317,7 @@ private actor PlayerSession {
         } else {
             saveImportIssues = []
         }
+        if firstTitle { firstStartup = machine }
     }
 
     private static func legacyReceiptEntries(_ log: Data, decoder: JSONDecoder) throws -> [ScriptModuleReference] {
@@ -1286,11 +1376,15 @@ private actor PlayerSession {
             }
             startupBackupAnswer = accept
             FileHandle.standardError.write(Data("player_startup_backup_answer=\(accept ? "yes" : "no")\n".utf8))
-        case .loadMenuButton, .loadMenuEscape, .loadConfirmation, .navigateDialogueLog, .scrollDialogueLog, .dragDialogueLogScrollbar:
+        case .firstMenuEscape where systemLoadTask == nil:
+            try machine.dispatchFirstMenuEscape()
+        case .loadMenuButton, .loadMenuEscape, .firstMenuEscape, .loadConfirmation, .navigateDialogueLog, .scrollDialogueLog, .dragDialogueLogScrollbar:
             guard var task = systemLoadTask else {
                 throw ResourceError.rejected("system_load_task_required")
             }
-            if case .loadMenuButton(let handle, let x, let y) = input {
+            if case .firstMenuEscape = input {
+                try task.dispatchFirstMenuEscape()
+            } else if case .loadMenuButton(let handle, let x, let y) = input {
                 try task.dispatchSystemTaskMenuButton(handle, x: x, y: y)
             } else if case .navigateDialogueLog(let navigation) = input {
                 try task.dispatchDialogueLogNavigation(navigation)
@@ -1317,6 +1411,7 @@ private actor PlayerSession {
                     try PlayerMovie.savedDirectBufferBytes($0, assets: assets, ffmpeg: decoder)
                 }
                 try await adoptPlayback(restored, audio: audio, capturedDisplay: task.savedCapturedDisplay)
+                pendingFirstInputCheck = firstTitle && FirstLocalLaunch.isChecking
                 let emptyImages = task.verifiedEmptyImageResourceCounts
                 FileHandle.standardError.write(Data("player_experimental_save_adopted=1 staged_streams=\(audio.stagedStreams) scheduled_streams=\(audio.scheduledStreams) scheduled_direct=\(audio.scheduledDirectSounds) audio_gaps=\(audio.gaps.count) dialogue_history_count=\(restored.recentDialogueHistory.count) verified_empty_image_resources=\(emptyImages.total) active_empty_image_resources=\(emptyImages.active)\n".utf8))
                 break
@@ -1347,6 +1442,12 @@ private actor PlayerSession {
                 try machine.dispatchStopCallback(pointer: fifthTitle == nil ? (1100, 360) : (640, 604), buttonIndex: 0)
             }
         case .chooseFont(let name):
+            if firstTitle, var task = systemLoadTask {
+                try task.chooseFirstDialogueFont(name)
+                systemLoadTask = task
+                guard let frame = systemLoadFrame() else { throw ResourceError.rejected("first_font_preview") }
+                return frame
+            }
             #if TITLE05_DESKTOP
             guard fifthTitle != nil, var task = systemLoadTask else {
                 throw ResourceError.rejected("fifth_font_menu_not_active")
@@ -1358,12 +1459,24 @@ private actor PlayerSession {
             #else
             throw ResourceError.rejected("fifth_native_font_dialog_unavailable")
             #endif
+        case .albumPointer(let x, let y):
+            guard firstTitle, systemLoadTask == nil, machine.isFirstAlbumViewer else { return snapshot() }
+            try machine.dispatchStopCallback(pointer: (x, y))
         case .musicRefresh(let x, let y):
-            guard machine.phase == .waitingForEvent, machine.playbackStatus.currentLocation?.sourceSHA256 ==
-                FifthTitleScene.music, systemLoadTask == nil else { return snapshot() }
+            let script = machine.playbackStatus.currentLocation?.sourceSHA256
+            guard machine.phase == .waitingForEvent,
+                  script == FifthTitleScene.music || (firstTitle && script == ScriptMachine.firstMusicPage),
+                  systemLoadTask == nil else { return snapshot() }
             try machine.dispatchStopCallback(pointer: (x, y))
         case .albumViewerKey(let key):
-            try machine.dispatchAlbumViewerKey(key)
+            if firstTitle, machine.isFirstAlbumViewer, key == 0x400f0 || key == 0x400f1 {
+                let button: Int32 = key == 0x400f0 ? 0 : 3
+                guard let handle = machine.stopCallbackUserInputButtons.first(where: {
+                    $0.value.array == "viewbutton" && $0.value.index == button
+                })?.key, let layer = machine.staticImageLayers.first(where: { $0.id == handle }),
+                machine.isVisibleInActiveOutputMask(handle) else { throw ResourceError.rejected("album_navigation_unavailable") }
+                try machine.dispatchStopCallback(pointer:(layer.x,layer.y),buttonIndex:button,buttonArray:"ViewButton")
+            } else { try machine.dispatchAlbumViewerKey(key) }
         case .submitText(let text, let confirmed):
             try machine.supplyTextInput(text, confirmed: confirmed)
         case .titlePointer(let x, let y):
@@ -1496,6 +1609,11 @@ private actor PlayerSession {
             }
         case .choice(let index): try machine.dispatchStoryChoice(index)
         case .windowViewButton(let handle): try machine.dispatchWindowViewButton(handle)
+        case .toggleFirstWindow:
+            guard firstTitle, systemLoadTask == nil else { return snapshot() }
+            if machine.isDialogueWindowHidden { machine.restoreDialogueWindow() }
+            else if machine.firstCanHideWindow { try machine.hideFirstDialogueWindow() }
+            return snapshot()
         case .restoreDialogueWindow:
             machine.restoreDialogueWindow()
             machine.cancelDialogueAuto()
@@ -2404,10 +2522,64 @@ private actor PlayerSession {
             PlayerLayer(id: layer.id, image: image, hoverImage: hover, x: x, y: y,
                 priority: layer.priority, opacity: opacity ?? layer.opacity, scaleXPercent: layer.scaleXPercent,
                 scaleYPercent: layer.scaleYPercent, alignmentXPercent: anchor.0, alignmentYPercent: anchor.1,
-                textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false, isWindowControl: false)
+                textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false,
+                isWindowControl: [.window, .button, .face, .cursor, .upperBar].contains(surface))
         }
         switch surface {
+        case .albumBack:
+            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
+        case .albumCounter:
+            // *MesSurface is filled by the current script's message renderer.
+            return nil
+        case .albumView:
+            guard layer.boundTextureLocations[0] != nil else { throw ResourceError.rejected("first_view_icon") }
+            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50),
+                         hover: try texture(0), opacity: UInt8((Int(layer.opacity) * 95 + 127) / 255))
+        case .albumThumb, .memoryThumb:
+            // Always use the image selected by the guest. Its locked state
+            // selects the unearned thumbnail and cannot be overridden here.
+            let image = try texture(0), frame = try texture(1), focus = try texture(2)
+            let cg = surface == .albumThumb
+            let canSelect = layer.researchButtonLocked == false
+            var result = still(image, x: layer.x, y: layer.y, hover: canSelect ? image : nil)
+            result.firstHitSize = cg ? CGSize(width:160,height:90) : CGSize(width:206,height:116)
+            result.firstThumbnail = (frame,focus, cg ? CGPoint(x:-7,y:-19) : CGPoint(x:-9,y:-22),
+                                     cg ? .zero : CGPoint(x:-1,y:-6))
+            return result
+        case .soundBack:
+            return still(try texture(0), x: layer.x, y: layer.y,
+                         opacity: UInt8((Int(layer.opacity) * 127 + 127) / 255))
+        case .soundPlay:
+            let active = layer.researchButtonChecked == true
+            return still(try texture(active ? 2 : 0), x: layer.x, y: layer.y,
+                         anchor:(50,50), hover:try texture(active ? 3 : 1))
+        case .soundTrack:
+            let locked = layer.researchButtonLocked != false
+            let slot: Int32 = locked ? 2 : (layer.researchButtonChecked == true ? 1 : 0)
+            var line = still(try texture(slot), x: layer.x, y: layer.y, anchor:(50,50),
+                             hover: locked ? nil : try texture(1))
+            if !locked, let label = machine.researchButtonTextLayer(layer.id), !label.layer.text.isEmpty {
+                // Only the button background changes during playback. Avoid
+                // rasterizing the same sixteen labels on every seek sample.
+                let name = label.layer.text
+                if let saved = firstTrackCaptions[layer.id], saved.text == name {
+                    line.firstCaption = saved.image
+                } else {
+                    let (context, _) = try buttonTextSurface(label, textWidthLimit: 298)
+                    let caption = try firstTrackInk(context)
+                    firstTrackCaptions[layer.id] = (name, caption)
+                    line.firstCaption = caption
+                }
+            }
+            return line
+        case .logLine:
+            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50))
+        case .logBack, .logVoice:
+            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
         case .settingButtonLarge, .settingButtonMedium:
+            if source.sourceFile == "data7.pack/script/replaymode/button_l.b" {
+                return still(try texture(0), x: layer.x, y: layer.y, anchor:(50,50), hover:try texture(1))
+            }
             guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil,
                   let checked = layer.researchButtonChecked else {
                 throw ResourceError.rejected("first_settings_button_binding")
@@ -2549,10 +2721,16 @@ private actor PlayerSession {
             result.isUpperDialogueMenu = true
             return result
         case .button:
-            guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil else {
+            guard let bound = layer.boundTextureLocations[0], layer.boundTextureLocations[1] != nil else {
                 throw ResourceError.rejected("first_window_button_unbound")
             }
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50,50), hover: try texture(1))
+            let skip = bound.sourceFile.hasSuffix("/スキップ_off.png")
+            let active = (skip && machine.liveDialogueSkipIsActive) ||
+                (bound.sourceFile.hasSuffix("/オートプレイ_off.png") && machine.isDialogueAutoActive)
+            var button = still(try texture(active ? 1 : 0), x: layer.x, y: layer.y,
+                               anchor:(50,50), hover:try texture(1))
+            button.isFastForwardButton = skip
+            return button
         case .flash:
             let keys = recipe.motionKeys(source, selectedMember: member, time: ticks) ?? []
             guard let key = keys.first(where: { $0.type == 1 }),
@@ -2640,17 +2818,32 @@ private actor PlayerSession {
     private func snapshot(movie: PlayerMovie? = nil, isSystemLoadFrame: Bool = false,
                           isSystemSaveTask: Bool = false,
                           sceneFrames: [UInt64: CGImage] = [:], sceneIssues: [UInt64: String] = [:]) -> PlayerState {
+        // A restored session initially waits for saved audio to start. Check
+        // its actual live controls when it reaches the first interactive stop.
+        if pendingFirstInputCheck, !isSystemLoadFrame, machine.phase == .waitingForEvent {
+            pendingFirstInputCheck = false
+            let log = machine.canDispatchDialogueLogShortcut(keyCode: Self.dialogueLogKey)
+            writeDisplayConfigurationTrace("player_first_restored_controls hide=\(machine.firstCanHideWindow) log=\(log) config=\(machine.firstCanOpenConfiguration)")
+        }
         let choiceButtons = machine.storyChoiceButtons
         let visibleChoiceButtons = machine.visibleStoryChoiceButtons
         let loadMenuButtons = machine.loadMenuButtons
+        let saveMenuButtons = machine.saveMenuButtons
+        let fileMenuButtons = firstTitle ? loadMenuButtons.union(saveMenuButtons) : loadMenuButtons
         let systemTaskMenuButtons = machine.systemTaskMenuButtons
         let confirmationButtons = machine.loadConfirmationButtons
+        var reducedResolution = firstTitle && machine.takeFirstRenderQuality()
         #if TITLE05_DESKTOP
-        let reducedResolution = fifthTitle != nil && machine.takeFifthRenderQuality()
-        #else
-        let reducedResolution = false
+        if fifthTitle != nil { reducedResolution = machine.takeFifthRenderQuality() }
         #endif
-        let layers = firstTitle ? machine.firstTitleDisplayLayers : machine.staticImageLayers
+        let current = machine.playbackStatus.currentLocation?.sourceSHA256
+        let firstAlbum = firstTitle && current == ScriptMachine.firstAlbumPage
+        if !firstTrackCaptions.isEmpty, current != ScriptMachine.firstMusicPage {
+            firstTrackCaptions.removeAll()
+        }
+        let layers = firstTitle ? machine.firstTitleDisplayLayers.filter {
+            !firstAlbum || machine.isVisibleInActiveOutputMask($0.id)
+        } : machine.staticImageLayers
         if FifthRoute.selected?.stage == "compare", machine.isWaitingForStoryChoice, machine.playbackStatus.steps == 0 {
             let metadata: [[String:Any]] = layers.map { layer in
                 ["id":String(layer.id),"priority":layer.priority,"sha":layer.resource.sourceSHA256,
@@ -2661,7 +2854,7 @@ private actor PlayerSession {
             }
             FifthRoute.record("objects",["layers":metadata])
         }
-        let loadPageButtonPoints: [UInt64: CGPoint] = loadMenuButtons.reduce(into: [:]) { points, handle in
+        let loadPageButtonPoints: [UInt64: CGPoint] = fileMenuButtons.reduce(into: [:]) { points, handle in
             guard machine.loadPageIndex(handle) != nil,
                   let layer = layers.first(where: { $0.id == handle }) else { return }
             let x = layer.alignmentXPercent == 100 ? layer.x - 1 : layer.x + (layer.alignmentXPercent == 0 ? 1 : 0)
@@ -2670,10 +2863,10 @@ private actor PlayerSession {
         }
         #if TITLE05_DESKTOP
         let messages = fifthTitle == nil ? machine.messageTextLayers : machine.fifthDisplayMessages
-        let selectedFont = fifthTitle == nil ? nil : machine.fifthDialogueFont
+        let selectedFont = firstTitle ? machine.firstDialogueFont : (fifthTitle == nil ? nil : machine.fifthDialogueFont)
         #else
-        let messages = machine.messageTextLayers
-        let selectedFont: String? = nil
+        let messages = machine.messageTextLayers.filter { !firstAlbum || machine.isVisibleInActiveOutputMask($0.id) }
+        let selectedFont: String? = firstTitle ? machine.firstDialogueFont : nil
         #endif
         let openingWhite = layers.contains { $0.resource.sourceSHA256 == Self.openingWhiteDigest }
         let openingBamboo = layers.first { $0.resource.sourceSHA256 == Self.openingBambooDigest }
@@ -3383,10 +3576,11 @@ private actor PlayerSession {
             }
         }
         let barControls = machine.soundmodeBarControls
-        for bar in barControls where bar.knob != nil || fifthTitle != nil {
+        for bar in barControls where bar.knob != nil || fifthTitle != nil ||
+                (firstTitle && current == ScriptMachine.firstMusicPage) {
             do {
                 if bar.knob == nil {
-                    rendered.append(contentsOf: try fifthMusicBarLayers(bar))
+                    rendered.append(contentsOf: try musicBarLayers(bar))
                 } else {
                     rendered.append(contentsOf: try configurationBarLayers(bar))
                 }
@@ -3535,15 +3729,17 @@ private actor PlayerSession {
         }
         var buttonSounds: [UInt64: [Int32: PlayerButtonAudio]] = [:]
         let hoverableLayers = rendered.filter { $0.hoverImage != nil }.map(\.id)
-        var stopCallbackButtons = fifthTitle != nil && machine.isWaitingForLoadConfirmation
+        var stopCallbackButtons = (firstTitle || fifthTitle != nil) && machine.isWaitingForLoadConfirmation
             ? [:] : machine.stopCallbackButtons
-        if fifthTitle != nil, !machine.isWaitingForLoadConfirmation, !isSystemLoadFrame,
+        let firstCollections = firstTitle && (firstAlbum || current == ScriptMachine.firstReplayPage ||
+                                                current == ScriptMachine.firstMusicPage)
+        if firstCollections || fifthTitle != nil, !machine.isWaitingForLoadConfirmation, !isSystemLoadFrame,
            let script = machine.playbackStatus.currentLocation?.sourceFile.lowercased(),
-           ["/script/memorymode/", "/script/albummode/", "/script/soundmode/"].contains(where: script.contains) {
+           ["/script/memorymode/", "/script/replaymode/", "/script/albummode/", "/script/soundmode/"].contains(where: script.contains) {
             // Index-only callback tables carry their array and row in the
             // input record. Keep their real handles, including locked cells.
             for (handle, binding) in machine.stopCallbackUserInputButtons
-                where ["thumbutton", "soundbutton", "pagebutton"].contains(binding.array) {
+                where ["thumbutton", "soundbutton", "pagebutton", "viewbutton"].contains(binding.array) {
                 if stopCallbackButtons[handle] == nil { stopCallbackButtons[handle] = binding }
             }
         }
@@ -3576,7 +3772,17 @@ private actor PlayerSession {
            !machine.theoraObjectSnapshots.contains(where: { $0.id == sound.handle && $0.playing }) {
             firstSceneAudio = nil
         }
-        return PlayerState(first: firstTitle, sceneAudio:firstSceneAudio, fifth: fifthTitle != nil, fifthFont: selectedFont, reducedResolution: reducedResolution,
+        // The first music script asks for ?sk several times between issuing
+        // a fade and returning to its controls. The sound-position handshake
+        // is consumed before the host applies mixer changes, so it must not
+        // drain the one-shot volume request for the next playable frame.
+        let musicHandshake = firstTitle && current == ScriptMachine.firstMusicPage &&
+            (machine.phase == .waitingForSoundPosition || machine.phase == .waitingForSoundSeek)
+        return PlayerState(first: firstTitle, firstMenuKeys: firstTitle ? machine.firstMenuKeys : nil,
+                           firstAlbumViewer: firstTitle && machine.isFirstAlbumViewer,
+                           canHideFirstWindow: firstTitle && !isSystemLoadFrame && machine.firstCanHideWindow,
+                           canOpenFirstConfig: firstTitle && !isSystemLoadFrame && machine.firstCanOpenConfiguration,
+                           sceneAudio:firstSceneAudio, fifth: fifthTitle != nil, fifthFont: selectedFont, reducedResolution: reducedResolution,
                            camera: camera, textInput: machine.textInputRequest,
                            playbackIdentity: playbackIdentity, cutinSource: cutinSource, cutin: cutin, status: machine.playbackStatus, buttonSounds: buttonSounds,
                            channelMix: channelMix, channelFilter: channelFilter, choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
@@ -3599,23 +3805,25 @@ private actor PlayerSession {
                                 machine.isWaitingForLoadConfirmation,
                            isWaitingForTitleResetConfirmation: isSystemLoadFrame &&
                                 systemLoadTaskEntryLabel?.lowercased() == "@@!reset" && machine.isWaitingForLoadConfirmation,
+                           isWaitingForFirstDefaultsConfirmation: firstTitle && isSystemLoadFrame &&
+                                isConfigurationTask && machine.isWaitingForLoadConfirmation,
                            titleQuitCompleted: titleQuitCompleted,
                            titleQuitCleanupIssue: titleQuitCleanupIssue,
                            displayConfigurationHostRequest: machine.displayConfigurationHostRequest,
                            isWaitingForSaveDeletionConfirmation: isSystemLoadFrame && machine.isWaitingForSaveDeletionConfirmation,
-                           visibleSaveThumbnails: visibleSaveThumbnails, loadMenuButtons: loadMenuButtons, saveMenuButtons: machine.saveMenuButtons,
+                           visibleSaveThumbnails: visibleSaveThumbnails, loadMenuButtons: loadMenuButtons, saveMenuButtons: saveMenuButtons,
                            dialogueLogButtons: machine.dialogueLogButtons, isDialogueLogFrame: machine.isWaitingInDialogueLog,
                            dialogueLogScrollbar: scrollbar,
                            canOpenDialogueLog: !isSystemLoadFrame && machine.canDispatchDialogueLogShortcut(keyCode: Self.dialogueLogKey),
                            systemTaskSlotAccessibilityLabels: machine.isWaitingForLoadConfirmation
                                 ? [:] : machine.systemTaskSlotAccessibilityLabels,
                            saveWriteWarning: saveWriteWarning,
-                           loadCancelButton: loadMenuButtons.sorted().first(where: machine.isLoadMenuCancelButton),
-                           loadPageIndices: loadMenuButtons.reduce(into: [:]) { $0[$1] = machine.loadPageIndex($1) },
+                           loadCancelButton: fileMenuButtons.sorted().first(where: machine.isLoadMenuCancelButton),
+                           loadPageIndices: fileMenuButtons.reduce(into: [:]) { $0[$1] = machine.loadPageIndex($1) },
                            loadPageButtonPoints: loadPageButtonPoints,
-                           checkedLoadPageButtons: Set(loadMenuButtons.filter(machine.isLoadPageChecked)),
+                           checkedLoadPageButtons: Set(fileMenuButtons.filter(machine.isLoadPageChecked)),
                            titleButtons: titleButtons, stopCallbackButtons: stopCallbackButtons,
-                           soundmodeBarControls: barControls,
+                           soundmodeBarControls: firstTitle && machine.isWaitingForLoadConfirmation ? [] : barControls,
                            titleButtonLabels: titleButtonLabels, titleStartButton: machine.titleStartButton,
                            waitingForClick: machine.phase == .waiting && machine.clickWaitRemaining == -1,
                            timedWaitRemaining: machine.phase == .waiting ? machine.clickWaitRemaining : nil,
@@ -3641,7 +3849,7 @@ private actor PlayerSession {
                            soundPreservesPosition: machine.soundPlaybackPreservesPosition,
                            soundRepeatCount: machine.soundPlaybackRepeatCount, soundInitialVolume: machine.soundPlaybackInitialVolume, activeSoundChannels: machine.activeSoundChannels,
                            immediateSoundVolumes: machine.immediateSoundVolumes,
-                           soundVolumeChanges: machine.takeSoundVolumeChanges(),
+                           soundVolumeChanges: musicHandshake ? [:] : machine.takeSoundVolumeChanges(),
                            immediateSoundPans: machine.immediateSoundPans,
                            soundPanChanges: machine.takeSoundPanChanges(),
                            soundSeeks: machine.takeActiveSoundSeeks(),
@@ -3649,7 +3857,7 @@ private actor PlayerSession {
                            audioCacheHits: audioCacheHits, audioConversions: audioConversions)
     }
 
-    private func fifthMusicBarLayers(_ bar: ScriptMachine.SoundmodeBarControl) throws -> [PlayerLayer] {
+    private func musicBarLayers(_ bar: ScriptMachine.SoundmodeBarControl) throws -> [PlayerLayer] {
         guard bar.maximum > 0, (0...bar.maximum).contains(bar.value), let progress = bar.progress,
               SoundmodeBarPointerCandidate.supports(callback: bar.callbackName,
                 trackSHA256: bar.track.sourceSHA256, trackSize: bar.trackSize),
@@ -3735,6 +3943,13 @@ private actor PlayerSession {
         }
         typealias Bar = ScriptMachine.DialogueLogScrollbar
         let knobX = bar.x + (Bar.trackWidth - Bar.knobWidth) / 2
+        if firstTitle && bar.track.sourceSHA256 == ScriptMachine.firstLogTrack {
+            return try [
+                layer(UInt64.max - 4, raster(bar.track, slot: 0), x: bar.x - 8, y: bar.y - 6, priority: bar.priority),
+                layer(PlayerLayer.logScrollbarThumbID, raster(bar.knob, slot: 0), x: knobX - 4,
+                      y: bar.y + bar.knobOffset - 9, priority: bar.priority + 10, alpha: bar.locked ? 110 : 255)
+            ]
+        }
         // The time-zero keys of the pinned resources supply these texture offsets and alpha.
         return try [
             layer(UInt64.max - 5, raster(bar.track, slot: 1), x: bar.x, y: bar.y - 10, priority: bar.priority - 1, alpha: 191),
@@ -4352,7 +4567,9 @@ private actor PlayerSession {
             "da37e8105ec5059b12fbc94c812a6e5b897891bcbf2e2a36275f080ee7484168"
         let firstBackdrop = firstTitle && layer.resource.sourceSHA256 ==
             "1c77971ab0c6952b111e0109919b93d4461fe8d9e623edf646845c3c82bc0606" &&
-            layer.resource.sourceFile.hasPrefix("data7.pack/script/config/")
+            ["config", "log", "albummode", "replaymode"].contains {
+                layer.resource.sourceFile.hasPrefix("data7.pack/script/\($0)/")
+            }
         guard layer.resource.sourceSHA256 == Self.dialogBlackDigest || historyShade || firstBackdrop,
               let member = layer.selectedMember ?? (firstBackdrop ? 0 : nil),
               let time = layer.motionElapsedTicks ?? (firstBackdrop ? 0 : nil),
@@ -4744,6 +4961,9 @@ private actor PlayerSession {
             throw ResourceError.rejected("menu_audio_start_failed")
         }
         try task.acknowledgeSoundPlayback(durationMilliseconds: Int32((player.duration * 1000).rounded()))
+        if firstTitle, ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1" {
+            writeDisplayConfigurationTrace("first_menu_playback voice=\(sound.isVoice) playing=\(player.isPlaying) muted=\(player.volume == 0) duration_ms=\(Int(player.duration * 1000))")
+        }
         #if TITLE05_CHECKS
         FileHandle.standardError.write(Data("audit_menu_audio voice=\(sound.isVoice) step=\(step) playing=\(player.isPlaying) muted=\(player.volume == 0) filtered=\(sound.filter.active) source=\(sound.source.rangeSHA256)\n".utf8))
         #endif
@@ -4761,7 +4981,16 @@ private actor PlayerSession {
             try Task.checkCancellation()
             if firstTitle || fifthTitle != nil, var task = systemLoadTask,
                let sound = try FifthMenuSound(task, entry: systemLoadTaskEntryLabel) {
-                if sound.isVoice { await pauseStoryVoice(sound.channel) }
+                if sound.isVoice {
+                    if firstTitle, let index = try? machine.value(named: "#VoicePlaySoundChannel").integer,
+                       let story = machine.activeStreamPlaybackSnapshots.keys.first(where: {
+                           ScriptMachine.streamSaveChannelIndex($0) == index
+                       }) {
+                        await pauseStoryVoice(story)
+                    } else if !firstTitle {
+                        await pauseStoryVoice(sound.channel)
+                    }
+                }
                 try await playMenuSound(sound, in: &task)
                 status = try advanceSystemLoadTask(task)
                 deadline = clock.now
@@ -4839,7 +5068,7 @@ private actor PlayerSession {
             task = try machine.startAutosaveLoadTask(slot: slot)
             FileHandle.standardError.write(Data("player_named_autosave_requested=\(slot)\n".utf8))
         } else {
-            task = try machine.startSystemLoadTask()
+            task = try machine.startSystemLoadTask(interactiveFirstMenu: firstTitle)
         }
         systemLoadTaskEntryLabel = entryLabel
         do {
@@ -4986,7 +5215,7 @@ private actor PlayerSession {
 
     func finishCompletedSystemLoadTask() async throws -> Bool {
         guard let task = systemLoadTask, task.systemTaskExitRequested else { return false }
-        if !firstTitle { stopMenuPreview() }
+        if !firstTitle || task.isLinkedLogTask { stopMenuPreview() }
         if task.completedLinkedLogJump {
             let assets = assets, decoder = ffmpeg
             var restored = machine
@@ -5007,7 +5236,19 @@ private actor PlayerSession {
             FileHandle.standardError.write(Data("player_title_quit_finished=1 cleanup_issue=\(titleQuitCleanupIssue ?? "-")\n".utf8))
         } else if task.linkedTitleResetRequested {
             guard let titleCheckpoint else { throw ResourceError.rejected("title_checkpoint_unavailable") }
-            try machine.restartAfterLinkedTitleReset(task, titleCheckpoint: titleCheckpoint)
+            try machine.restartAfterLinkedTitleReset(task, titleCheckpoint: titleCheckpoint, firstStartup: firstStartup)
+            if firstTitle {
+                self.titleCheckpoint = nil
+                firstSceneAudio = nil
+                for stream in sceneVideos.values { stream.close() }
+                sceneVideos.removeAll()
+                activeSceneVideos.removeAll()
+                sceneVideoOrder.removeAll()
+                sceneVideoCycles.removeAll()
+                sceneVideoFailures.removeAll()
+                completedMakerLogoDuration = nil
+                revealStep = nil
+            }
             hostedAudioIDs.removeAll()
             lastSafeMacExceptionBackupMachine = nil
             lastSafeMacExceptionBackupSample = nil
@@ -5015,11 +5256,11 @@ private actor PlayerSession {
             playbackIdentity = UUID()
             openingPresentationPending = false
             titleExitLayers.removeAll()
-        } else if isConfigurationTask, fifthTitle == nil && !firstTitle {
+        } else if isConfigurationTask, fifthTitle == nil {
             guard let configurationDirectory else {
                 throw ResourceError.rejected(configurationRestoreIssue ?? "player_configuration_directory_unavailable")
             }
-            configurationDigest = try machine.finishFourthTitleConfiguration(
+            configurationDigest = try machine.finishDesktopConfiguration(
                 task, in: configurationDirectory, expectedSHA256: configurationDigest)
             saveWriteWarning = machine.lastSaveWriteIssue.flatMap {
                 $0.hasPrefix("configuration_committed_directory_sync_unconfirmed_errno_") ? $0 : nil
@@ -5434,10 +5675,28 @@ private actor PlayerSession {
         return data.sha256Hex
     }
 
-    private func buttonTextSurfacePNG(
+    private func firstTrackInk(_ context: CGContext) throws -> CGImage {
+        // The script's text buffer has asymmetric line padding. Centre the
+        // visible rows, preserving the authored left inset and track bounds.
+        guard let image = context.makeImage(), let data = context.data else {
+            throw ResourceError.rejected("first_track_surface")
+        }
+        let bytes = data.assumingMemoryBound(to: UInt8.self)
+        func hasInk(_ y: Int) -> Bool {
+            let row = bytes.advanced(by: context.bytesPerRow * y)
+            return (0..<context.width).contains { row[$0 * 4 + 3] != 0 }
+        }
+        let rows = 0..<context.height
+        guard let top = rows.first(where: hasInk), let bottom = rows.last(where: hasInk),
+              let ink = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: bottom - top + 1))
+        else { throw ResourceError.rejected("first_track_label_empty") }
+        return ink
+    }
+
+    private func buttonTextSurface(
         _ candidate: (layer: ScriptMachine.MessageTextLayer, leadingVerticalOffset: Int32),
         textWidthLimit: Int? = nil
-    ) throws -> (data: Data, notes: [String]) {
+    ) throws -> (context: CGContext, notes: [String]) {
         guard let bounds = candidate.layer.canvasBounds, bounds.count == 4,
               candidate.layer.surfaceMargins.count == 2,
               candidate.layer.surfaceMargins.allSatisfy({ (0...256).contains($0) }),
@@ -5456,7 +5715,7 @@ private actor PlayerSession {
               let context = CGContext(data: nil, width: surfaceWidth, height: surfaceHeight,
                 bitsPerComponent: 8, bytesPerRow: surfaceWidth * 4,
                 space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw ResourceError.rejected("player_button_text_surface_allocation")
         }
         // Rasterize at the script surface's full width to retain the complete label, then
@@ -5466,11 +5725,19 @@ private actor PlayerSession {
         context.draw(text.image, in: CGRect(x: marginX,
             y: surfaceHeight - marginY - height - Int(candidate.leadingVerticalOffset),
             width: textWidth, height: height))
+        return (context, text.notes)
+    }
+
+    private func buttonTextSurfacePNG(
+        _ candidate: (layer: ScriptMachine.MessageTextLayer, leadingVerticalOffset: Int32),
+        textWidthLimit: Int? = nil
+    ) throws -> (data: Data, notes: [String]) {
+        let (context, notes) = try buttonTextSurface(candidate, textWidthLimit: textWidthLimit)
         guard let image = context.makeImage(),
               let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
             throw ResourceError.rejected("player_button_text_surface_png")
         }
-        return (png, text.notes)
+        return (png, notes)
     }
 
     /// Host raster candidate for the fixed album, memory, and title ABMP button layouts.
@@ -6107,6 +6374,9 @@ struct PlayerWindow: View {
     @State private var state: PlayerState?
     @State private var issue: String?
     @State private var hoveredButton: UInt64?
+    @State private var firstKeyFocus: UInt64?
+    @State private var firstKeyMouseLocation = CGPoint.zero
+    @State private var pendingFirstDisplay: DisplayConfigurationHostRequest?
     @State private var canvasPointer: CGPoint?
     @State private var soundBarSliderDrafts: [UInt64: Double] = [:]
     @FocusState private var loadMenuFocused: Bool
@@ -6130,6 +6400,7 @@ struct PlayerWindow: View {
     @State private var videoStatus: NSKeyValueObservation?
     @State private var displayedPlaybackIdentity: UUID?
     @State private var audio: [UInt64: AVAudioPlayer] = [:]
+    @State private var firstPausedTrack: UUID?
     @State private var pausedStoryVoice: (channel: UInt64, player: AVAudioPlayer)?
     @State private var audioSources: [UInt64: ScriptLocation] = [:]
     @State private var audioPlaybackSteps: [UInt64: Int] = [:]
@@ -6194,6 +6465,11 @@ struct PlayerWindow: View {
                 playbackItems.append(.init(id: "player.quickLoad", title: "快速读取",
                     enabled: work == nil && frame.canDispatchQuickLoad && frame.hasQuickSlot) { send(.quickLoad) })
             }
+            if frame.first, !frame.isSystemLoadFrame, frame.canHideFirstWindow || frame.dialogueWindowHidden {
+                playbackItems.append(.init(id: "player.first.view",
+                    title: frame.dialogueWindowHidden ? "恢复对话窗口" : "隐藏对话窗口",
+                    enabled: work == nil || runningIdleTimer) { send(.toggleFirstWindow) })
+            }
             if !frame.dialogueWindowHidden, !frame.isSystemLoadFrame {
                 for layer in frame.layers where layer.isUpperDialogueMenu && layer.opacity > 0 {
                     if layer.isUpperScreenToggle {
@@ -6220,7 +6496,7 @@ struct PlayerWindow: View {
             }
             if frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation {
                 if let cancel = frame.layers.first(where: { frame.loadCancelButton == $0.id }) {
-                    playbackItems.append(.init(id: "player.load.back", title: frame.fifth ? "返回" : "返回标题", enabled: work == nil) {
+                    playbackItems.append(.init(id: "player.load.back", title: frame.first || frame.fifth ? "返回" : "返回标题", enabled: work == nil) {
                         playButtonAudio(frame.buttonSounds[cancel.id]?[1])
                         send(.loadMenuButton(cancel.id, x: Int32(cancel.bounds.midX), y: Int32(cancel.bounds.midY)))
                     })
@@ -6311,22 +6587,22 @@ struct PlayerWindow: View {
                     .layoutPriority(1)
                     .background(.black)
                     .background {
-                        if state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueAutoActive || state.dialogueFastForwardActive {
+                        if state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueAutoActive ||
+                            state.dialogueFastForwardActive || state.canHideFirstWindow || state.firstAlbumViewer ||
+                            (state.first && state.canOpenDialogueLog) || state.firstMenuCancel != nil {
                             let dragTarget = state.dialogueLogScrollbar.flatMap { bar -> PlayerCanvasPointerInput.DragTarget? in
                                 guard !bar.locked, bar.maximum > 0 else { return nil }
                                 let track = CGRect(x: Int(bar.x), y: Int(bar.y),
                                     width: Int(ScriptMachine.DialogueLogScrollbar.trackWidth),
-                                    height: Int(ScriptMachine.DialogueLogScrollbar.trackHeight))
+                                    height: Int(bar.railHeight))
                                 guard let thumb = state.layers.first(where: { $0.id == PlayerLayer.logScrollbarThumbID }) else { return nil }
                                 return .init(track: track, thumb: thumb.bounds)
                             }
                             PlayerCanvasPointerInput(dragTarget: dragTarget,
-                                onWheel: state.isDialogueLogFrame ? { send(.scrollDialogueLog($0)) } : nil,
+                                onWheel: wheelHandler(for: state),
                                 onDrag: state.isDialogueLogFrame ? { send(.dragDialogueLogScrollbar($0)) } : nil,
-                                onSecondaryClick: state.fifth && state.isDialogueLogFrame && !state.isWaitingForLoadConfirmation
-                                    ? { send(.loadMenuEscape) }
-                                    : (state.dialogueWindowHidden || state.dialogueAutoActive) && !state.isSystemLoadFrame
-                                        ? { send(.restoreDialogueWindow) } : nil,
+                                onSecondaryClick: secondaryHandler(for: state),
+                                onDialogueTab: firstLogHandler(for: state),
                                 stopFastForwardTarget: state.layers.first(where: { $0.isFastForwardButton })?.bounds,
                                 onStopFastForward: state.dialogueFastForwardActive
                                     ? { Task { await session?.stopDialogueFastForward() } } : nil)
@@ -6481,7 +6757,8 @@ struct PlayerWindow: View {
                                                     }
                                                     .accessibilityLabel(Text(label))
                                                     .accessibilityIdentifier("player.soundmodeBar.\(bar.handle)")
-                                                    .disabled(work != nil || bar.locked || bar.maximum <= 0)
+                                                    .disabled((work != nil && !(state.first && state.musicRoom && runningIdleTimer)) ||
+                                                              bar.locked || bar.maximum <= 0)
                                                     .frame(width: max(1, bounds.width), height: max(24, bounds.height))
                                                     .position(x: bounds.midX, y: bounds.midY)
                                                 }
@@ -6507,7 +6784,7 @@ struct PlayerWindow: View {
                                                 .frame(width: bounds.width, height: bounds.height)
                                                 .position(x: bounds.midX, y: bounds.midY)
                                             }
-                                            ForEach(state.soundmodeBarControls.filter { ($0.knob != nil || state.fifthMusicRoom) && !$0.locked }) { bar in
+                                            ForEach(state.soundmodeBarControls.filter { ($0.knob != nil || state.musicRoom) && !$0.locked }) { bar in
                                                 let bounds = PlayerViewport(hitGeometry.size)
                                                     .displayRect(state.interactiveTrack(bar))
                                                 Color.clear
@@ -6541,8 +6818,11 @@ struct PlayerWindow: View {
                                                             switch target.array {
                                                             case "screenbutton": return target.index == (state.first ? 0 : 1) ? "全屏模式" : "窗口模式"
                                                             case "qualitybutton": return target.index == (state.first || state.fifth ? 0 : 1) ? "高画质" : "低画质"
+                                                            case "voicebutton" where state.first && state.isDialogueLogFrame:
+                                                                return "重播第 \(target.index + 1) 条语音"
                                                             case "voicebutton": return "角色语音 \(target.index + 1)"
                                                             case "soundtestbutton": return "试听 \(target.index + 1)"
+                                                            case "button" where state.first && target.index == 2: return "返回"
                                                             case "button" where (state.first || state.fifth) && target.index == 0: return "返回"
                                                             case "button" where state.first && target.index == 1 &&
                                                                 state.status.currentLocation?.sourceFile.contains("/script/config/") == true:
@@ -6564,8 +6844,11 @@ struct PlayerWindow: View {
                                                                 default: return "播放控制"
                                                                 }
                                                             case "thumbutton":
-                                                                return state.status.currentLocation?.sourceFile.contains("/memorymode/") == true
+                                                                return state.status.currentLocation?.sourceFile.contains("/memorymode/") == true ||
+                                                                    state.status.currentLocation?.sourceSHA256 == ScriptMachine.firstReplayPage
                                                                     ? "回想 \(target.index + 1)" : "CG 缩略图 \(target.index + 1)"
+                                                            case "viewbutton" where state.first && (0...3).contains(target.index):
+                                                                return ["上一张", "缩放", "返回图册", "下一张"][Int(target.index)]
                                                             case "viewbutton": return "查看器按钮 \(target.index + 1)"
                                                             case "pagebutton":
                                                                 return state.isSystemLoadFrame ? "存档第 \(target.index + 1) 页" :
@@ -6644,6 +6927,18 @@ struct PlayerWindow: View {
                                             }
                                         }
                                     }
+                                    .overlay {
+                                        if let handle = firstKeyFocus, state.firstKeyAction(handle) != nil,
+                                           let layer = state.layers.last(where: { $0.id == handle }) {
+                                            let bounds = PlayerViewport(geometry.size).displayRect(layer.bounds)
+                                            RoundedRectangle(cornerRadius: 4)
+                                                .stroke(.white, lineWidth: 2)
+                                                .shadow(color: .black, radius: 2)
+                                                .frame(width: bounds.width + 4, height: bounds.height + 4)
+                                                .position(x: bounds.midX, y: bounds.midY)
+                                                .allowsHitTesting(false).accessibilityHidden(true)
+                                        }
+                                    }
                                     .onContinuousHover { phase in
                                         switch phase {
                                         case .active(let point):
@@ -6655,6 +6950,7 @@ struct PlayerWindow: View {
                                     .onDisappear {
                                         canvasPointer = nil
                                         hoveredButton = nil
+                                        if pendingFirstDisplay == nil { firstKeyFocus = nil }
                                     }
                                     .focusable(state.first || state.fifth || state.acceptsLoadEscape || state.canOpenDialogueLog)
                                     .focusEffectDisabled(state.first || state.fifth)
@@ -6664,6 +6960,16 @@ struct PlayerWindow: View {
                                     }
                                     .onKeyPress(keys: [.space, .return]) { press in
                                         guard state.first || state.fifth else { return .ignored }
+                                        if press.key == .return, let handle = firstKeyFocus,
+                                           let action = state.firstKeyAction(handle) {
+                                            playButtonAudio(state.buttonSounds[handle]?[1])
+                                            send(action)
+                                            return .handled
+                                        }
+                                        if state.first, press.key == .space, state.canHideFirstWindow || state.dialogueWindowHidden {
+                                            send(.toggleFirstWindow)
+                                            return .handled
+                                        }
                                         #if TITLE05_LOG
                                         if state.isDialogueLogFrame, press.key == .return, !state.isWaitingForLoadConfirmation {
                                             send(.navigateDialogueLog(.voice))
@@ -6686,7 +6992,8 @@ struct PlayerWindow: View {
                                         return .handled
                                     }
                                     .onKeyPress(.tab) {
-                                        if state.fifth, state.isDialogueLogFrame, !state.isWaitingForLoadConfirmation {
+                                        if state.first { return .ignored }
+                                        if state.first || state.fifth, state.isDialogueLogFrame, !state.isWaitingForLoadConfirmation {
                                             send(.loadMenuEscape)
                                             return .handled
                                         }
@@ -6694,11 +7001,14 @@ struct PlayerWindow: View {
                                         send(.openDialogueLog(playback: state.playbackIdentity, steps: state.status.steps))
                                         return .handled
                                     }
-                                    .onKeyPress(keys: [.upArrow, .downArrow, .pageUp, .pageDown]) { press in
-                                        if state.fifthAlbumViewer {
+                                    .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .pageUp, .pageDown]) { press in
+                                        let horizontal = press.key == .leftArrow || press.key == .rightArrow
+                                        if !horizontal, state.firstAlbumViewer || state.fifthAlbumViewer {
                                             send(.albumViewerKey(press.key == .upArrow || press.key == .pageUp ? 0x400f0 : 0x400f1))
                                             return .handled
                                         }
+                                        if state.first, horizontal || !state.isDialogueLogFrame,
+                                           moveFirstFocus(press.key, in: state) { return .handled }
                                         guard state.isDialogueLogFrame else { return .ignored }
                                         let navigation: ScriptMachine.DialogueLogNavigation
                                         switch press.key {
@@ -6712,7 +7022,22 @@ struct PlayerWindow: View {
                                         return .handled
                                     }
                                     .onKeyPress(.escape) {
-                                        if state.fifthAlbumViewer {
+                                        if let cancel = state.firstMenuCancel {
+                                            send(cancel)
+                                            return .handled
+                                        }
+                                        if state.first && state.dialogueWindowHidden {
+                                            send(.toggleFirstWindow)
+                                            return .handled
+                                        }
+                                        if state.canOpenFirstConfig, let pair = state.stopCallbackButtons.first(where: {
+                                            $0.value.array == "sysbutton" && $0.value.index == 0
+                                        }), let control = state.layers.first(where: { $0.id == pair.key }) {
+                                            send(.scriptButtonClick(x: Int32(control.bounds.midX), y: Int32(control.bounds.midY),
+                                                                    array: pair.value.array, index: 0))
+                                            return .handled
+                                        }
+                                        if state.firstAlbumViewer || state.fifthAlbumViewer {
                                             send(.albumViewerKey(0x1001b))
                                             return .handled
                                         }
@@ -6724,9 +7049,9 @@ struct PlayerWindow: View {
                                                               titleButton: index))
                                             return .handled
                                         }
-                                        if state.first || state.fifth, !state.acceptsLoadEscape,
+                                        if state.fifth, !state.acceptsLoadEscape,
                                            let source = state.status.currentLocation?.sourceFile.lowercased(),
-                                           ["/script/config/", "/script/memorymode/", "/script/albummode/", "/script/soundmode/"]
+                                           ["/script/config/", "/script/memorymode/", "/script/replaymode/", "/script/albummode/", "/script/soundmode/"]
                                              .contains(where: source.contains),
                                            let target = state.stopCallbackButtons.first(where: {
                                                $0.value.array == "button" && $0.value.index == 0
@@ -6830,13 +7155,14 @@ struct PlayerWindow: View {
                 }
                 if state.isWaitingForLoadConfirmation && !state.dialogOnCanvas {
                     HStack {
-                        Button(state.isWaitingForTitleResetConfirmation ? "返回标题" :
+                        Button(state.isWaitingForFirstDefaultsConfirmation ? "恢复默认设置" :
+                            state.isWaitingForTitleResetConfirmation ? "返回标题" :
                             state.isWaitingForTitleQuitConfirmation ? "退出" :
                             (state.isWaitingForSaveDeletionConfirmation ? "删除此存档" :
                                 (state.isSystemSaveTask ? "覆盖此存档" : "读取此存档"))) {
                             send(.loadConfirmation(true))
                         }
-                        Button(state.isWaitingForTitleResetConfirmation ? "取消" :
+                        Button(state.isWaitingForFirstDefaultsConfirmation || state.isWaitingForTitleResetConfirmation ? "取消" :
                             state.isWaitingForTitleQuitConfirmation ? "取消退出" :
                             (state.isWaitingForSaveDeletionConfirmation ? "取消删除" :
                                 (state.isSystemSaveTask ? "取消保存" : "取消读取"))) {
@@ -6894,7 +7220,7 @@ struct PlayerWindow: View {
         .preferredColorScheme(bundledPlayer ? .dark : nil)
         .focusedSceneValue(\.playerMenu, playerMenuContext)
         .sheet(item: $settingsPanel) { panel in
-            FifthSettings(panel: panel, initial: state?.fifthFont) { font in
+            FifthSettings(panel: panel, initial: state?.fifthFont, first: state?.first == true) { font in
                 send(.chooseFont(font))
             }
         }
@@ -6951,15 +7277,27 @@ struct PlayerWindow: View {
                 FileHandle.standardError.write(Data("player_error=\(String(describing: error))\n".utf8))
             }
         }
-        .task(id: state?.fifthMusicRoom == true) {
+        .task(id: state?.firstAlbumViewer == true) {
+            var last: CGPoint?
+            while state?.firstAlbumViewer == true && !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(34)) } catch { return }
+                guard state?.firstAlbumViewer == true, issue == nil else { return }
+                guard work == nil, !showingHistory, let point = canvasPointer, point != last,
+                      state?.layers.contains(where: { $0.scaleXPercent > 100 && $0.image.width >= 640 }) == true
+                else { continue }
+                last = point
+                send(.albumPointer(x: Int32(point.x), y: Int32(point.y)))
+            }
+        }
+        .task(id: state?.musicRoom == true) {
             // The script refreshes the seek caption every fourth idle event,
             // and checks for the real end of the active track in that callback.
             #if TITLE05_CHECKS
             if ProcessInfo.processInfo.environment["MANGEKYOU_GUI_ACTIONS"]?.contains("fast") == true { return }
             #endif
-            while state?.fifthMusicRoom == true, !Task.isCancelled {
+            while state?.musicRoom == true, !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
-                guard state?.fifthMusicRoom == true, issue == nil else { return }
+                guard state?.musicRoom == true, issue == nil else { return }
                 if work == nil && !showingHistory {
                     #if TITLE05_CHECKS
                     if auditInputScheduled { continue }
@@ -6999,15 +7337,26 @@ struct PlayerWindow: View {
                                   probeClose: shouldProbeExit(launch?.checkWindowClose),
                                   probeApplicationQuit: shouldProbeExit(launch?.checkApplicationQuit),
                                   prepareClose: prepareWindowClose,
-                                  displayConfigurationRequest: state?.displayConfigurationHostRequest,
+                                  displayConfigurationRequest: pendingFirstDisplay ?? state?.displayConfigurationHostRequest,
                                   displayConfigurationApplied: { revision, fullScreenValue, refreshed in
                                       guard let session else { return }
                                       Task { @MainActor in
                                           do {
-                                              state = try await session.acknowledgeDisplayConfigurationHost(
+                                              let applied = try await session.acknowledgeDisplayConfigurationHost(
                                                   revision: revision, fullScreenValue: fullScreenValue,
                                                   refreshed: refreshed)
+                                              if pendingFirstDisplay?.revision == revision {
+                                                  pendingFirstDisplay = nil
+                                                  firstKeyMouseLocation = NSEvent.mouseLocation
+                                                  guard applied.displayConfigurationHostRequest == nil else {
+                                                      throw ResourceError.rejected("first_display_not_applied")
+                                                  }
+                                                  show(applied)
+                                              } else {
+                                                  state = applied
+                                              }
                                           } catch {
+                                              if pendingFirstDisplay?.revision == revision { pendingFirstDisplay = nil }
                                               issue = "显示配置宿主应用失败 · \(Self.playbackMessage(String(describing: error)))"
                                           }
                                       }
@@ -7064,7 +7413,37 @@ struct PlayerWindow: View {
             }
     }
 
+    private func moveFirstFocus(_ key: KeyEquivalent, in frame: PlayerState) -> Bool {
+        let code: Int32
+        switch key {
+        case .leftArrow: code = 0x25
+        case .upArrow: code = 0x26
+        case .rightArrow: code = 0x27
+        case .downArrow: code = 0x28
+        default: return false
+        }
+        guard !showingHistory, settingsPanel == nil, !frame.dialogueWindowHidden, pendingFirstDisplay == nil
+        else { return false }
+        if frame.canStartFromTitle && titleMenuVisible != true {
+            titleMenuVisible = true
+            send(.titlePointer(x: 1100, y: 360))
+            return true
+        }
+        guard let handle = frame.firstKeyTarget(code, from: firstKeyFocus) else { return false }
+        firstKeyFocus = handle
+        firstKeyMouseLocation = NSEvent.mouseLocation
+        if FirstLocalLaunch.isChecking {
+            writeDisplayConfigurationTrace("player_first_key_focus key=\(code) handle=\(handle) tab=\(frame.firstMenuKeys?.order[handle] ?? -1)")
+        }
+        if hoveredButton != handle {
+            hoveredButton = handle
+            playButtonAudio(frame.buttonSounds[handle]?[0])
+        }
+        return true
+    }
+
     private func updateHoveredButton(_ point: CGPoint?, state: PlayerState) {
+        if let handle = firstKeyFocus, state.firstKeyAction(handle) != nil { return }
         let hovered = (state.dialogueWindowHidden ? nil : point).flatMap { location in
             state.layers.last {
                 (!state.isSystemLoadFrame || (state.isWaitingForLoadConfirmation
@@ -7080,6 +7459,43 @@ struct PlayerWindow: View {
         }
     }
 
+    private func firstLogHandler(for frame: PlayerState) -> (() -> Void)? {
+        guard frame.first, !frame.isWaitingForLoadConfirmation, !showingHistory,
+              frame.isDialogueLogFrame || frame.canOpenDialogueLog else { return nil }
+        return {
+            if FirstLocalLaunch.isChecking {
+                writeDisplayConfigurationTrace("player_first_log_tab closing=\(frame.isDialogueLogFrame) steps=\(frame.status.steps)")
+            }
+            if frame.isDialogueLogFrame { send(.loadMenuEscape) }
+            else { send(.openDialogueLog(playback: frame.playbackIdentity, steps: frame.status.steps)) }
+        }
+    }
+
+    private func wheelHandler(for state: PlayerState) -> ((Int32) -> Void)? {
+        if state.isDialogueLogFrame { return { send(.scrollDialogueLog($0)) } }
+        if state.firstAlbumViewer {
+            return { delta in
+                if work == nil { send(.albumViewerKey(delta > 0 ? 0x400f0 : 0x400f1)) }
+            }
+        }
+        guard state.first, state.canOpenDialogueLog else { return nil }
+        return { delta in
+            if delta > 0 { send(.openDialogueLog(playback: state.playbackIdentity, steps: state.status.steps)) }
+        }
+    }
+
+    private func secondaryHandler(for state: PlayerState) -> (() -> Void)? {
+        if let cancel = state.firstMenuCancel { return { send(cancel) } }
+        if (state.first || state.fifth) && state.isDialogueLogFrame && !state.isWaitingForLoadConfirmation {
+            return { send(.loadMenuEscape) }
+        }
+        if (state.dialogueWindowHidden || state.dialogueAutoActive) && !state.isSystemLoadFrame {
+            return { send(.restoreDialogueWindow) }
+        }
+        if state.canHideFirstWindow { return { send(.toggleFirstWindow) } }
+        return nil
+    }
+
     private func upperDialogueMenuVisible(_ state: PlayerState) -> Bool {
         guard let point = canvasPointer, (0..<100).contains(point.y) else { return false }
         return !state.dialogueWindowHidden && !state.isSystemLoadFrame &&
@@ -7093,6 +7509,11 @@ struct PlayerWindow: View {
         // scripted UI checks. Manual window verification still uses hover.
         if ProcessInfo.processInfo.environment["MANGEKYOU_GUI_ACTIONS"]?.contains("do=") == true { return }
         #endif
+        // Resizing or switching spaces changes the local coordinates under a
+        // stationary cursor. Only genuine pointer motion ends key navigation.
+        if firstKeyFocus != nil, pendingFirstDisplay == nil, NSEvent.mouseLocation != firstKeyMouseLocation {
+            firstKeyFocus = nil
+        }
         canvasPointer = point
         updateHoveredButton(point, state: state)
         guard state.canStartFromTitle || state.fifthTitleMenu else { return }
@@ -7187,6 +7608,7 @@ struct PlayerWindow: View {
     }
 
     private func send(_ input: PlayerSession.Input) {
+        guard pendingFirstDisplay == nil else { return }
         let traceDisplayConfiguration = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1"
         if traceDisplayConfiguration, case .scriptButtonClick(let x, let y, let array, let index) = input {
             traceDisplayConfigurationEvent(
@@ -7198,6 +7620,13 @@ struct PlayerWindow: View {
                 "player_canvas_click_send=\(x),\(y) title_button:\(titleButton.map(String.init) ?? "nil") session:\(session != nil) work:\(work != nil) idle:\(runningIdleTimer) location:\(location?.sourceFile ?? "nil"):\(location?.lineNumber ?? 0) phase:\(state?.status.phase.rawValue ?? "nil")")
         }
         guard let session, !showingHistory else { return }
+        if let state, state.first, state.isSystemLoadFrame, !state.isWaitingForLoadConfirmation,
+           state.status.currentLocation?.sourceSHA256 == ScriptMachine.firstConfigurationPage,
+           case .scriptButtonClick(_, _, let array, 0) = input,
+           state.stopCallbackButtons.values.contains(where: { $0.array == array && $0.index == 0 }) {
+            if array == "font_configbutton" { settingsPanel = .typeface; return }
+            if array == "systembutton" { settingsPanel = .system; return }
+        }
         #if TITLE05_DESKTOP
         if let state, state.fifth, state.isSystemLoadFrame, !state.isWaitingForLoadConfirmation,
            state.status.currentLocation?.sourceSHA256 == "8683107c6c64219d222e04402d635b4d366b3968b7fb9d0b3fd0769e9729e462",
@@ -7210,8 +7639,9 @@ struct PlayerWindow: View {
             if (runningIdleTimer || (state?.isSystemLoadFrame == true && state?.status.phase == .waitingForEvent)),
                inputDuringIdleTimer == nil {
                 switch input {
-                case .scriptButtonClick, .scriptBarValueChange, .canvasClick, .windowViewButton, .restoreDialogueWindow, .windowTask,
-                     .loadMenuButton, .loadConfirmation, .loadMenuEscape:
+                case .scriptButtonClick, .scriptBarValueChange, .canvasClick, .windowViewButton, .restoreDialogueWindow,
+                     .toggleFirstWindow, .openDialogueLog, .windowTask,
+                     .loadMenuButton, .loadConfirmation, .loadMenuEscape, .firstMenuEscape, .albumViewerKey:
                     inputDuringIdleTimer = input
                     if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
                         traceDisplayConfigurationEvent(
@@ -7221,7 +7651,12 @@ struct PlayerWindow: View {
                         FileHandle.standardError.write(Data(
                             "player_script_button_queued=\(array):\(index) pointer:\(x),\(y)\n".utf8))
                     }
-                    work.cancel()
+                    // A music refresh may own a suspended ?sk callback. Let
+                    // that short event complete before replaying the input,
+                    // or the next click would run inside the old callback.
+                    if state?.first != true || (state?.musicRoom != true && state?.firstAlbumViewer != true) {
+                        work.cancel()
+                    }
                 default:
                     break
                 }
@@ -7251,6 +7686,8 @@ struct PlayerWindow: View {
             guard state?.isWaitingForLoadConfirmation == true else { return }
         case .loadMenuButton, .loadMenuEscape, .chooseFont:
             guard state?.isSystemLoadFrame == true else { return }
+        case .firstMenuEscape:
+            guard case .firstMenuEscape = state?.firstMenuCancel else { return }
         case .scriptBarValueChange(let handle, _):
             guard state?.soundmodeBarControls.contains(where: { $0.handle == handle }) == true,
                   state?.isWaitingForStartupBackupConfirmation != true else { return }
@@ -7268,7 +7705,7 @@ struct PlayerWindow: View {
         }
         idleVisuals?.cancel()
         switch input {
-        case .timerTick, .dialogueClock, .musicRefresh:
+        case .timerTick, .dialogueClock, .musicRefresh, .albumPointer:
             runningIdleTimer = true
         default:
             issue = nil
@@ -8055,6 +8492,7 @@ struct PlayerWindow: View {
         sceneAudioPlayer = nil
         sceneAudioID = nil
         pausedStoryVoice = nil
+        firstPausedTrack = nil
         buttonAudioTask?.cancel()
         buttonAudioTask = nil
         buttonAudioPlayer?.stop()
@@ -8306,13 +8744,13 @@ struct PlayerWindow: View {
         return samples
     }
 
-    private func sampledStreamPosition(_ player: AVAudioPlayer) throws -> (seconds: Double, milliseconds: Int32) {
+    private func sampledStreamPosition(_ player: AVAudioPlayer, held: Bool = false) throws -> (seconds: Double, milliseconds: Int32) {
         let position = player.currentTime
         let duration = player.duration
         // AVAudioPlayer can report the exact endpoint while it is still
         // playing. The stored millisecond must remain a valid seek on load.
         let lastMillisecond = (duration * 1000).rounded(.up) - 1
-        guard player.isPlaying, duration.isFinite, position >= 0, position <= duration,
+        guard (player.isPlaying || held), duration.isFinite, position >= 0, position <= duration,
               let milliseconds = Int32(exactly: min((position * 1000).rounded(.down), lastMillisecond)),
               milliseconds >= 0 else {
             throw ResourceError.rejected("player_stream_sample_outside_profile")
@@ -8432,7 +8870,9 @@ struct PlayerWindow: View {
                       audioPlaybackSteps[request.channel] == request.playbackStep else {
                     throw ResourceError.rejected("player_sound_position_identity_mismatch")
                 }
-                let position = try sampledStreamPosition(player).milliseconds
+                let held = next.first && firstPausedTrack != nil &&
+                    audioCompletions[request.channel]?.playbackID == firstPausedTrack
+                let position = try sampledStreamPosition(player, held: held).milliseconds
                 try await session.acknowledgeSoundPosition(position, for: request)
                 pending = nil
                 continue
@@ -8486,7 +8926,8 @@ struct PlayerWindow: View {
                         "player_save_audio_request channel=\(ScriptMachine.streamSaveChannelIndex(channel) ?? -1) kind=\(ScriptMachine.streamSaveChannelIndex(channel) == nil ? "direct" : "stream") source_sha256=\(source.rangeSHA256) preserve=\(next.soundPreservesPosition)\n".utf8))
                 }
                 let current = audio[channel]
-                let reuse = next.soundPreservesPosition && current?.isPlaying == true &&
+                let held = next.first && firstPausedTrack != nil && audioCompletions[channel]?.playbackID == firstPausedTrack
+                let reuse = next.soundPreservesPosition && (current?.isPlaying == true || held) &&
                     audioSources[channel] == source
                 let prepared = await session.takePreparedSaveAudio(channel: channel, source: source,
                                                                    identity: next.playbackIdentity)
@@ -8549,7 +8990,13 @@ struct PlayerWindow: View {
                 player.delegate = completion
                 if prepared == nil { completion.repeats.configure(next.soundRepeatCount, player: player) }
                 let alreadyStarted = prepared != nil && !next.fifth
-                guard alreadyStarted || reuse || player.play() else { throw ResourceError.rejected("player_audio_start_failed") }
+                guard alreadyStarted || (reuse && !held) || player.play() else { throw ResourceError.rejected("player_audio_start_failed") }
+                if held {
+                    firstPausedTrack = nil
+                    if FirstLocalLaunch.isChecking {
+                        writeDisplayConfigurationTrace("player_first_music_resumed reused=\(reuse) playing=\(player.isPlaying) at_ms=\(Int(player.currentTime * 1000))")
+                    }
+                }
                 if launch?.checkExperimentalSaveAdoption == true,
                    let position = next.soundSeeks[channel] ?? next.soundSeekSeconds[channel].map({
                        Int32(($0 * 1000).rounded(.toNearestOrEven))
@@ -8682,7 +9129,7 @@ struct PlayerWindow: View {
                    next.status.phase == .waitingForEvent {
                     FileHandle.standardError.write(Data("audit_skip_resumed=\(next.status.steps) choices=\(next.choices.count) messages=\(next.messages.count)\n".utf8))
                 }
-                if next.fifthMusicRoom, let seek = next.soundmodeBarControls.first(where: { $0.callbackName == "@@!seek" }) {
+                if next.musicRoom, let seek = next.soundmodeBarControls.first(where: { $0.callbackName == "@@!seek" }) {
                     FileHandle.standardError.write(Data("audit_seek=\(seek.value) maximum=\(seek.maximum)\n".utf8))
                 }
                 if next.status.phase == .waitingForEvent, !next.isSystemLoadFrame {
@@ -10212,7 +10659,12 @@ struct PlayerWindow: View {
                 let text = NSMutableAttributedString()
                 let musicCaption = state.fifth && layer.backgroundResource?.sourceSHA256 ==
                     "6bc736bafc4cd9201c690042ce31aab147a59d052a920212d6f043a4c673efc9"
-                let centered = musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog
+                // The first room creates SeekText as a 200×50 empty surface
+                // at (300,78) with a 14×14 font. Its periodic clear rewrites
+                // only the digits. Retain the original size above the rail.
+                let firstClock = state.first && state.musicRoom && layer.x == 300 && layer.y == 78 &&
+                    layer.backgroundResource == nil
+                let centered = firstClock || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog
                 for run in layer.runs {
                     if centered && run.horizontalAdvance != nil { continue }
                     if let advance = run.horizontalAdvance {
@@ -10231,7 +10683,7 @@ struct PlayerWindow: View {
                         }
                         continue
                     }
-                    let fontSize = max(1, CGFloat(musicCaption ? 16 : run.height) * viewport.scale)
+                    let fontSize = max(1, CGFloat(firstClock ? 14 : musicCaption ? 16 : run.height) * viewport.scale)
                     let baseFont = dialogueFont(run.fontName, size: fontSize)
                     let widthScale = CGFloat(run.width) / CGFloat(run.height)
                     let color = dialogueColor(run.colorARGB)
@@ -10399,6 +10851,17 @@ struct PlayerWindow: View {
                     continue
                 }
                 let isHovered = layer.id == hoveredButton && layer.hoverImage != nil
+                if let card = layer.firstThumbnail {
+                    var target = projectedContext(layer.priority)
+                    target.opacity = Double(layer.opacity) / 255
+                    let frame = isHovered ? card.hover : card.rest
+                    for (texture, offset) in [(frame, card.frameOffset), (layer.image, card.artOffset)] {
+                        let box = CGRect(x: CGFloat(layer.x) + offset.x, y: CGFloat(layer.y) + offset.y,
+                                         width: CGFloat(texture.width), height: CGFloat(texture.height))
+                        target.draw(Image(decorative: texture, scale: 1), in: viewport.displayRect(box))
+                    }
+                    continue
+                }
                 let raster = isHovered ? (layer.hoverImage ?? layer.image) : layer.image
                 // 0x54fe9c and 0x5345e0 select fractional sampling for filter 2.
                 let rasterImage = Image(decorative: raster, scale: 1)
@@ -10451,6 +10914,11 @@ struct PlayerWindow: View {
                     continue
                 }
                 layerContext.draw(image, in: frame)
+                if let caption = layer.firstCaption {
+                    let rect = CGRect(x: CGFloat(layer.x) - 150, y: CGFloat(layer.y) - CGFloat(caption.height) / 2,
+                                      width: CGFloat(caption.width), height: CGFloat(caption.height))
+                    layerContext.draw(Image(decorative: caption, scale: 1), in: viewport.displayRect(rect))
+                }
                 if isHovered, state.titleButtons[layer.id] != nil, let mark = layer.titleHoverMark {
                     let center = CGPoint(x: frame.minX - 30 * viewport.scale, y: frame.midY)
                     let width = CGFloat(mark.width) * viewport.scale
@@ -10611,6 +11079,7 @@ struct PlayerWindow: View {
                 "player_route_audio_removed channel=\(channel) sha256=\(source.rangeSHA256)\n".utf8))
         }
         let completion = audioCompletions.removeValue(forKey: channel)
+        if let id = completion?.playbackID, firstPausedTrack == id { firstPausedTrack = nil }
         completion?.channel = nil
         if let player = audio.removeValue(forKey: channel) {
             if let completion { completion.repeats.stop(player) }
@@ -10640,7 +11109,10 @@ struct PlayerWindow: View {
             audio[channel]?.pan = normalizedPan(pan)
         }
         for (channel, change) in next.soundVolumeChanges where channel != replacement {
-            applySoundChange(change, channel: channel, control: .volume, identity: next.playbackIdentity)
+            let pause = next.first && next.musicRoom && change.target == 0 &&
+                ScriptMachine.streamSaveChannelIndex(channel) == 0
+            applySoundChange(change, channel: channel, control: .volume, identity: next.playbackIdentity,
+                             pauseAfterFade: pause)
         }
         for (channel, change) in next.soundPanChanges where channel != replacement {
             applySoundChange(change, channel: channel, control: .pan, identity: next.playbackIdentity)
@@ -10655,7 +11127,7 @@ struct PlayerWindow: View {
     }
 
     private func applySoundChange(_ change: ScriptMachine.SoundControlChange, channel: UInt64,
-                                  control: SoundControl, identity: UUID) {
+                                  control: SoundControl, identity: UUID, pauseAfterFade: Bool = false) {
         let key = SoundFade(channel: channel, control: control)
         let previous = soundFades.removeValue(forKey: key)
         previous?.task.cancel()
@@ -10709,7 +11181,16 @@ struct PlayerWindow: View {
                        soundFades[currentKey]?.delayedControlStarted == false {
                         soundFades[currentKey]?.delayedControlStarted = true
                     }
-                    if sample.completed { break }
+                    if sample.completed {
+                        if pauseAfterFade && player.isPlaying {
+                            player.pause()
+                            firstPausedTrack = playbackID
+                            if FirstLocalLaunch.isChecking {
+                                writeDisplayConfigurationTrace("player_first_music_paused playing=\(player.isPlaying) at_ms=\(Int(player.currentTime * 1000))")
+                            }
+                        }
+                        break
+                    }
                     if elapsed >= .milliseconds(2000), elapsed < delay {
                         try await Task.sleep(for: delay - elapsed)
                     } else {
@@ -10768,6 +11249,24 @@ struct PlayerWindow: View {
     }
 
     private func show(_ next: PlayerState) {
+        // Keep the complete settings frame visible while AppKit changes the
+        // window. The intermediate snapshot has pending display transforms.
+        // Publish the newly resolved layers only after the host acknowledges.
+        if next.first, next.isSystemLoadFrame, next.status.phase == .waitingForEvent,
+           next.status.currentLocation?.sourceSHA256 == ScriptMachine.firstConfigurationPage,
+           state?.status.currentLocation?.sourceSHA256 == ScriptMachine.firstConfigurationPage,
+           let request = next.displayConfigurationHostRequest, request.refreshRequested,
+           request.fullScreen != nil {
+            pendingFirstDisplay = request
+            return
+        }
+        if let handle = firstKeyFocus,
+           next.playbackIdentity != state?.playbackIdentity ||
+           next.status.currentLocation?.sourceSHA256 != state?.status.currentLocation?.sourceSHA256 ||
+           next.isSystemLoadFrame != state?.isSystemLoadFrame || next.firstKeyAction(handle) == nil {
+            firstKeyFocus = nil
+            hoveredButton = nil
+        }
         state = next
         if !next.isSystemLoadFrame && next.sceneAudio?.id != sceneAudioID {
             sceneAudioPlayer?.stop()

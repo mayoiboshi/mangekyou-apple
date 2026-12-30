@@ -8,6 +8,115 @@ extension ScriptMachine {
             "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
     }
 
+    /// The original AVG callback reads sys ?ap on every tick and resumes
+    /// only at zero. The speaker's own channel can still defer the play.
+    mutating func advanceFirstDialogueWait(elapsed: Int32, clicked: Bool) {
+        guard usesFirstTitleWindow, isResearchMessageAutoWait else { return }
+        if clicked || (3...5).contains(storage.systemPlayMode) {
+            storage.systemAutoPlayValue = 0
+        } else if elapsed > 0, storage.systemPlayMode == 2 {
+            storage.systemAutoPlayValue = max(0, max(0, storage.systemAutoPlayValue) - elapsed)
+        }
+    }
+
+    package var acceptsFirstDialogueInput: Bool {
+        usesFirstTitleWindow && phase == .waitingForEvent && stopCallbackFrameDepth == nil &&
+            !isWaitingForStoryChoice && (isResearchMessageTextWait || isResearchMessageAutoWait) &&
+            storage.systemKeyEnabled != false
+    }
+
+    package var firstCanHideWindow: Bool {
+        guard acceptsFirstDialogueInput, !isDialogueWindowHidden,
+              let entry = storage.systemKeyBindings[0x10020] else { return false }
+        return asciiLower(entry.name) == "view"
+    }
+
+    package mutating func hideFirstDialogueWindow() throws {
+        guard firstCanHideWindow else { throw ResourceError.rejected("first_view_binding_unavailable") }
+        cancelLiveDialogueSkip()
+        storage.systemPlayMode = 1
+    }
+
+    package var firstCanOpenConfiguration: Bool {
+        guard acceptsFirstDialogueInput, !isDialogueWindowHidden,
+              let key = storage.systemKeyBindings[0x1001b],
+              asciiLower(key.name) == "config", key.target.map(asciiLower) == "@@!config",
+              case .object(let handle) = try? storage.readIndexed("SysButton", windowConfigurationIndex) else {
+            return false
+        }
+        return storage.enabledButtons.contains(handle) && storage.buttonIsKnownUnlocked(handle)
+    }
+
+    package static let firstConfigurationPage = "915835db552e4eb515a12a26a799ebc72737511cb129657191d7efca0a211872"
+    package static let firstMusicPage = "07f5a87383060824ff22bbce6be75ab0e60faa129e340dcc717f722a3b90eea8"
+    package static let firstAlbumPage = "96d6310a20d6b9cd5b186ff48d52ff02bdbfc2f0f61dc2d142375154c2977e68"
+    package static let firstReplayPage = "a07f9bb53532b2b906ae7dabdf35f215ec8050158a779a3b58534782d84b4a3d"
+
+    /// Each of these pages handles right click and Escape together in k2.
+    /// In particular, the music room stops a playing track on the first
+    /// cancel and only leaves the room on the next one.
+    package mutating func dispatchFirstMenuEscape() throws {
+        guard usesFirstTitleWindow, phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              let callback = researchStopCallbackLocation,
+              callback.sourceSHA256 == playbackStatus.currentLocation?.sourceSHA256,
+              [Self.firstConfigurationPage, Self.firstAlbumPage, Self.firstReplayPage,
+               Self.firstMusicPage].contains(callback.sourceSHA256),
+              stopCallback != nil, stopCallback == (try? program.label("@@!OnStopEvent")) else {
+            throw ResourceError.rejected("first_menu_escape_outside_profile")
+        }
+        try dispatchStopCallback()
+        pendingLoadEscape = true
+    }
+
+    package var firstDialogueFont: String? { Self.messageFontName(0, storage: storage) }
+
+    /// Expose only the live script's navigation bindings and enabled tab stops.
+    /// The player intersects these with its current visible hit regions.
+    package struct FirstMenuKeys: Sendable {
+        package let order: [UInt64: Int32]
+        package let movement: [Int32: Int]
+    }
+
+    package var firstMenuKeys: FirstMenuKeys? {
+        guard usesFirstTitleWindow, phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              !isDialogueWindowHidden, storage.systemKeyEnabled != false else { return nil }
+        var movement: [Int32: Int] = [:]
+        for key: Int32 in 0x25...0x28 {
+            guard let binding = storage.systemKeyBindings[key] else { continue }
+            switch asciiLower(binding.name) {
+            case "selecttabnext": movement[key] = 1
+            case "selecttabprev": movement[key] = -1
+            case "selecttab100next": movement[key] = 100
+            case "selecttab100prev": movement[key] = -100
+            default: break
+            }
+        }
+        guard !movement.isEmpty else { return nil }
+        let order = storage.buttonTabOrder.filter {
+            storage.enabledButtons.contains($0.key) && storage.buttonIsKnownUnlocked($0.key)
+        }
+        return order.isEmpty ? nil : FirstMenuKeys(order: order, movement: movement)
+    }
+
+    package mutating func chooseFirstDialogueFont(_ name: String?) throws {
+        guard usesFirstTitleWindow, phase == .waitingForEvent,
+              playbackStatus.currentLocation?.sourceSHA256 == Self.firstConfigurationPage,
+              stopCallbackButtons.values.contains(where: { $0.array == "font_configbutton" && $0.index == 0 })
+        else { throw ResourceError.rejected("first_font_menu_not_active") }
+        if let name {
+            guard (1...240).contains(name.utf8.count), !name.contains(where: { $0.isNewline || $0 == "\0" })
+            else { throw ResourceError.rejected("first_invalid_font_name") }
+            storage.fontOverrides["Font[0].Name"] = .string(name)
+        } else {
+            storage.fontOverrides.removeValue(forKey: "Font[0].Name")
+        }
+    }
+
+    static let firstLogLayout = "94194b4098f29f55ea10745c9fa831e26e3003dbd9fcbc1fd24460dbfc265c22"
+    package static let firstLogScript = "5c30a965200d9be73cf499fd79e210e3c21382413b3731642ddb88d624bc75d6"
+    package static let firstLogTrack = "73ac52d7234986200436c35c4bdec151b82ca9c9458c5f35db3d607a72aa1227"
+    static let firstLogKnob = "c64cf403e65ad428b56b8414b91eec36972683bc9b9cbd909f4937d70d1ce348"
+
     package static let firstConfigurationFontPreview =
         "427c9c751aca19b3d1ff8cf3094b906fc2ac08518dd93b5db46b805a964cbbbc"
     package static let firstConfigurationOpacityPreview =

@@ -122,6 +122,7 @@ extension ScriptMachine {
         public let maximum: Int32
         public let locked: Bool
         public let knobOffset: Int32
+        package var railHeight: Int32 { track.sourceSHA256 == ScriptMachine.firstLogTrack ? 550 : Self.trackHeight }
     }
 
     public var dialogueLogScrollbar: DialogueLogScrollbar? {
@@ -129,11 +130,12 @@ extension ScriptMachine {
               let bar = storage.bars[handle], bar.enabled, bar.resourceLoadMode == 1,
               bar.userStrings[0].map(asciiLower) == "@@!bar", bar.resources.count == 3,
               let knob = bar.resources[0], let track = bar.resources[1], bar.resources[2] == nil,
-              knob.sourceSHA256 == "f4f238be53e65eddc88edea69066997baae63ca63ca4f0c409cd4010685dbc0f",
-              track.sourceSHA256 == "49a4d1956f6081a3942a2c1bbe78e5f273f7994613c29546e03f6cd28c17c879",
+              (knob.sourceSHA256 == "f4f238be53e65eddc88edea69066997baae63ca63ca4f0c409cd4010685dbc0f" &&
+               track.sourceSHA256 == "49a4d1956f6081a3942a2c1bbe78e5f273f7994613c29546e03f6cd28c17c879") ||
+              (usesFirstTitleWindow && knob.sourceSHA256 == Self.firstLogKnob && track.sourceSHA256 == Self.firstLogTrack),
               let placement = bar.placementSet ? bar.placement : bar.dialogueLogPlacement,
               let geometry = BarPointerGeometry(knobLength: DialogueLogScrollbar.knobHeight,
-                                                trackLength: DialogueLogScrollbar.trackHeight, maximum: bar.maximum),
+                                                trackLength: track.sourceSHA256 == Self.firstLogTrack ? 550 : DialogueLogScrollbar.trackHeight, maximum: bar.maximum),
               let ratio = BarMotionSampling.animationTime(start: bar.transitionStart, target: bar.value,
                   maximum: bar.maximum, duration: max(0, bar.transition), remaining: bar.transitionRemaining,
                   animationDuration: 1, easing: .power) else { return nil }
@@ -150,7 +152,7 @@ extension ScriptMachine {
         }
         guard !scrollbar.locked, scrollbar.maximum > 0,
               let geometry = BarPointerGeometry(knobLength: DialogueLogScrollbar.knobHeight,
-                                                trackLength: DialogueLogScrollbar.trackHeight, maximum: scrollbar.maximum),
+                                                trackLength: scrollbar.railHeight, maximum: scrollbar.maximum),
               let value = geometry.value(pointer: y, origin: scrollbar.y, rounding: .nearestEven),
               value != scrollbar.value else { return false }
         try dispatchStopCallback()
