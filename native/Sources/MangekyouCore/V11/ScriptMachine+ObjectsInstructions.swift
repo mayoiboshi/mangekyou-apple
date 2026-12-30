@@ -62,7 +62,12 @@ extension ScriptMachine {
             guard case .name(let name) = try ScriptExpression.parse(record.field(slot)) else {
                 throw ResourceError.rejected("delete_requires_named_binding")
             }
-            try step.storage.deleteGlobalBinding(name)
+            // The first configuration reset reads its defaults into a local
+            // list before releasing it. It is never a user save or a global.
+            let defaults = record.location.sourceSHA256 == Self.firstConfigurationPage &&
+                (record.location.lineNumber == 239 || record.location.lineNumber == 245) &&
+                asciiLower(name) == "sl" && usesFirstTitleWindow
+            try step.storage.deleteGlobalBinding(name, allowLocalList: defaults)
         }
         step.action = "global_binding_delete_candidate"
     }
@@ -230,6 +235,14 @@ extension ScriptMachine {
     mutating func initializeObject(_ step: inout ScriptStep, command: String) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "i", isLinkedLogTask, usesFirstTitleWindow,
+           record.location.sourceSHA256 == Self.firstLogLayout, record.location.lineNumber == 79,
+           entryScope.count == 1, let id = entryScope.first, step.storage.bars[id] != nil {
+            try record.arity(0)
+            step.storage.bars[id] = .init()
+            step.action = "first_log_scrollbar_initialize"
+            return
+        }
         if entryScope == [ScriptStorage.pathHandle] {
             guard var activeRepository = step.repository else { throw ResourceError.rejected("module_catalog_required") }
             defer { step.repository = activeRepository }

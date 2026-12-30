@@ -625,7 +625,7 @@ struct ScriptStorage: Sendable {
         if key == Self.pathName || key == Self.imagePoolName || (key == Self.systemDataName && readOnlySystemBank != nil) { return 1 }
         return frames.last?.locals[key] != nil ? 3 : global[key] != nil ? 2 : (system[key] != nil || key == Self.cameraName || key == Self.replacementName || key == Self.inputName || key == Self.configName || key == Self.temporaryDataName || key == Self.memoryDataName || key == Self.saveDataName || key == Self.miscName || key == Self.dialogueLogName || key == Self.lineLogName || key == Self.fileLogName || key == Self.dialogName || key == Self.systemKeyName || key == Self.systemName || key == Self.saveLockName || key == Self.loadLockName || key == Self.skipLockName || key == Self.autoLockName || key == Self.screenLockName || key == Self.soundEffectTypeName || key == Self.outQuartName || key == Self.linearMotionName || key == Self.effectName || key == Self.soundName || key == Self.directSoundName) ? 1 : 0
     }
-    mutating func deleteGlobalBinding(_ name: String) throws {
+    mutating func deleteGlobalBinding(_ name: String, allowLocalList: Bool = false) throws {
         let key = Data(asciiLower(name).utf8)
         // 0x69f03a returns without deleting when lookup finds no binding.
         if lookupCategory(name) == 0 { return }
@@ -635,7 +635,8 @@ struct ScriptStorage: Sendable {
                 // The native local-frame deletion path (0x69f074) also handles the
                 // temporary image allocated by the log jump's load transition.
                 guard local.elements.count == 1, !local.explicitArray,
-                      case .object(let handle) = local.first, images[handle] != nil || messages[handle] != nil,
+                      case .object(let handle) = local.first,
+                      images[handle] != nil || messages[handle] != nil || (allowLocalList && lists[handle] != nil),
                       !frames[frame].objectAliases.contains(key),
                       !global.values.contains(where: { $0.elements.contains(.object(handle)) }),
                       !frames.contains(where: { scope in

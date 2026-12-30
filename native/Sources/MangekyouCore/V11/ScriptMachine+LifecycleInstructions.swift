@@ -283,10 +283,14 @@ extension ScriptMachine {
             throw ResourceError.rejected("system_restart_requires_repository")
         }
         defer { step.repository = activeRepository }
-        if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil,
-           ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
-              .contains(asciiLower(record.location.sourceFile)),
-           record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
+        let resetFile = asciiLower(record.location.sourceFile)
+        let firstReset = usesFirstTitleWindow && resetFile == "data7.pack/script/sequence/onreset.s" &&
+            record.location.lineNumber == 14 &&
+            record.location.sourceSHA256 == "66db5783c17bb4cd140e51a9249f50e6842963c37f5f473372ff9caf74732337"
+        let standardReset = ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
+            .contains(resetFile) &&
+            record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"
+        if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil, firstReset || standardReset {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true
             phase = .finished
