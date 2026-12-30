@@ -6375,7 +6375,7 @@ struct PlayerWindow: View {
     @AppStorage("player.isMuted") private var isMuted = false
     @State private var showingDiagnostics = false
     @AppStorage("player.fifth.useImportedSaves") private var preferImported = false
-    private struct ReplayConfiguration {
+    private struct ReplayConfiguration: Sendable {
         let assets: SafeDirectory
         let replay: URL
         let game: URL
@@ -6581,21 +6581,21 @@ struct PlayerWindow: View {
                     let onChinese = active == chinese
                     playbackItems.append(.init(id: "player.story.zh", title: "简体中文（独立进度）",
                         enabled: work == nil && !onChinese, isSelected: onChinese) {
-                        switchFifthBank(to: .chinese)
+                        switchPlayback(to: .fifthBank(.chinese))
                     })
                     playbackItems.append(.init(id: "player.story.ja", title: "日本語（独立进度）",
                         enabled: work == nil && onChinese, isSelected: !onChinese) {
-                        switchFifthBank(to: .local)
+                        switchPlayback(to: .fifthBank(.local))
                     })
                 } else {
                     let onCopy = active.lastPathComponent == "OriginalProgress"
                     playbackItems.append(.init(id: "player.saveBank.local", title: "本机独立进度",
                         enabled: work == nil && onCopy, isSelected: !onCopy) {
-                        if onCopy { switchFifthBank(to: .local) }
+                        if onCopy { switchPlayback(to: .fifthBank(.local)) }
                     })
                     playbackItems.append(.init(id: "player.saveBank.copy", title: "原版进度副本",
                         enabled: work == nil && !onCopy, isSelected: onCopy) {
-                        if !onCopy { switchFifthBank(to: .imported) }
+                        if !onCopy { switchPlayback(to: .fifthBank(.imported)) }
                     })
                 }
             }
@@ -6625,7 +6625,7 @@ struct PlayerWindow: View {
                 languages.append(.init(id: "player.first.language." + choice.rawValue,
                     title: choice.label, enabled: frame.canStartFromTitle && !frame.isSystemLoadFrame &&
                         work == nil && selected != choice, isSelected: selected == choice) {
-                    switchFirstLanguage(to: choice)
+                    switchPlayback(to: .firstLanguage(choice))
                 })
             }
         }
@@ -7922,7 +7922,8 @@ struct PlayerWindow: View {
         }
         if (name == "copybank" || name == "localbank" || name == "chinesebank"), current.canStartFromTitle {
             auditInputIndex += 1
-            switchFifthBank(to: name == "copybank" ? .imported : (name == "chinesebank" ? .chinese : .local))
+            let bank: FifthSaveLibrary.Bank = name == "copybank" ? .imported : (name == "chinesebank" ? .chinese : .local)
+            switchPlayback(to: .fifthBank(bank))
             return
         }
         let input: PlayerSession.Input?
@@ -8470,97 +8471,86 @@ struct PlayerWindow: View {
         }
     }
 
-    private func switchFirstLanguage(to language: FirstLanguage) {
-        guard FirstLocalLaunch.isBundled, let session, let frame = state, frame.first, frame.canStartFromTitle,
-              !frame.isSystemLoadFrame, work == nil, !showingHistory, settingsPanel == nil,
-              (language == .chinese) != frame.firstChinese else { return }
-        let id = UUID()
-        let testSlots = FirstLocalLaunch.isChecking ? launch?.saveURL : nil
-        idleVisuals?.cancel()
-        workID = id
-        work = Task {
-            do {
-                let request = Task.detached(priority: .userInitiated) {
-                    try FirstLocalLaunch.load(language: language, testSlots: testSlots)
-                }
-                let next = try await request.value
-                let assets = try SafeDirectory(next.assets)
-                guard workID == id, let saves = next.saveURL,
-                      saves.standardizedFileURL != currentReplay?.saveURL?.standardizedFileURL else {
-                    finishWork(id)
-                    return
-                }
-                try Task.checkCancellation()
-                if let reason = try await session.cleanShutdownForWindowClose(identity: frame.playbackIdentity,
-                                                                             steps: frame.status.steps) {
-                    throw ResourceError.rejected(reason)
-                }
-                guard workID == id else { return }
-                work = nil
-                stopSession()
-                titleMenuVisible = nil
-                startedFromLaunch = false
-                launchClicks = 0
-                checkedText.removeAll()
-                openReplay(assets: assets, replayURL: next.replay, gameURL: next.game,
-                           ffmpeg: next.ffmpeg, saveURL: saves)
-            } catch {
-                guard workID == id else { return }
-                issue = "无法切换语言，请检查补丁和本机配置。\n\(Self.playbackMessage(String(describing: error)))"
-                finishWork(id)
-            }
-        }
+    private enum PlaybackTarget: Sendable {
+        case firstLanguage(FirstLanguage)
+        case fifthBank(FifthSaveLibrary.Bank)
     }
 
-    private enum FifthBank: Sendable { case local, imported, chinese }
+    private func switchPlayback(to target: PlaybackTarget) {
+        guard let session, let current = currentReplay, let frame = state, work == nil,
+              frame.canStartFromTitle, !frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation,
+              !showingHistory, settingsPanel == nil else { return }
 
-    private func switchFifthBank(to bank: FifthBank) {
-        guard let current = currentReplay, let main = launch?.saveURL, let session, work == nil,
-              let frame = state, frame.fifthTitleMenu, frame.canStartFromTitle,
-              !frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation else { return }
-        let chinese = launch?.simplifiedChineseSaves
-        guard bank != .imported || chinese == nil else { return }
-        let folders = FifthSaveLibrary(game: current.game, local: main)
+        // Resolve the new profile and bank before asking the running session to save.
+        let prepare: @Sendable () throws -> (replay: URL, saves: URL)
+        let chineseSaves = launch?.simplifiedChineseSaves
+        switch target {
+        case .firstLanguage(let language):
+            guard FirstLocalLaunch.isBundled, frame.first,
+                  (language == .chinese) != frame.firstChinese else { return }
+            let testSlots = FirstLocalLaunch.isChecking ? launch?.saveURL : nil
+            prepare = {
+                let next = try FirstLocalLaunch.load(language: language, testSlots: testSlots)
+                // Both languages must refer to the same mounted game and media tools.
+                guard let saves = next.saveURL, next.assets.path == current.assets.root.path,
+                      next.game.path == current.game.path, next.ffmpeg.path == current.ffmpeg.path else {
+                    throw ResourceError.rejected("first_mount_changed")
+                }
+                return (next.replay, saves)
+            }
+        case .fifthBank(let bank):
+            guard frame.fifthTitleMenu, let local = launch?.saveURL,
+                  bank != .imported || chineseSaves == nil else { return }
+            let folders = FifthSaveLibrary(game: current.game, local: local)
+            prepare = { (current.replay, try folders.select(bank, chinese: chineseSaves)) }
+        }
+
         let id = UUID()
         idleVisuals?.cancel()
         workID = id
         work = Task {
+            defer { finishWork(id) }
             do {
                 let request = Task.detached(priority: .userInitiated) {
-                    switch bank {
-                    case .imported: return try folders.selectCopy()
-                    case .local: return try SafeDirectory(main).root
-                    case .chinese:
-                        guard let chinese else { throw ResourceError.rejected("fifth_chinese_bank_invalid") }
-                        return try SafeDirectory(chinese).root
-                    }
+                    try Task.checkCancellation()
+                    return try prepare()
                 }
-                let destination = try await withTaskCancellationHandler {
+                let next = try await withTaskCancellationHandler {
                     try await request.value
                 } onCancel: { request.cancel() }
                 try Task.checkCancellation()
-                guard workID == id, destination.standardizedFileURL != current.saveURL?.standardizedFileURL else {
-                    finishWork(id)
-                    return
-                }
+                guard workID == id,
+                      next.saves.standardizedFileURL.path != current.saveURL?.standardizedFileURL.path else { return }
                 if let reason = try await session.cleanShutdownForWindowClose(identity: frame.playbackIdentity,
                                                                              steps: frame.status.steps) {
                     throw ResourceError.rejected(reason)
                 }
                 try Task.checkCancellation()
-                if chinese == nil, FifthLocalLaunch.isBundled && !FifthLocalLaunch.selfCheck { preferImported = bank == .imported }
-                #if TITLE05_CHECKS
-                FileHandle.standardError.write(Data("audit_selected_copy=\(bank == .imported)\n".utf8))
-                #endif
+                guard workID == id else { return }
+                if case .fifthBank(let bank) = target {
+                    if chineseSaves == nil, FifthLocalLaunch.isBundled, !FifthLocalLaunch.selfCheck {
+                        preferImported = bank == .imported
+                    }
+                    #if TITLE05_CHECKS
+                    FileHandle.standardError.write(Data("audit_selected_copy=\(bank == .imported)\n".utf8))
+                    #endif
+                }
                 work = nil
                 stopSession()
-                openReplay(assets: current.assets, replayURL: current.replay, gameURL: current.game,
-                           ffmpeg: current.ffmpeg, saveURL: destination)
+                openReplay(assets: current.assets, replayURL: next.replay, gameURL: current.game,
+                           ffmpeg: current.ffmpeg, saveURL: next.saves)
+            } catch is CancellationError {
+                return
             } catch {
-                guard workID == id else { return }
-                issue = "无法切换存档，原版文件保持不变。\n\(Self.playbackMessage(String(describing: error)))"
-                FileHandle.standardError.write(Data("player_copy_switch_error=\(error)\n".utf8))
-                finishWork(id)
+                guard workID == id, !Task.isCancelled else { return }
+                let detail = Self.playbackMessage(String(describing: error))
+                switch target {
+                case .firstLanguage:
+                    issue = "无法切换语言，请检查补丁和本机配置。\n\(detail)"
+                case .fifthBank:
+                    issue = "无法切换存档，原版文件保持不变。\n\(detail)"
+                    FileHandle.standardError.write(Data("player_copy_switch_error=\(error)\n".utf8))
+                }
             }
         }
     }
@@ -11823,6 +11813,7 @@ struct PlayerWindow: View {
                 launchClicks = 0
                 observedOpacity = false
                 loggedLayerIssues.removeAll()
+                checkedText.removeAll()
                 choiceCursor = 0
                 session = opened
                 saveImportIssues = opened.saveImportIssues
