@@ -52,6 +52,7 @@ final class ThirdSceneStream: @unchecked Sendable {
     private var next: Int64 = 0
     private var lastIndex: Int64?
     private var lastFrame: CGImage?
+    private var activity: NSObjectProtocol?
     private var frameBytes: Int { width * height * 4 }
 
     init(_ source: ScriptLocation, timing: Timing, assets: SafeDirectory, ffmpeg: URL) throws {
@@ -88,7 +89,20 @@ final class ThirdSceneStream: @unchecked Sendable {
     func stop() {
         lock.lock()
         defer { lock.unlock() }
+        setClockActive(false)
         reset()
+    }
+
+    private func setClockActive(_ active: Bool) {
+        if active && activity == nil {
+            // Scope the activity to an advancing texture, without inhibiting
+            // system sleep or changing the user's power configuration.
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
+                                                             reason: "Presenting animated scene textures")
+        } else if !active, let token = activity {
+            ProcessInfo.processInfo.endActivity(token)
+            activity = nil
+        }
     }
 
     private func reset() {
@@ -164,11 +178,12 @@ final class ThirdSceneStream: @unchecked Sendable {
         return data
     }
 
-    func frame(at index: Int64) throws -> CGImage {
+    func frame(at index: Int64, advancing: Bool) throws -> CGImage {
         lock.lock()
         defer { lock.unlock() }
         guard (0..<frames).contains(index) else { throw ResourceError.rejected("third_scene_frame_index") }
         do {
+            setClockActive(advancing)
             if index == lastIndex, let lastFrame { return lastFrame }
             if index < next || index - next > frameRate { reset() }
             if reader == nil { try start(from:index) }
@@ -191,6 +206,7 @@ final class ThirdSceneStream: @unchecked Sendable {
             lastFrame = image
             return image
         } catch {
+            setClockActive(false)
             reset()
             throw error
         }

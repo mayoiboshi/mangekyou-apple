@@ -1182,7 +1182,7 @@ private actor PlayerSession {
             await present(frame)
             samples += 1
             let target = min(track.duration, elapsed + 16)
-            try await clock.sleep(until: origin.advanced(by: .milliseconds(Int64(target))))
+            try await clock.sleep(until: origin.advanced(by: .milliseconds(Int64(target))), tolerance: .milliseconds(1))
             let wall = origin.duration(to: clock.now) / .milliseconds(1)
             let now = Int32(min(Double(track.duration), max(wall.rounded(), Double(target))))
             try machine.advancePlacementClock(ticks: now - elapsed)
@@ -1891,9 +1891,11 @@ private actor PlayerSession {
             textureMovies[source] = decoder
         }
         let index = decoder.index(for: layer)
-        let image = try decoder.frame(at: index)
+        let held = ThirdSceneStream.boundPlayers.contains(layer.resource.sourceSHA256) && index == decoder.frames-1
+        let image = try decoder.frame(at: index, advancing: !accelerated && layer.motionIsAdvancing && !held)
         if ThirdDesktop.check != nil, lastTextureFrame[layer.id] != index {
-            let line = "third_video=\(source.sourceSHA256) rate=\(timing.rate) frames=\(timing.frames) tick=\(layer.motionElapsedTicks ?? 0) index=\(index)\n"
+            let tick = layer.standaloneVideoLayerTicks ?? layer.motionElapsedTicks ?? 0
+            let line = "third_video=\(source.sourceSHA256) rate=\(timing.rate) frames=\(timing.frames) tick=\(tick) index=\(index) bound=\(ThirdSceneStream.boundPlayers.contains(layer.resource.sourceSHA256))\n"
             FileHandle.standardError.write(Data(line.utf8))
         }
         lastTextureFrame[layer.id] = index
@@ -2297,6 +2299,14 @@ private actor PlayerSession {
     private func displaySample() -> DisplaySample {
         #if TITLE03_DESKTOP
         if thirdTitle, let plane = machine.desktopPlane() {
+            if ThirdDesktop.check == "journey" {
+                for (handle, angle) in plane.rolls {
+                    if let sample = machine.desktopPlacement(handle) {
+                        let line = "third_roll=\(handle) angle=\(angle) tick=\(sample.elapsed) duration=\(sample.duration) mode=\(sample.mode) sx=\(sample.scale.x) sy=\(sample.scale.y)\n"
+                        FileHandle.standardError.write(Data(line.utf8))
+                    }
+                }
+            }
             if ThirdDesktop.check != nil, plane.depth != 0 || plane.objects != 0 || !plane.transforms.isEmpty {
                 let depth = plane.depth.map { String($0) } ?? "interpolating"
                 let line = "third_camera_z=\(depth) objects=\(plane.objects) transformed=\(plane.transforms.count)\n"
@@ -3591,7 +3601,7 @@ private actor PlayerSession {
             var position: SIMD2<Float>?
             var scale: SIMD2<Float>?
             #if TITLE03_DESKTOP
-            if let pose = machine.desktopPortraitPlacement(layer.id) {
+            if let pose = machine.desktopPlacement(layer.id), pose.roll == 0 {
                 position = pose.position
                 scale = pose.scale
                 if ThirdDesktop.check == "journey", pose.elapsed > 0 {
@@ -4139,7 +4149,7 @@ private actor PlayerSession {
         machine.cancelLiveDialogueSkip()
     }
 
-    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, openingOverlapOpacity: UInt8?, timerDue: Bool, automaticDialogue: Bool, timedImageLayers: [PlayerLayer], transforms: [UInt64: CGAffineTransform])? {
+    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, openingOverlapOpacity: UInt8?, timerDue: Bool, automaticDialogue: Bool, timedImageLayers: [PlayerLayer], transforms: [UInt64: CGAffineTransform], rolls: [UInt64: Double])? {
         // The load screen is rendered by a separate machine with its own layer IDs.
         guard !Task.isCancelled, !accelerated, systemLoadTask == nil, machine.moviePlaybackRequest == nil,
               machine.phase == .waitingForEvent || (machine.phase == .waiting && machine.clickWaitRemaining == -1),
@@ -4251,7 +4261,7 @@ private actor PlayerSession {
                 Set(layers.filter { (textEffectTime($0) ?? 0) >= 1000 }.map(\.id)),
                 cutinID.flatMap { id in layers.first { $0.id == id }.flatMap(cutinLayer) },
                 machine.savedCaptureFade?.opacity, openingPresentationPending ? machine.linearSceneOverlap?.opacity : nil,
-                machine.ticksUntilTimer == 0, isAutomaticDialogueWait, timedImageLayers, sampled.transforms)
+                machine.ticksUntilTimer == 0, isAutomaticDialogueWait, timedImageLayers, sampled.transforms, sampled.rolls)
     }
 
     func reachChoiceTimerDeadline() throws -> Int32 {
@@ -4286,7 +4296,7 @@ private actor PlayerSession {
                   machine.currentStoryDialoguePosition == story, start.duration(to: .now) < .seconds(600) else {
                 throw ResourceError.rejected("third_voice_owner_changed")
             }
-            try await Task.sleep(for: .milliseconds(16))
+            try await ContinuousClock().sleep(until: last.advanced(by: .milliseconds(16)), tolerance: .milliseconds(1))
             try Task.checkCancellation()
             let now = ContinuousClock.now
             let delta = Int32(min(1000, max(1, (last.duration(to: now) / .milliseconds(1)).rounded())))
@@ -5222,6 +5232,8 @@ private actor PlayerSession {
         #if TITLE03_DESKTOP
         if thirdTransition != nil, (try? machine.desktopTransition()) != nil { return true }
         if thirdTitle && machine.hasAdvancingImage(sourceSHA256: ThirdComposites.interlude) { return true }
+        // A cut can move a background without starting any dissolve.
+        if thirdTitle && thirdInsideStory && ThirdDesktop.check == "journey" { return true }
         #endif
         if machine.executedSteps == 0,
            restoredDisplay != nil || machine.staticImageLayers.contains(where: { $0.opacity > 0 }) { return true }
@@ -5251,6 +5263,10 @@ private actor PlayerSession {
             if sampleAccelerated, thirdTitle, machine.hasAdvancingImage(sourceSHA256: ThirdComposites.interlude) {
                 return min(ticks, 250)
             }
+            if sampleAccelerated, thirdTitle && thirdInsideStory && ThirdDesktop.check == "journey" {
+                let endpoint = machine.ticksUntilPlacementEndpoint ?? ticks
+                return min(ticks, max(1, endpoint), 75)
+            }
             #endif
             return sampleAccelerated ? min(16, ticks) : ticks
         }
@@ -5268,7 +5284,7 @@ private actor PlayerSession {
             let remainingSleep = Double(frameTicks) / 1000 -
                 (ProcessInfo.processInfo.systemUptime - frameStart)
             if remainingSleep > 0 {
-                try await Task.sleep(for: .seconds(remainingSleep))
+                try await Task.sleep(for: .seconds(remainingSleep), tolerance: thirdTitle ? .milliseconds(1) : nil)
             }
             try Task.checkCancellation()
             let elapsed = (ProcessInfo.processInfo.systemUptime - frameStart) * 1000
@@ -7003,8 +7019,9 @@ struct PlayerWindow: View {
                 var dialogueTicks: Int32 = 0
                 while !Task.isCancelled {
                     do {
-                        if state?.canStartFromTitle == true {
-                            try await clock.sleep(until: lastTick.advanced(by: .milliseconds(16)))
+                        if state?.canStartFromTitle == true || ThirdDesktop.bundled {
+                            try await clock.sleep(until: lastTick.advanced(by: .milliseconds(16)),
+                                                  tolerance: ThirdDesktop.bundled ? .milliseconds(1) : nil)
                         } else {
                             try await Task.sleep(for: .milliseconds(16))
                         }
@@ -7062,6 +7079,7 @@ struct PlayerWindow: View {
                         }
                         guard let layer = values.layers[next.layers[index].id] else { continue }
                         next.layers[index].cameraTransform = values.transforms[layer.id] ?? .identity
+                        next.layers[index].objectRoll = values.rolls[layer.id] ?? 0
                         if next.layers[index].isAdditiveParticleOverlay {
                             next.layers[index].priority = layer.priority
                             continue
@@ -7229,8 +7247,17 @@ struct PlayerWindow: View {
             let item = AVPlayerItem(url: movie.url)
             let player = AVPlayer(playerItem: item)
             let thirdIntro = ThirdDesktop.bundled && next.cutinSource?.range.sha256 == ThirdDesktop.introMovie
-            player.isMuted = !thirdIntro || ThirdDesktop.check != nil
-            if thirdIntro { player.volume = masterGain * normalizedVolume(next.buses.movie) }
+            // These are image layers, not movie commands. Title/main.s
+            // starts the carriage, wind and BGM on its own channels.
+            // The embedded track overlaps the carriage cue. Follow the
+            // script mixer, as on the standalone carriage texture.
+            player.isMuted = true
+            if thirdIntro, ThirdDesktop.check != nil {
+                let cue = audioSources.values.contains {
+                    $0.sourceSHA256 == "f90e185aa901ed3fadde928c63ebf68f3af553ec769fcbacc3509adb26663c12"
+                }
+                FileHandle.standardError.write(Data("third_title_audio=script carriage=\(cue) embeddedMuted=\(player.isMuted)\n".utf8))
+            }
             cutinVideo = player
             let identity = ObjectIdentifier(item)
             cutinStatus = item.observe(\.status, options: [.initial, .new]) { item, _ in
@@ -7358,7 +7385,6 @@ struct PlayerWindow: View {
 
     private func applyMasterVolume() {
         let master = masterGain
-        if ThirdDesktop.bundled { cutinVideo?.volume = master * normalizedVolume(busLevels[4] ?? 256) }
         if let buttonAudioPlayer, buttonAudioPlayer.volume != master * buttonGain {
             buttonAudioPlayer.volume = master * buttonGain
         }

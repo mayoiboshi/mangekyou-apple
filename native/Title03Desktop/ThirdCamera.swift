@@ -5,11 +5,11 @@ import CoreGraphics
 // front-facing camera keeps Z separate from the authored draw priority.
 // The VM, checkpoint encoder and CLI continue to see the original pose.
 extension ScriptMachine {
-    /// A timed placement may outlive the current action. Read its original
-    /// endpoints even when motion_basicset switches to the idle drawing key.
+    /// A timed placement may outlive the current action. Read the original
+    /// endpoints together so the translation, scale and roll share a phase.
     /// Never commit a presentation sample to the script or its checkpoints.
-    package func desktopPortraitPlacement(_ handle: UInt64)
-        -> (mode: UInt8, position: SIMD2<Float>, scale: SIMD2<Float>, elapsed: Int32, duration: Int32)? {
+    package func desktopPlacement(_ handle: UInt64)
+        -> (mode: UInt8, position: SIMD2<Float>, scale: SIMD2<Float>, roll: Double, elapsed: Int32, duration: Int32)? {
         guard nativeCommandProfile == .title03,
               let image = storage.images[handle], let origin = image.placement, origin.count == 3,
               storage.visualAnchorNames[handle] == nil,
@@ -19,7 +19,8 @@ extension ScriptMachine {
               let end = motion.destinationTransform else { return nil }
         let start = image.transform ?? .identity
         func planar(_ value: ScriptStorage.ImageTransform) -> Bool {
-            guard value.loop == 0, value.rotation == [0, 0, 0] else { return false }
+            guard value.loop == 0, value.rotation.count == 3,
+                  value.rotation[0] == 0, value.rotation[1] == 0 else { return false }
             return value.scale.count == 3 && value.scale[2] == 100
         }
         guard planar(start), planar(end) else { return nil }
@@ -29,6 +30,8 @@ extension ScriptMachine {
         let t = motion.quantizedProgress
         let weight: Double?
         switch mode {
+        case 0:
+            weight = motion.elapsed == motion.duration ? 1 : 0
         case 1, 3, 7:
             weight = nil  // Use the same rounding and phase as the V5 sampler.
         case 4:
@@ -53,7 +56,9 @@ extension ScriptMachine {
         let scale = SIMD2(axis(start.scale[0], end.scale[0]), axis(start.scale[1], end.scale[1]))
         guard abs(position.x) <= 32_768, abs(position.y) <= 32_768,
               abs(scale.x) <= 6400, (0...6400).contains(scale.y) else { return nil }
-        return (mode, position, scale, motion.elapsed, motion.duration)
+        let roll = Double(axis(start.rotation[2], end.rotation[2]))
+        guard roll.isFinite else { return nil }
+        return (mode, position, scale, roll, motion.elapsed, motion.duration)
     }
 
     package func desktopPlane() -> (view: ScriptMachine, transforms: [UInt64: CGAffineTransform],
@@ -130,9 +135,35 @@ extension ScriptMachine {
         flat.storage.cameraEasingState = .init()
         var depths = 0
         var rolls: [UInt64: Double] = [:]
+        var localTransforms: [UInt64: CGAffineTransform] = [:]
         for (handle, image) in storage.images where image.isDrawable {
-            guard let p = image.transform, p.scale.count == 3, p.scale[2] == 100,
+            let p = image.transform ?? .identity
+            guard p.scale.count == 3, p.scale[2] == 100,
                   p.rotation.count == 3, p.rotation[0] == 0, p.rotation[1] == 0, p.loop == 0 else { continue }
+            // Raster backgrounds may rotate AND zoom during a wait (k08_01).
+            // The flat copy supplies an integral anchor. Project the residual
+            // translation and exact scale before the parent camera. Retain
+            // the script's signed roll, including sweeps larger than 180°.
+            if let target = storage.placementTransitions[handle]?.destinationTransform,
+               p.rotation != target.rotation || p.scale != target.scale || p.depth != target.depth,
+               let path = image.resource?.sourceFile.lowercased(),
+               path.hasSuffix(".png") || path.hasSuffix(".jpg") || path.hasSuffix(".jpeg"),
+               let placement = image.placement, let sample = desktopPlacement(handle),
+               sample.scale.x > 0, sample.scale.y > 0 {
+                let x = Int32(sample.position.x.rounded(.toNearestOrEven))
+                let y = Int32(sample.position.y.rounded(.toNearestOrEven))
+                let scaleX = CGFloat(sample.scale.x) / 100
+                let scaleY = CGFloat(sample.scale.y) / 100
+                flat.storage.images[handle]?.placement = [x, y, placement[2]]
+                flat.storage.images[handle]?.transform = .identity
+                flat.storage.placementTransitions.removeValue(forKey: handle)
+                localTransforms[handle] = CGAffineTransform(a: scaleX, b: 0, c: 0, d: scaleY,
+                    tx: CGFloat(sample.position.x) - scaleX * CGFloat(x),
+                    ty: CGFloat(sample.position.y) - scaleY * CGFloat(y))
+                if sample.roll != 0 { rolls[handle] = sample.roll }
+                if p.depth != 0 || target.depth != 0 { depths += 1 }
+                continue
+            }
             guard p.depth != 0 || p.rotation[2] != 0 else { continue }
             if let end = storage.placementTransitions[handle]?.destinationTransform,
                end.rotation != p.rotation || end.scale[2] != 100 { continue }
@@ -148,6 +179,9 @@ extension ScriptMachine {
             for layer in flat.staticImageLayers where affected.contains(layer.priority) {
                 transforms[layer.id] = affine
             }
+        }
+        for (id, local) in localTransforms {
+            transforms[id] = local.concatenating(transforms[id] ?? .identity)
         }
         for (id, image) in storage.images where image.isDrawable && !image.generatorRequests.isEmpty {
             var move = SIMD2<Float>.zero
