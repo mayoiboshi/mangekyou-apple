@@ -575,18 +575,7 @@ extension ScriptMachine {
 
     private func canRestoreStoryKeys(at location: ScriptLocation) -> Bool {
         let file = asciiLower(location.sourceFile)
-        if usesFirstTitleWindow {
-            // Title 01 Avg_Create checks vexs (declaration), then creates a
-            // zero-initialized integer. The key table itself isn't serialized.
-            guard storage.global[Data("avg_initflag".utf8)]?.first.integer != nil else { return false }
-            switch file {
-            case "data7.pack/library/avg/avgsystem_custom.s":
-                return location.sourceSHA256 == "461525d07e5911c522442a667a1c70c944c337bd48fce61b2c4963ecdf836c6e"
-            case "data8.pack/library/avg/avgsystem_custom.s":
-                return location.sourceSHA256 == "857c2123cba15b7eb77193129e9d01976df96f16ae238be089fd8796676c3e46"
-            default: return false
-            }
-        }
+        if usesFirstTitleWindow { return canRestoreFirstStoryKeys(at: location) }
         return (try? storage.read("Avg_InitFlag").integer) == 1 &&
             ["data7.pack/avg/avgsystem_custom.s", "data8.pack/avg/avgsystem_custom.s"].contains(file)
     }

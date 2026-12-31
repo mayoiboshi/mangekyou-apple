@@ -1,0 +1,48 @@
+import Foundation
+
+/// Identities and script sites for the first title. The localized profile
+/// shares the original startup, script locations and save format.
+package enum FirstTitleProfile {
+    package static let japanese = "title01-jp-v1"
+    package static let executable = "美少女万華鏡－１－.exe"
+    package static let settingsFolder = "FirstTitleConfiguration"
+    static let startup = "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
+    static let selection = "9170e435c104355dc9f5f4f56ea106231bef2c33b07d3a024a7b2cba2cbdce0d"
+    private static let configLayout = "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487"
+    static let configKnob = "b0b2fa43b568b49fbcabfe8e0d9ce24ab07ad8e326ef8e5e3c75f9e9f1e89248"
+    static let configTracks: [String: Int32] = [
+        "d9686693ae89737a1f9a4f8a0d0dd62fccbfc422a19d4cd42263f8380daefd92": 480,
+        "a6e2cf49ea273bdce90689b34f68f2c1bdf2e6b784c3f43f3d36e6644de12a4f": 256
+    ]
+
+    package static func validate(configuration: Data, modules: [ScriptModuleReference], externalProvider: URL?) throws {
+        guard configuration.sha256Hex == "7b4c68ccc67cbb52f93f45c0bffa7b6f10d3642a9e5977ce785c14b97c3919ad",
+              modules.contains(where: { $0.sourceFile == "data0.pack/startup.s" && $0.sourceSHA256 == startup }),
+              externalProvider == nil else {
+            throw ResourceError.rejected("first_title_profile_mismatch")
+        }
+    }
+
+    static func isSettingsBar(_ location: ScriptLocation) -> Bool {
+        location.sourceSHA256 == configLayout &&
+            [100, 116, 152, 220, 230, 253, 276, 299, 322].contains(location.lineNumber)
+    }
+
+    static func isFontPreview(_ text: String, at location: ScriptLocation) -> Bool {
+        switch (location.sourceSHA256, location.lineNumber) {
+        case (configLayout, 203): return text.hasPrefix("[f,0][s,20,20][p,10,-10][c,$FFFFFFFF][n,10]")
+        case (ScriptMachine.firstConfigurationPage, 303): return text.hasPrefix("[f,0][s,28,28][p,16,3]")
+        default: return false
+        }
+    }
+
+    static func isDialogueLibrary(_ location: ScriptLocation) -> Bool {
+        location.sourceFile == "data7.pack/library/avg/avgsystem.s" &&
+            location.sourceSHA256 == "62dfdf4404edc7e250163e43fb8d0e51ab8cbf5c7ae1da756e9f5bd041e61249"
+    }
+
+    static func isReset(_ location: ScriptLocation) -> Bool {
+        asciiLower(location.sourceFile) == "data7.pack/script/sequence/onreset.s" &&
+            location.lineNumber == 14 && location.sourceSHA256 == "66db5783c17bb4cd140e51a9249f50e6842963c37f5f473372ff9caf74732337"
+    }
+}

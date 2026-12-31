@@ -22,6 +22,30 @@ enum FirstTitleSurface: String {
     case shakeLong = "9f6e6c5ff41ed1667c73a6570298f148b3f9a5392d6f51881fff0b652e1fbbe1"
     case speedLines = "d1a6d14983b67adda173010aea9f7c4c3138767fbf768dd5695ce6cd8baf1685"
 
+    // Title 01 Button_Data.b has two 624 × 128 rasters with a (50, 50) anchor.
+    static let slotFrameDigest =
+        "f5d0f737188e3737d763e9c9a48ba38d96625e85c45d723c68d31fd457208f45"
+
+    // Both first-title save layouts initialize NoText and MessageText with
+    // these cell sizes. Clearing an empty slot removes the inline size tags.
+    // The default 24 pt Chinese font then yields zero lines in the 32 px box.
+    static func slotTextSize(_ layer: ScriptMachine.MessageTextLayer) -> (width: Int32, height: Int32)? {
+        guard layer.priority == 110,
+              let bounds = layer.canvasBounds, bounds.count == 4, bounds[3] - bounds[1] == 32 else { return nil }
+        switch bounds[2] - bounds[0] {
+        case 400: return (16, 14)
+        case 600: return (18, 18)
+        default: return nil
+        }
+    }
+
+    static func isBackdrop(_ source: ScriptLocation) -> Bool {
+        source.sourceSHA256 == "1c77971ab0c6952b111e0109919b93d4461fe8d9e623edf646845c3c82bc0606" &&
+            ["config", "log", "albummode", "replaymode"].contains {
+                source.sourceFile.hasPrefix("data7.pack/script/\($0)/")
+            }
+    }
+
     var sampleDuration: Int32? {
         switch self {
         case .titleButton: 750
@@ -128,10 +152,26 @@ struct FirstTitlePetals: Sendable {
     }
 }
 
-struct FirstSceneAudio: Sendable {
-    static let sourceDigest = "0e88d40fe266f04f24ec401dd8b2b91306b0d2b22bb7e822503e5ef7a8e3447b"
-    let id: UUID
-    let handle: UInt64
-    let bytes: Data
-    let volume: Int32
+extension ScriptMachine.FirstMenuKeys {
+    func target(for key: Int32, from current: UInt64?, enabled: (UInt64) -> Bool) -> UInt64? {
+        guard let step = movement[key] else { return nil }
+        let targets = order.filter { enabled($0.key) }
+            .sorted { ($0.value, $0.key) < ($1.value, $1.key) }
+        guard let current, let i = targets.firstIndex(where: { $0.key == current }) else {
+            return step > 0 ? targets.first?.key : targets.last?.key
+        }
+        // SelectTab100 moves between rows. Keep the column when possible,
+        // including when the next row contains locked gallery thumbnails.
+        if abs(step) == 100 {
+            let row = targets[i].value / 100
+            let rows = Set(targets.map { $0.value / 100 }).sorted()
+            if rows.count > 1, let r = rows.firstIndex(of: row) {
+                let target = rows[(r + rows.count + step.signum()) % rows.count]
+                let col = targets[i].value % 100
+                return targets.filter { $0.value / 100 == target }
+                    .min { abs($0.value % 100 - col) < abs($1.value % 100 - col) }?.key
+            }
+        }
+        return targets[(i + targets.count + step.signum()) % targets.count].key
+    }
 }

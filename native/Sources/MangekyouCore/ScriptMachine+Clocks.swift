@@ -551,8 +551,7 @@ extension ScriptMachine {
         // The original AVG library uses separate text-completion and
         // advance callbacks. Bind aliases only in that exact source.
         guard let location = researchStopCallbackLocation,
-              location.sourceFile == "data7.pack/library/avg/avgsystem.s",
-              location.sourceSHA256 == "62dfdf4404edc7e250163e43fb8d0e51ab8cbf5c7ae1da756e9f5bd041e61249"
+              FirstTitleProfile.isDialogueLibrary(location)
         else { return false }
         return callback == (try? program.label(firstTitle))
     }

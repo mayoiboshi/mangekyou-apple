@@ -22,12 +22,6 @@ extension ScriptMachine {
         pendingAlbumViewerKey = key
     }
 
-    package var isFirstAlbumViewer: Bool {
-        guard usesFirstTitleWindow, phase == .waitingForEvent,
-              let callback = researchStopCallbackLocation else { return false }
-        return callback.sourceSHA256 == Self.firstAlbumPage && callback.lineNumber == 162
-    }
-
     /// Resolve the callback string from an available, unambiguous button binding.
     package func researchStopButtonTarget(_ handle: UInt64) -> String? {
         guard stopCallbackButtons[handle] != nil else { return nil }

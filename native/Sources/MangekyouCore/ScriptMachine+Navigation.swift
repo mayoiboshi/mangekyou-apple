@@ -307,7 +307,7 @@ extension ScriptMachine {
         // The first AVG selection routine forwards ParamStr[0...3] to the
         // buttons and then waits in this same call frame, without a list.
         if usesFirstTitleWindow,
-           researchStopCallbackLocation?.sourceSHA256 == "9170e435c104355dc9f5f4f56ea106231bef2c33b07d3a024a7b2cba2cbdce0d" {
+           researchStopCallbackLocation?.sourceSHA256 == FirstTitleProfile.selection {
             guard (0..<4).contains(index), visibleStoryChoiceButtons.values.contains(index),
                   case .string(let value) = try? storage.readIndexed("ParamStr",index), !value.isEmpty
             else { return nil }

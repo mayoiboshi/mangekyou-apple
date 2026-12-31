@@ -51,13 +51,14 @@ flowchart TB
 
 [macOS](../native/macOS/) 和 [iPad](../native/iPad/) 分别放置两个平台的入口。脚本与媒体的共享实现仍在 `Sources/MangekyouCore` 和 `Sources/MangekyouMedia`。作品目录按实际归属拆分，跨作品使用的窗口、输入、音频和设置保留在平台目录。
 
-[第五作](../native/Sources/Titles/Title05/README.md) 的 `Core/`、`Media/` 和 `macOS/` 分别由上述两个共享库和 macOS 可执行目标编译。专用桌面构建额外使用 `Desktop/`。其他作品的目录已预留，空目录不参与构建。
+[第一作](../native/Sources/Titles/Title01/README.md) 和 [第五作](../native/Sources/Titles/Title05/README.md) 的 `Core/`、`Media/` 和 `macOS/` 分别由上述两个共享库和 macOS 可执行目标编译。清单显式登记作品目录。第五作专用桌面构建额外使用 `Desktop/`。预留的空目录不参与构建。
 
 ## 源码入口
 
 | 关注点 | 源码定位 |
 | --- | --- |
-| macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/macOS/MangekyouMac.swift#L140)、[PlayerSession](../native/macOS/PlayerWindow.swift#L618) |
+| macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/macOS/MangekyouMac.swift#L140)、[PlayerSession](../native/macOS/PlayerWindow.swift#L588) |
+| 第一作的版本约束、菜单与绘制 | [FirstTitleProfile](../native/Sources/Titles/Title01/Core/FirstTitleProfile.swift)、[脚本机扩展](../native/Sources/Titles/Title01/Core/ScriptMachine+FirstTitle.swift)、[FirstLayerRenderer](../native/Sources/Titles/Title01/macOS/FirstLayerRenderer.swift) |
 | iPad 入口、资源导入、运行会话 | [MangekyouPad](../native/iPad/MangekyouPad.swift)、[FourthRuntime](../native/iPad/FourthTitle.swift#L106) |
 | 解析与单步执行 | [ScriptRepository](../native/Sources/MangekyouCore/ScriptRepository.swift)、[ScriptProgram](../native/Sources/MangekyouCore/ScriptProgram.swift)、[ScriptMachine.step](../native/Sources/MangekyouCore/ScriptMachine.swift) |
 | 指令分派与候选状态 | [分派表](../native/Sources/MangekyouCore/ScriptMachine+Dispatch.swift)、[ScriptStep](../native/Sources/MangekyouCore/ScriptStep.swift)、[跳转与调用](../native/Sources/MangekyouCore/ScriptMachine+FlowInstructions.swift)、[读入对象](../native/Sources/MangekyouCore/ScriptMachine+LoadInstructions.swift) |
