@@ -668,5 +668,149 @@ final class QliePackArchiveTests: XCTestCase {
                                       gameKey: gameKey, keyFile: keyFile)
         XCTAssertThrowsError(try bad.readEntry("empty.txt", limit: 1024))
     }
+
+    func testSparsePackIndicesAndGameDataErrorPropagation() throws {
+        let root = try fixture()
+        let gameData = try root.ensureSubdirectory("GameData")
+        let dll = try root.ensureSubdirectory("DLL")
+        let keyFile = Data((0..<512).map { UInt8(($0 &* 19 &+ 7) & 0xFF) })
+        let gameKey = Data((0..<256).map { UInt8(($0 &* 37 &+ 11) & 0xFF) })
+        try keyFile.write(to: dll.root.appendingPathComponent("key.fkey"))
+        try buildSyntheticPE(withKey: gameKey).write(to: root.root.appendingPathComponent("game.exe"))
+
+        let sparseIndices = [0, 1, 7, 8]
+        for index in sparseIndices {
+            let entry = SyntheticEntry(name: "pkg\\item\(index).dat",
+                                       plain: Data("sparse-\(index)".utf8),
+                                       compressed: false,
+                                       encryptionMethod: 4)
+            let data = try buildV30Archive(entries: [entry], seedByte: UInt8(index + 5),
+                                           keyFile: keyFile, gameKey: gameKey)
+            try data.write(to: gameData.root.appendingPathComponent("data\(index).pack"))
+        }
+
+        let fromRoot = try XCTUnwrap(QliePackSet.open(gameRoot: root))
+        let fromGameData = try XCTUnwrap(QliePackSet.open(directory: gameData))
+        XCTAssertEqual(fromRoot.qliePacks?.orderedArchives.map(\.index), sparseIndices)
+        XCTAssertEqual(fromGameData.qliePacks?.orderedArchives.map(\.index), sparseIndices)
+        for index in sparseIndices {
+            let expected = Data("sparse-\(index)".utf8)
+            XCTAssertEqual(try fromRoot.read("data\(index).pack/pkg/item\(index).dat", limit: 1024), expected)
+            XCTAssertEqual(try fromGameData.read("data\(index).pack/pkg/item\(index).dat", limit: 1024), expected)
+        }
+
+        // GameData/ missing data0.pack must throw instead of falling through to nil
+        let missingRoot = try fixture()
+        let missingData = try missingRoot.ensureSubdirectory("GameData")
+        for index in [1, 7] {
+            let data = try buildV30Archive(entries: [], seedByte: UInt8(index + 1))
+            try data.write(to: missingData.root.appendingPathComponent("data\(index).pack"))
+        }
+        XCTAssertThrowsError(try QliePackSet.open(gameRoot: missingRoot)) { error in
+            XCTAssertEqual(
+                String(describing: error),
+                String(describing: ResourceError.rejected("qlie_missing_pack_data0"))
+            )
+        }
+
+        // GameData/ duplicate pack index must throw instead of falling through to nil
+        let dupRoot = try fixture()
+        let dupData = try dupRoot.ensureSubdirectory("GameData")
+        let emptyPack = try buildV30Archive(entries: [], seedByte: 1)
+        try emptyPack.write(to: dupData.root.appendingPathComponent("data0.pack"))
+        try emptyPack.write(to: dupData.root.appendingPathComponent("data00.pack"))
+        XCTAssertThrowsError(try QliePackSet.open(gameRoot: dupRoot)) { error in
+            XCTAssertEqual(
+                String(describing: error),
+                String(describing: ResourceError.rejected("qlie_duplicate_pack_index"))
+            )
+        }
+
+        // GameData/ with no .pack files returns nil
+        let unpackedRoot = try fixture()
+        _ = try unpackedRoot.ensureSubdirectory("GameData")
+        XCTAssertNil(try QliePackSet.open(gameRoot: unpackedRoot))
+    }
+
+    func testV10ArchiveAndMixedV30V10PackSet() throws {
+        let cp932 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+        func buildV10Archive(entries: [SyntheticEntry]) throws -> Data {
+            var archive = Data()
+            var records: [(Data, UInt64, UInt32, UInt32, UInt32, UInt32)] = []
+            for entry in entries {
+                guard let rawName = entry.name.data(using: cp932) else {
+                    throw ResourceError.rejected("cp932_encode_failed")
+                }
+                let offset = UInt64(archive.count)
+                let body = entry.encryptionMethod != 0 ? encryptV30Basic(entry.plain, seed: 0xC4) : entry.plain
+                archive.append(body)
+                records.append((
+                    encryptV30Name(rawName, seed: 0xC4),
+                    offset,
+                    UInt32(body.count),
+                    UInt32(entry.plain.count),
+                    entry.compressed ? 1 : 0,
+                    entry.encryptionMethod
+                ))
+            }
+            let tableOffset = UInt64(archive.count)
+            for (encName, offset, packed, unpacked, comp, enc) in records {
+                appendLE(&archive, UInt16(encName.count))
+                archive.append(encName)
+                appendLE(&archive, offset)
+                appendLE(&archive, packed)
+                appendLE(&archive, unpacked)
+                appendLE(&archive, comp)
+                appendLE(&archive, enc)
+                appendLE(&archive, UInt32(0))
+            }
+            var sig = Data("FilePackVer1.0".utf8)
+            sig.append(Data(repeating: 0, count: 2))
+            archive.append(sig)
+            appendLE(&archive, UInt32(records.count))
+            appendLE(&archive, tableOffset)
+            return archive
+        }
+
+        let root = try fixture()
+        let gameData = try root.ensureSubdirectory("GameData")
+        let dll = try root.ensureSubdirectory("DLL")
+        let keyFile = Data((0..<512).map { UInt8(($0 &* 13 &+ 5) & 0xFF) })
+        let gameKey = Data((0..<256).map { UInt8(($0 &* 29 &+ 3) & 0xFF) })
+        try keyFile.write(to: dll.root.appendingPathComponent("key.fkey"))
+        try buildSyntheticPE(withKey: gameKey).write(to: root.root.appendingPathComponent("game.exe"))
+
+        for index in [0, 1, 7] {
+            let entry = SyntheticEntry(
+                name: "base\\f\(index).txt",
+                plain: Data("v30-\(index)".utf8),
+                compressed: false,
+                encryptionMethod: 4
+            )
+            let data = try buildV30Archive(
+                entries: [entry], seedByte: UInt8(index + 2), keyFile: keyFile, gameKey: gameKey
+            )
+            try data.write(to: gameData.root.appendingPathComponent("data\(index).pack"))
+        }
+
+        let v10Entries = [
+            SyntheticEntry(name: "patch\\plain.txt", plain: Data("v10-plain-text".utf8),
+                           compressed: false, encryptionMethod: 0),
+            SyntheticEntry(name: "patch\\enc.bin", plain: Data("v10-basic-encrypted-012345".utf8),
+                           compressed: false, encryptionMethod: 1),
+        ]
+        try buildV10Archive(entries: v10Entries)
+            .write(to: gameData.root.appendingPathComponent("data8.pack"))
+
+        let backed = try XCTUnwrap(QliePackSet.open(gameRoot: root))
+        XCTAssertEqual(backed.qliePacks?.orderedArchives.map(\.index), [0, 1, 7, 8])
+        XCTAssertEqual(try backed.read("data0.pack/base/f0.txt", limit: 1024), Data("v30-0".utf8))
+        XCTAssertEqual(try backed.read("data7.pack/base/f7.txt", limit: 1024), Data("v30-7".utf8))
+        XCTAssertEqual(try backed.read("data8.pack/patch/plain.txt", limit: 1024), Data("v10-plain-text".utf8))
+        XCTAssertEqual(
+            try backed.read("data8.pack/patch/enc.bin", limit: 1024),
+            Data("v10-basic-encrypted-012345".utf8)
+        )
+    }
 }
 #endif

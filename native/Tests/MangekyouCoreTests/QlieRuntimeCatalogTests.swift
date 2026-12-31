@@ -320,5 +320,70 @@ final class QlieRuntimeCatalogTests: XCTestCase {
             XCTAssertTrue(String(describing: error).hasPrefix("player_resource_not_in_pack_index:"))
         }
     }
+
+    func testTitle01PrefersOriginalPacksOverData8Patch() {
+        let baseEntry = QliePackSet.PackEntry(
+            packIndex: 7,
+            packName: "data7.pack",
+            logicalPath: "script/config/page_config.s",
+            sourceFile: "data7.pack/script/config/page_config.s"
+        )
+        let patchEntry = QliePackSet.PackEntry(
+            packIndex: 8,
+            packName: "data8.pack",
+            logicalPath: "script/config/page_config.s",
+            sourceFile: "data8.pack/script/config/page_config.s"
+        )
+        let onlyPatchEntry = QliePackSet.PackEntry(
+            packIndex: 8,
+            packName: "data8.pack",
+            logicalPath: "image/nop01.png",
+            sourceFile: "data8.pack/image/nop01.png"
+        )
+
+        let jpWinner = QlieRuntimeCatalog.selectWinningSource(
+            entries: [baseEntry, patchEntry],
+            title: .title01,
+            simplifiedChinese: false
+        )
+        XCTAssertEqual(jpWinner.sourceFile, baseEntry.sourceFile)
+
+        let scWinner = QlieRuntimeCatalog.selectWinningSource(
+            entries: [baseEntry, patchEntry],
+            title: .title01,
+            simplifiedChinese: true
+        )
+        XCTAssertEqual(scWinner.sourceFile, baseEntry.sourceFile)
+
+        let patchOnlyWinner = QlieRuntimeCatalog.selectWinningSource(
+            entries: [onlyPatchEntry],
+            title: .title01,
+            simplifiedChinese: false
+        )
+        XCTAssertEqual(patchOnlyWinner.sourceFile, onlyPatchEntry.sourceFile)
+    }
+
+    func testLooseGameDataMovieAndMojibakeRecovery() throws {
+        let root = try fixture()
+        let (game, packed) = try writeGame(in: root, packs: [
+            [SyntheticEntry(name: "startup.s", plain: Data("// ok\n".utf8))],
+        ])
+        let movieDir = root.root.appendingPathComponent("GameData/Movie", isDirectory: true)
+        try FileManager.default.createDirectory(at: movieDir, withIntermediateDirectories: true)
+        let payload = Data("synthetic-ogv-bytes".utf8)
+        try payload.write(to: movieDir.appendingPathComponent("儘僑.ogv"))
+
+        let runtime = try QlieRuntimeCatalog.build(game: game, assets: packed)
+        XCTAssertTrue(try runtime.catalog.isIndexed("Movie/儘僑.ogv"))
+        XCTAssertTrue(try runtime.catalog.isIndexed("movie/ロゴ.ogv"))
+        XCTAssertTrue(try runtime.catalog.isIndexed("ロゴ.ogv"))
+        let supplier = runtime.makeResourceSupplier(assets: packed)
+        let resolved = try supplier("movie/ロゴ.ogv")
+        XCTAssertEqual(resolved.sourceFile, "Movie/儘僑.ogv")
+        XCTAssertEqual(resolved.sourceSHA256, payload.sha256Hex)
+        let bareResolved = try supplier("ロゴ.ogv")
+        XCTAssertEqual(bareResolved.sourceFile, "Movie/儘僑.ogv")
+        XCTAssertEqual(bareResolved.sourceSHA256, payload.sha256Hex)
+    }
 }
 #endif

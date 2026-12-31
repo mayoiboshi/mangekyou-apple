@@ -402,6 +402,7 @@ enum QlieV31Crypto {
 
 package struct QliePackArchive: Sendable {
     package enum Version: Sendable {
+        case v10
         case v30
         case v31
     }
@@ -445,6 +446,11 @@ package struct QliePackArchive: Sendable {
             let tableLength = Int(size - 28 - Int64(footer.tableOffset))
             let tableData = try SafeDirectory.read(fd: fd, offset: Int64(footer.tableOffset), count: tableLength)
             switch footer.version {
+            case "FilePackVer1.0", "FilePackVer2.0":
+                let (seed, index, keyEntry) = try Self.parseV30Table(
+                    tableData, footer: footer, hasHashTable: false
+                )
+                return (.v10, size, seed, index, keyEntry)
             case "FilePackVer3.0":
                 let (seed, index, keyEntry) = try Self.parseV30Table(tableData, footer: footer)
                 return (.v30, size, seed, index, keyEntry)
@@ -468,6 +474,10 @@ package struct QliePackArchive: Sendable {
         self.archiveKey = parsed.2
         self.entries = parsed.3
         switch parsed.0 {
+        case .v10:
+            self.keyData64 = []
+            self.v30KeyFile = nil
+            self.v30GameKey = nil
         case .v30:
             self.keyData64 = []
             self.v30GameKey = gameKey
@@ -512,7 +522,8 @@ package struct QliePackArchive: Sendable {
     }
 
     private static func parseV30Table(_ tableData: Data,
-                                      footer: PackFooter) throws -> (UInt32, [String: Entry], Entry?) {
+                                      footer: PackFooter,
+                                      hasHashTable: Bool = true) throws -> (UInt32, [String: Entry], Entry?) {
         var positions: [(Data, Int64, Int, Int, Bool, UInt32)] = []
         positions.reserveCapacity(Int(footer.declaredEntries))
         let seed: UInt32 = try tableData.withUnsafeBytes { raw in
@@ -554,6 +565,12 @@ package struct QliePackArchive: Sendable {
                 }
                 positions.append((rawName, entryOffset, compressedSize, originalSize,
                                   compressedFlag != 0, encryptionMethod))
+            }
+            guard hasHashTable else {
+                guard cursor == raw.count else {
+                    throw ResourceError.rejected("qlie_invalid_index_length")
+                }
+                return 0xC4
             }
             guard cursor + 16 <= raw.count else {
                 throw ResourceError.rejected("qlie_v30_truncated_hash_header")
@@ -702,6 +719,10 @@ package struct QliePackArchive: Sendable {
             return try Self.readRaw(fd: fd, offset: entry.offset, count: entry.compressedSize)
         }
         switch version {
+        case .v10:
+            if entry.encryptionMethod != 0 {
+                QlieV30Crypto.decryptBasic(&payload, seed: archiveKey)
+            }
         case .v30:
             if entry.encryptionMethod != 0 {
                 if v30KeyFile != nil || v30GameKey != nil {
@@ -824,8 +845,9 @@ package struct QliePackSet: Sendable {
         self.archives = archives
     }
 
-    /// Opens a contiguous set of `data0.pack`..`data<N>.pack` archives under
-    /// `directory/GameData` or `directory`. Supports `FilePackVer3.0` (locating
+    /// Opens an ascending set of `data<N>.pack` archives (starting at
+    /// `data0.pack`, sparse indices allowed) under `directory/GameData` or
+    /// `directory`. Supports `FilePackVer1.0` / `2.0` / `3.0` (locating
     /// `key.fkey` and the PE `TFORM1` key across `.exe` files under `keyRoot`
     /// or the inferred game root) and `FilePackVer3.1`. Returns `nil` when no
     /// regular `data*.pack` files exist so unpacked folders stay readable.
@@ -846,21 +868,34 @@ package struct QliePackSet: Sendable {
                 found[index] = item.name
             }
             guard !found.isEmpty else { return [] }
-            for index in 0..<found.count {
-                guard found[index] != nil else {
-                    throw ResourceError.rejected("qlie_missing_pack_data\(index)")
-                }
+            guard found[0] != nil else {
+                throw ResourceError.rejected("qlie_missing_pack_data0")
             }
-            return (0..<found.count).compactMap { index in found[index].map { (index, $0) } }
+            return found.keys.sorted().compactMap { index in found[index].map { (index, $0) } }
         }
         let gameData: SafeDirectory
         let effectiveKeyRoot: SafeDirectory?
         let list: [(Int, String)]
-        if let nested = try? directory.subdirectory("GameData"),
-           let nestedList = try? packEntries(in: nested), !nestedList.isEmpty {
-            gameData = nested
-            effectiveKeyRoot = keyRoot ?? directory
-            list = nestedList
+        let nestedList: [(Int, String)]
+        if let nested = try? directory.subdirectory("GameData") {
+            nestedList = try packEntries(in: nested)
+            if !nestedList.isEmpty {
+                gameData = nested
+                effectiveKeyRoot = keyRoot ?? directory
+                list = nestedList
+            } else {
+                let directList = try packEntries(in: directory)
+                guard !directList.isEmpty else { return nil }
+                gameData = directory
+                if let keyRoot {
+                    effectiveKeyRoot = keyRoot
+                } else if directory.root.lastPathComponent.caseInsensitiveCompare("GameData") == .orderedSame {
+                    effectiveKeyRoot = try? SafeDirectory(directory.root.deletingLastPathComponent())
+                } else {
+                    effectiveKeyRoot = directory
+                }
+                list = directList
+            }
         } else {
             let directList = try packEntries(in: directory)
             guard !directList.isEmpty else { return nil }
@@ -874,24 +909,26 @@ package struct QliePackSet: Sendable {
             }
             list = directList
         }
-        let firstName = list[0].1
-        let version = try gameData.withFile(firstName) { fd, size -> String in
-            let tail = try SafeDirectory.read(fd: fd, offset: max(0, size - 28), count: Int(min(size, 28)))
-            return try PackFooter.probe(tail, fileSize: size).version
+        let hasV30 = try list.contains { _, name in
+            try gameData.withFile(name) { fd, size -> Bool in
+                let tail = try SafeDirectory.read(fd: fd, offset: max(0, size - 28), count: Int(min(size, 28)))
+                let ver = try PackFooter.probe(tail, fileSize: size).version
+                guard ["FilePackVer1.0", "FilePackVer2.0", "FilePackVer3.0", "FilePackVer3.1"].contains(ver) else {
+                    throw ResourceError.rejected("qlie_unsupported_pack_version")
+                }
+                return ver == "FilePackVer3.0"
+            }
         }
         let keyFile: Data?
         let gameKey: Data?
-        switch version {
-        case "FilePackVer3.0":
+        if hasV30 {
             keyFile = QlieExecutableKey.findKeyFile(gameData: gameData, gameRoot: effectiveKeyRoot)
             gameKey = try effectiveKeyRoot.flatMap {
                 try QlieExecutableKey.find(in: $0, preferredExecutable: preferredExecutable)
             }
-        case "FilePackVer3.1":
+        } else {
             keyFile = nil
             gameKey = nil
-        default:
-            throw ResourceError.rejected("qlie_unsupported_pack_version")
         }
         var archives: [String: QliePackArchive] = [:]
         archives.reserveCapacity(list.count)
@@ -948,6 +985,13 @@ package struct QliePackSet: Sendable {
             throw ResourceError.system("open_component", ENOENT)
         }
         return (archive, parts.dropFirst().joined(separator: "/"))
+    }
+
+    package func handlesPath(_ relative: String) -> Bool {
+        guard let parts = try? SafeDirectory.components(relative), parts.count >= 2 else {
+            return false
+        }
+        return archives[parts[0]] != nil
     }
 
     package func contains(_ relative: String) throws -> Bool {

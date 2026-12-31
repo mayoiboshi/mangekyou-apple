@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 package enum QlieTitleIdentity: String, Sendable {
     case title01
@@ -52,11 +53,61 @@ package struct QlieRuntimeCatalog: Sendable {
         return eagerExtensions.contains { lower.hasSuffix($0) }
     }
 
+    private static func isPackFilename(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        guard lower.hasPrefix("data"), lower.hasSuffix(".pack") else { return false }
+        let digits = lower.dropFirst(4).dropLast(5)
+        return !digits.isEmpty && digits.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func collectLooseFiles(in root: SafeDirectory,
+                                          prefix: String = "",
+                                          depth: Int = 0) throws -> [String] {
+        guard depth <= 4 else { return [] }
+        var result: [String] = []
+        let entries = try root.entries().sorted { $0.name < $1.name }
+        for item in entries {
+            if item.name.hasPrefix(".") { continue }
+            let relative = prefix.isEmpty ? item.name : "\(prefix)/\(item.name)"
+            switch item.kind {
+            case .regular:
+                if depth == 0 && isPackFilename(item.name) { continue }
+                result.append(relative)
+            case .directory:
+                if depth == 0 && item.name.lowercased() == "system" { continue }
+                let sub = try root.subdirectory(item.name)
+                result.append(contentsOf: try collectLooseFiles(in: sub, prefix: relative, depth: depth + 1))
+            default:
+                continue
+            }
+        }
+        return result
+    }
+
+    private static func recoverCP932FromMojibake(_ path: String) -> String? {
+        guard path.unicodeScalars.contains(where: { !$0.isASCII }) else { return nil }
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0632))
+        let cp932 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+        guard let bytes = path.data(using: gb18030, allowLossyConversion: false),
+              let recovered = String(data: bytes, encoding: cp932),
+              !recovered.isEmpty, recovered != path,
+              (try? SafeDirectory.components(recovered)) != nil else {
+            return nil
+        }
+        return recovered
+    }
+
     static func selectWinningSource(entries: [QliePackSet.PackEntry],
                                     title: QlieTitleIdentity,
                                     simplifiedChinese: Bool) -> QliePackSet.PackEntry {
         guard let first = entries.first else {
             preconditionFailure("selectWinningSource requires non-empty entries")
+        }
+        if title == .title01 {
+            if let base = entries.filter({ $0.packIndex < 8 }).max(by: { $0.packIndex < $1.packIndex }) {
+                return base
+            }
+            return first
         }
         if title == .title05 && !simplifiedChinese {
             let lower = asciiLower(first.logicalPath)
@@ -154,14 +205,6 @@ package struct QlieRuntimeCatalog: Sendable {
             }
         }
 
-        var catalog = try ScriptModuleCatalog(
-            entries: eagerReferences,
-            indexedResourceNames: indexedNames
-        )
-        for sourceFile in conflictSelections {
-            try catalog.select(sourceFile: sourceFile)
-        }
-
         var resourceIndex: [Data: LazyResource] = [:]
         resourceIndex.reserveCapacity(lazyKeyOrder.count)
         for key in lazyKeyOrder {
@@ -175,6 +218,40 @@ package struct QlieRuntimeCatalog: Sendable {
                 logicalPath: winner.logicalPath,
                 sourceFile: winner.sourceFile
             )
+        }
+
+        func registerLoose(logical: String, sourceFile: String) throws {
+            let key = try ScriptModuleCatalog.key(logical)
+            guard resourceIndex[key] == nil else { return }
+            if seenIndexedKeys.insert(key).inserted {
+                indexedNames.append(logical)
+            }
+            resourceIndex[key] = LazyResource(logicalPath: logical, sourceFile: sourceFile)
+        }
+
+        let looseFiles = (try? collectLooseFiles(in: assets)) ?? []
+        for relPath in looseFiles where !isEagerScript(relPath) {
+            try registerLoose(logical: relPath, sourceFile: relPath)
+            if let recovered = recoverCP932FromMojibake(relPath) {
+                try registerLoose(logical: recovered, sourceFile: relPath)
+            }
+            if relPath.lowercased().hasPrefix("movie/") {
+                let base = String(relPath.dropFirst(6))
+                if !base.isEmpty && !base.contains("/") {
+                    try registerLoose(logical: base, sourceFile: relPath)
+                    if let recoveredBase = recoverCP932FromMojibake(base) {
+                        try registerLoose(logical: recoveredBase, sourceFile: relPath)
+                    }
+                }
+            }
+        }
+
+        var catalog = try ScriptModuleCatalog(
+            entries: eagerReferences,
+            indexedResourceNames: indexedNames
+        )
+        for sourceFile in conflictSelections {
+            try catalog.select(sourceFile: sourceFile)
         }
 
         return QlieRuntimeCatalog(
@@ -200,7 +277,12 @@ package struct QlieRuntimeCatalog: Sendable {
             guard let entry = index[key] else {
                 throw ResourceError.rejected("player_resource_not_in_pack_index: \(logical)")
             }
-            let data = try packs.read(entry.sourceFile, limit: QliePackArchive.maxEntryBytes)
+            let data: Data
+            if packs.handlesPath(entry.sourceFile) {
+                data = try packs.read(entry.sourceFile, limit: QliePackArchive.maxEntryBytes)
+            } else {
+                data = try assets.read(entry.sourceFile, limit: 64 * 1024 * 1024)
+            }
             return ScriptModuleReference(
                 logicalPath: entry.logicalPath,
                 sourceFile: entry.sourceFile,

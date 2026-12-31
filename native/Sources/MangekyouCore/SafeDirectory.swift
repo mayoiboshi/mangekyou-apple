@@ -204,7 +204,7 @@ public struct SafeDirectory: Sendable {
     }
 
     public func withFile<T>(_ relative: String, _ body: (Int32, Int64) throws -> T) throws -> T {
-        if let packArchives {
+        if let packArchives, packArchives.handlesPath(relative) {
             let data = try packArchives.read(relative, limit: QliePackArchive.maxEntryBytes)
             return try Self.withAnonymousTempFile(data, body)
         }
@@ -272,7 +272,7 @@ public struct SafeDirectory: Sendable {
 
     public func read(_ relative: String, limit: Int = 16 * 1024 * 1024) throws -> Data {
         guard limit >= 0, limit <= 64 * 1024 * 1024 else { throw ResourceError.rejected("file_limit") }
-        if let packArchives {
+        if let packArchives, packArchives.handlesPath(relative) {
             return try packArchives.read(relative, limit: limit)
         }
         return try withFile(relative) { fd, size in
