@@ -67,3 +67,33 @@ struct FifthMotionVideo: Sendable {
                           blend:layer.imageBlendMode == 7 ? 3 : 1)]
     }
 }
+
+extension FifthMotionVideo {
+    static let frameRate: Int64 = 30
+
+    static func titleClip(_ container: Data, source: ScriptLocation,
+                          part: (offset: Int, length: Int, sha256: String)) throws -> Data {
+        guard source.sourceSHA256 == FifthTitleScene.background,
+              part.offset == 5_612_531, part.length == 3_299_259, part.offset + part.length <= container.count,
+              part.sha256 == "5a9a7153d6fb4b1de8052f83ac659e2ddfcef65e9deab04852773262d4351407" else {
+            throw ResourceError.rejected("fifth_title_stream_member")
+        }
+        let bytes = container.subdata(in: part.offset..<(part.offset + part.length))
+        guard bytes.sha256Hex == part.sha256 else { throw ResourceError.rejected("fifth_title_stream_digest") }
+        return bytes
+    }
+
+    static func frameCount(_ source: ScriptLocation, bytes: Data, height: Int, embedded: Bool) throws -> Int64 {
+        if embedded {
+            guard height == 720 else { throw ResourceError.rejected("fifth_title_stream_dimensions") }
+            return 300
+        }
+        if source.sourceSHA256 == "0e4e9364c1b179729a6d0357e3b1c57910e36022c6dacdbd83d12a97dbc429fa" {
+            return 1349
+        }
+        let ticks = try ScriptMovieHeader.standaloneTheoraDuration(bytes, allowsVorbis: true)
+        let count = Int64((Double(ticks) * Double(frameRate) / 1000).rounded())
+        guard (30...540).contains(count) else { throw ResourceError.rejected("fifth_scene_movie_clock") }
+        return count
+    }
+}

@@ -3,8 +3,7 @@ import Darwin
 import Foundation
 import MangekyouCore
 
-/// Fifth-title Theora sequences are 4:4:4. Feed the compositor directly
-/// from one sequential decoder per active clip, without an H.264 round trip.
+/// Feed the compositor from one sequential decoder per active clip without an H.264 round trip.
 /// A caller may retain a frame. The decoder retains no earlier pixel buffers.
 final class FifthSceneStream: @unchecked Sendable {
     private let source: ScriptLocation
@@ -46,13 +45,7 @@ final class FifthSceneStream: @unchecked Sendable {
             guard bytes.sha256Hex == member.sha else { throw ResourceError.rejected("second_video_identity") }
             embeddedFile = try Self.privateInput(bytes)
         } else if let part = embedded {
-            guard source.sourceSHA256 == "5f4b9bacbe549982b734330d89648bb41bcdbadbbfb7ea136ad3eb59d1d47af0",
-                  part.offset == 5_612_531, part.length == 3_299_259, part.offset + part.length <= container.count,
-                  part.sha256 == "5a9a7153d6fb4b1de8052f83ac659e2ddfcef65e9deab04852773262d4351407" else {
-                throw ResourceError.rejected("fifth_title_stream_member")
-            }
-            bytes = container.subdata(in:part.offset..<(part.offset+part.length))
-            guard bytes.sha256Hex == part.sha256 else { throw ResourceError.rejected("fifth_title_stream_digest") }
+            bytes = try FifthMotionVideo.titleClip(container, source: source, part: part)
             embeddedFile = try Self.privateInput(bytes)
         } else {
             let acceptedPath = firstTitle
@@ -66,7 +59,7 @@ final class FifthSceneStream: @unchecked Sendable {
         }
         let (w,h) = try ScriptMovieHeader.theoraDimensions(bytes)
         let rate = try ScriptMovieHeader.theoraFrameRate(bytes)
-        frameRate = firstTitle ? 24 : 30
+        frameRate = firstTitle ? 24 : FifthMotionVideo.frameRate
         if let member = second {
             guard w == member.width, h == member.height, w <= 1280, h <= 720,
                   rate.numerator == member.numerator, rate.denominator == member.denominator,
@@ -84,15 +77,8 @@ final class FifthSceneStream: @unchecked Sendable {
                 throw ResourceError.rejected("first_scene_video_bounds")
             }
             count = timing.frameCount
-        } else if embedded != nil {
-            guard h == 720 else { throw ResourceError.rejected("fifth_title_stream_dimensions") }
-            count = 300
-        } else if source.sourceSHA256 == "0e4e9364c1b179729a6d0357e3b1c57910e36022c6dacdbd83d12a97dbc429fa" {
-            count = 1349
         } else {
-            let ticks = try ScriptMovieHeader.standaloneTheoraDuration(bytes, allowsVorbis:true)
-            count = Int64((Double(ticks) * 30 / 1000).rounded())
-            guard (30...540).contains(count) else { throw ResourceError.rejected("fifth_scene_movie_clock") }
+            count = try FifthMotionVideo.frameCount(source, bytes: bytes, height: h, embedded: embedded != nil)
         }
         self.source = source
         self.assets = assets

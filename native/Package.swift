@@ -2,18 +2,33 @@
 import PackageDescription
 import Foundation
 
+// Keep title-specific files in their existing Swift modules. Each target owns
+// exactly its shared source directory and its explicitly registered title code.
+let title05 = "Sources/Titles/Title05"
+let core = ["Sources/MangekyouCore", "\(title05)/Core"]
+let media = ["Sources/MangekyouMedia", "\(title05)/Media"]
+let desktop = ["macOS", "\(title05)/macOS"]
+let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let localTools = ["Sources/MangekyouScript", "Sources/MangekyouInspect"].filter {
+    FileManager.default.fileExists(atPath: packageRoot.appendingPathComponent($0).path)
+}
+let extras = ["Tests", "iPad", "Title02Desktop", "\(title05)/Desktop", "\(title05)/Tools", "\(title05)/README.md"] + localTools
+
 let package = Package(
     name: "Mangekyou",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "MangekyouCore", targets: ["MangekyouCore"]),
         .library(name: "MangekyouMedia", targets: ["MangekyouMedia"]),
-        .executable(name: "Mangekyou", targets: ["MangekyouApp"]),
+        .executable(name: "Mangekyou", targets: ["macOS"]),
     ],
     targets: [
-        .target(name: "MangekyouCore"),
-        .target(name: "MangekyouMedia", dependencies: ["MangekyouCore"]),
-        .executableTarget(name: "MangekyouApp", dependencies: ["MangekyouCore", "MangekyouMedia"]),
+        .target(name: "MangekyouCore", path: ".",
+                exclude: extras + media + desktop, sources: core),
+        .target(name: "MangekyouMedia", dependencies: ["MangekyouCore"], path: ".",
+                exclude: extras + core + desktop, sources: media),
+        .executableTarget(name: "macOS", dependencies: ["MangekyouCore", "MangekyouMedia"], path: ".",
+                          exclude: extras + core + media, sources: desktop),
         .testTarget(name: "MangekyouCoreTests", dependencies: ["MangekyouCore", "MangekyouMedia"])
     ]
 )

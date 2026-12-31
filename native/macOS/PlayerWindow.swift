@@ -254,7 +254,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
     }
 }
 
-private struct DialogueFrameTexture: Sendable {
+struct DialogueFrameTexture: Sendable {
     let image: CGImage
     let bounds: CGRect
     let alpha: UInt8
@@ -263,7 +263,7 @@ private struct DialogueFrameTexture: Sendable {
     var beforePetals = false
 }
 
-private struct PlayerLayer: Sendable, Identifiable {
+struct PlayerLayer: Sendable, Identifiable {
     static let savedCaptureID = UInt64.max
     static let openingWhiteOverlapID = UInt64.max - 2
     static let logScrollbarThumbID = UInt64.max - 3
@@ -701,7 +701,7 @@ private actor PlayerSession {
             if FifthRoute.selected?.stage == "strict" {
                 try routeTiming.record(kind: kind, anchor: start + UInt64(ticks) * 1_000_000, ticks: target)
             }
-            try machine.advancePlacementClock(ticks: target)
+            try advancePresentationWait(ticks: target)
             ticks += target
         }
         guard lastVoiceReceipt[channel] == step else {
@@ -743,12 +743,19 @@ private actor PlayerSession {
                                        ticks: target - elapsed)
                 now = target
             } else { now = Int32(min(Double(text.duration), max(measured.rounded(), Double(target)))) }
-            try machine.advancePlacementClock(ticks: now - elapsed)
+            try advancePresentationWait(ticks: now - elapsed)
             elapsed = now
         }
         #if TITLE05_CHECKS
         FileHandle.standardError.write(Data("audit_text=1 step=\(step) interval=\(text.interval) elapsed=\(elapsed) duration=\(text.duration) tapped=\(revealStep == step)\n".utf8))
         #endif
+    }
+
+    // These frames spend host time while the script stays at an event wait.
+    // A pending V11 reset belongs to that frame, before the next input.
+    private func advancePresentationWait(ticks: Int32) throws {
+        let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(ticks) : ticks
+        try machine.advancePlacementClock(ticks: elapsed)
     }
 
     private var startupSkipSteps: Int?
@@ -1736,7 +1743,8 @@ private actor PlayerSession {
                 autoAnchor = position
                 try machine.advanceSecondAuto(ticks:ticks,newLine:fresh)
             } else if isAutomaticDialogueWait {
-                let elapsed = try machine.sampleLiveDialogueSkipClock(ticks: ticks)
+                let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(ticks) :
+                    try machine.sampleLiveDialogueSkipClock(ticks: ticks)
                 try machine.dispatchStopCallback(elapsedTicks: elapsed)
             }
         case .openDialogueLog(let playback, let steps):
@@ -1882,9 +1890,10 @@ private actor PlayerSession {
             if machine.phase == .waiting, let remaining = machine.clickWaitRemaining, remaining >= 0 {
                 let status = machine.playbackStatus
                 if startupSkipSteps == status.steps, Self.startupWaitCanBeSkipped(status.currentLocation) {
-                    startupSkipSteps = nil
-                    try machine.advanceClickWait(ticks: remaining)
-                    try machine.advancePlacementClock(ticks: remaining)
+                    let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(remaining) : remaining
+                    if elapsed >= remaining { startupSkipSteps = nil }
+                    try machine.advanceClickWait(ticks: elapsed)
+                    try machine.advancePlacementClock(ticks: elapsed)
                     if traceStartup, let location = status.currentLocation {
                         FileHandle.standardError.write(Data(
                             "player_startup_skip source=\(location.sourceFile) remaining=\(remaining)\n".utf8))
@@ -1947,8 +1956,13 @@ private actor PlayerSession {
                 if !accelerated || sample || sampledPreviousWait { await presentTimedFrame(playbackSnapshot()) }
                 sampledPreviousWait = sample
                 let ticks = try await waitTicks(remaining, sampleAccelerated: sample, frameStart: frameStart)
-                let elapsed = firstTitle ? try machine.consumeResearchSkipTime(hostTicks: ticks,
-                    allowHeadlessStreams: true, allowObservedDirectSounds: true, allowHeadlessMovies: true) : ticks
+                let elapsed: Int32
+                if fifthTitle != nil {
+                    elapsed = try machine.fifthWaitTicks(ticks)
+                } else if firstTitle {
+                    elapsed = try machine.consumeResearchSkipTime(hostTicks: ticks,
+                        allowHeadlessStreams: true, allowObservedDirectSounds: true, allowHeadlessMovies: true)
+                } else { elapsed = ticks }
                 try machine.advanceClickWait(ticks: elapsed)
                 try machine.advancePlacementClock(ticks: elapsed)
                 continue
@@ -1972,7 +1986,8 @@ private actor PlayerSession {
                 }
                 sampledPreviousWait = sample
                 let wallTicks = try await waitTicks(request.duration, sampleAccelerated: sample, frameStart: frameStart)
-                let ticks = try machine.sampleLiveDialogueSkipClock(ticks: wallTicks)
+                let ticks = fifthTitle != nil ? try machine.fifthWaitTicks(wallTicks) :
+                    try machine.sampleLiveDialogueSkipClock(ticks: wallTicks)
                 try machine.advanceTimedStop(ticks: ticks)
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
@@ -2005,12 +2020,16 @@ private actor PlayerSession {
                 let frameStart = !accelerated ? ProcessInfo.processInfo.systemUptime : nil
                 if !accelerated { await presentTimedFrame(playbackSnapshot()) }
                 let ticks = try await waitTicks(endpoint, frameStart: frameStart)
-                try machine.advancePlacementClock(ticks: ticks)
+                try advancePresentationWait(ticks: ticks)
                 continue
             }
             if skipAudioForChoiceProbe, machine.soundPlaybackRequest != nil {
                 try machine.acknowledgeSoundPlayback()
                 continue
+            }
+            if fifthTitle != nil, machine.liveDialogueSkipIsActive, machine.isWaitingForStoryChoice {
+                // The branch takes a fresh input. Never carry Skip into its first line.
+                machine.cancelLiveDialogueSkip()
             }
             if secondTitle, machine.isWaitingForStoryChoice || machine.canStartFromTitle {
                 machine.stopDialoguePlaybackMode()
@@ -2398,11 +2417,11 @@ private actor PlayerSession {
         let selectionTransition = layer.resource.rangeSHA256 == Self.selectionTransitionDigest
         let opacityPreview = firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationOpacityPreview ||
             layer.resource.sourceSHA256 == ScriptMachine.configurationOpacityPreviewDigest ||
-            fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.opacityPreview
+            fifthTitle != nil && layer.resource.sourceSHA256 == ScriptImageRecipe.fifthOpacityPreview
         let configurationPreview = opacityPreview ||
             firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationFontPreview ||
             layer.resource.sourceSHA256 == ScriptMachine.configurationFontPreviewDigest ||
-            fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.fontPreview
+            fifthTitle != nil && layer.resource.sourceSHA256 == ScriptImageRecipe.fifthFontPreview
         let secondWindow = secondTitle && layer.resource.sourceSHA256 == SecondLocalLaunch.windowFrame
         let alphaOnly = (fifthTitle != nil || secondWindow) && layer.unappliedTransformReasons == ["config_message_alpha_pending"] &&
             (configurationPreview || secondWindow || layer.resource.sourceSHA256 == Self.dialogueFrameDigest)
@@ -2412,9 +2431,11 @@ private actor PlayerSession {
               layer.scaleXPercent == 100, layer.scaleYPercent == 100 else { return nil }
         let defaultTime: Int32? = configurationPreview || secondWindow ? 0 : nil
         guard let member = layer.selectedMember ?? defaultTime,
-              let ticks = layer.motionElapsedTicks ?? defaultTime,
-              let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
-              let entries = recipe.scopedTextureKeys(keys) else { return nil }
+              let ticks = layer.motionElapsedTicks ?? defaultTime else { return nil }
+        let keys = fifthTitle != nil && configurationPreview ?
+            recipe.fifthMotionKeys(layer.resource, member: member, ticks: ticks) :
+            recipe.motionKeys(layer.resource, selectedMember: member, time: ticks)
+        guard let keys, let entries = recipe.scopedTextureKeys(keys) else { return nil }
         if selectionTransition {
             guard layer.boundTextureLocations.isEmpty, entries.count == 1,
                   entries[0].texture.texture_numbers?.first == 0, entries[0].states.count <= 1 else { return nil }
@@ -2990,7 +3011,7 @@ private actor PlayerSession {
             let metadata: [[String:Any]] = layers.map { layer in
                 ["id":String(layer.id),"priority":layer.priority,"sha":layer.resource.sourceSHA256,
                  "member":layer.selectedMember ?? -1,"tick":layer.motionElapsedTicks ?? -1,
-                 "template":isUnboundFifthPortrait(layer),"preview":layer.boundRasterPreview?.rangeSHA256 ?? "",
+                 "template":FifthLayerRenderer.isUnboundPortrait(layer, recipe: recipe),"preview":layer.boundRasterPreview?.rangeSHA256 ?? "",
                  "bound":layer.boundTextureLocations.values.map(\.rangeSHA256).sorted(),
                  "anchor":[layer.alignmentXPercent,layer.alignmentYPercent]]
             }
@@ -3085,21 +3106,15 @@ private actor PlayerSession {
                 }
             }
             if fifthTitle != nil {
-                // A default text effect with no bound message exposes a sample
-                // JPEG. V11 thumbnails and the compositor both omit that sample.
-                if textEffectTime(layer) != nil, layer.priority == 1109,
-                   layer.boundTextureLocations.isEmpty, layer.boundRasterPreview == nil,
-                   !messages.contains(where: { $0.id == layer.id && $0.isVisible }) {
-                    return nil
-                }
+                if FifthLayerRenderer.shouldOmit(layer, recipe: recipe, messages: messages,
+                                                 textEffect: textEffectTime(layer) != nil) { return nil }
                 do {
-                    if isUnboundFifthPortrait(layer) { return nil }
                     if let effect = FifthEffect(layer) { return try fifthEffectLayer(effect, layer) }
                     if let frame = try fifthInterfaceLayer(layer) { return frame }
-                    if layer.resource.sourceSHA256 == Self.fifthPortraitDigest,
+                    if layer.resource.sourceSHA256 == FifthLayerRenderer.portraitDigest,
                        let action = layer.selectedMember, let tick = layer.motionElapsedTicks,
                        !layer.boundTextureLocations.isEmpty, FifthRoute.selected != nil {
-                        notePortraitFallback(layer,member:action,tick:tick)
+                        fifthLayers.notePortraitFallback(layer, member: action, tick: tick)
                     }
                 } catch {
                     let detail = layerIssue(layer.resource, String(describing: error))
@@ -3653,7 +3668,7 @@ private actor PlayerSession {
                     "63215beb5843f6cf52577c8202e350e80baaa8fc6b808255e093e125084383fa"
                 let systemButton = layer.resource.sourceSHA256 ==
                     "fbdc9326ec004de7c81fe0e38724ab16ec1564349a01543444d8773bddd35e7a" ||
-                    (fifthTitle != nil && layer.resource.sourceSHA256 == Self.fifthWindowControl)
+                    (fifthTitle != nil && layer.resource.sourceSHA256 == FifthLayerRenderer.windowControl)
                 if systemButton || volumeButton {
                     // The slot-0 and slot-1 texture keys both anchor at their center.
                     alignmentX = 50
@@ -4269,7 +4284,7 @@ private actor PlayerSession {
                (layer.motionElapsedTicks ?? .max) < 200 { return true }
             if fifthTitle != nil, layer.motionIsAdvancing, let effect = FifthEffect(layer),
                effect != .bars { return true }
-            if fifthTitle != nil, layer.resource.sourceSHA256 == Self.fifthPortraitDigest,
+            if fifthTitle != nil, layer.resource.sourceSHA256 == FifthLayerRenderer.portraitDigest,
                layer.motionIsAdvancing, layer.selectedMember != 0 { return true }
             if layer.resource.sourceSHA256 == Self.dialogueFrameDigest {
                 // Enable repeats the same two draw keys. Disable reaches a
@@ -4653,147 +4668,20 @@ private actor PlayerSession {
         return try staticRaster(ref, selectedMember: nil).image
     }
 
-    private let fifthEffects = FifthEffectCache()
-    private var recordedEffects = Set<String>()
-    private var portraitAuditKeys = Set<String>()
-    private func notePortraitFallback(_ layer: ScriptMachine.StaticImageLayer, member:Int32, tick:Int32) {
-        let mark = String(layer.id) + "-" + String(member)
-        guard portraitAuditKeys.count < 2048, portraitAuditKeys.insert(mark).inserted else { return }
-        FifthRoute.record("portraitState",["id":String(layer.id),"action":member,"time":tick,
-            "reason":layer.unappliedTransformReasons,"binding":layer.boundTextureLocations[0]?.rangeSHA256 ?? "",
-            "filters":layer.filterOverrides.values.map { Data($0.utf8).sha256Hex },
-            "scale":[layer.scaleXPercent,layer.scaleYPercent],"priority":layer.priority])
-    }
+    private let fifthLayers = FifthLayerRenderer()
 
     private func fifthEffectLayer(_ effect: FifthEffect, _ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
-        // The bitmap filter belongs to the bound texture. A K05 switch
-        // from the neutral action to action 35 retains that binding.
-        let filter = effect == .portrait ? try FifthImageFilters.portrait(layer) : nil
-        let draws = try fifthEffects.resolve(effect, layer:layer, recipe:recipe, assets:assets, ffmpeg:ffmpeg,
-            pixel:{ $0 ? Self.whitePixel : Self.blackPixel },
-            texture:{ try fifthTexture(layer.resource, $0) },
-            raster:{ try staticRaster($0, selectedMember:nil, imageFilter:filter).image },
-            bytes:{ try rasterPayload($0) }, table:{ try machine.particleRandomTable() },portraitFilter:filter)
-        if let filter, FifthRoute.selected != nil, let binding = layer.boundTextureLocations[0] {
-            let signature = "filtered-" + String(layer.id)
-            if recordedEffects.insert(signature).inserted {
-                FifthRoute.record("filteredAction",["source":binding.sourceSHA256,
-                    "descriptor":Data(filter.utf8).sha256Hex,"member":layer.selectedMember ?? -1,
-                    "time":layer.motionElapsedTicks ?? -1,"step":machine.playbackStatus.steps])
-            }
-        }
-        if FifthRoute.selected != nil, let ticks = layer.motionElapsedTicks {
-            let sample = effect == .interlude ? min(10,ticks/500) : 0
-            let signature = effect.rawValue + "-" + String(layer.selectedMember ?? -1) + "-" + String(sample)
-            if !draws.isEmpty, recordedEffects.insert(signature).inserted {
-                FifthRoute.record("effect",["kind":String(describing:effect),"source":effect.rawValue,
-                    "member":layer.selectedMember ?? -1,"time":ticks,"draws":draws.count,
-                    "step":machine.playbackStatus.steps,"rects":draws.prefix(3).map {
-                        [$0.rect.minX,$0.rect.minY,$0.rect.width,$0.rect.height] }])
-            }
-        }
-        guard let first = draws.first else { return nil }
-        return PlayerLayer(id:layer.id, image:first.image, hoverImage:nil, x:layer.x, y:layer.y,
-            priority:layer.priority, opacity:layer.opacity, scaleXPercent:100, scaleYPercent:100, fifthDraws:draws,
-            alignmentXPercent:0, alignmentYPercent:0, usesVolumeButtonOffsets:false, isWindowControl:false)
-    }
-
-    private static let fifthPortraitDigest =
-        "52d65f9113d5c32e62800398ffcda3a3046a248e9c6098fa5cb583dfc86fdc11"
-
-    // Original V11 slots keep the unused portrait objects allocated. Their
-    // 444 × 379 sample texture is absent from the corresponding backgrounds,
-    // including slots with several idle objects over a real bound character.
-    private func isUnboundFifthPortrait(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
-        guard layer.resource.sourceSHA256 == Self.fifthPortraitDigest,
-              layer.resource.rangeSHA256 == Self.fifthPortraitDigest, layer.selectedMember == 0,
-              layer.boundTextureLocations.isEmpty, layer.boundRasterPreview == nil,
-              layer.resource.byteOffset == 0, layer.resource.byteLength == 34_183,
-              let sample = recipe.embeddedTexture(layer.resource,slot:0) else { return false }
-        return sample.location.rangeSHA256 == "1dcb770069825256418412db3817754705a51bd23f44c97809adacb7705d793d" &&
-            sample.size == CGSize(width:444,height:379) && sample.hasZeroAnchorOffset
+        try fifthLayers.effectLayer(effect, layer, recipe: recipe, assets: assets, ffmpeg: ffmpeg,
+            step: machine.playbackStatus.steps, pixel: { $0 ? Self.whitePixel : Self.blackPixel },
+            texture: { try fifthTexture(layer.resource, $0) },
+            raster: { try staticRaster($0, selectedMember: nil, imageFilter: $1).image },
+            bytes: { try rasterPayload($0) }, table: { try machine.particleRandomTable() })
     }
 
     private func fifthInterfaceLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
-        let source = layer.resource
-        var x: Int32 = 0, y: Int32 = 0
-        var alpha = Int(layer.opacity)
-        var hover: CGImage?
-        var disabled = false
-        let image: CGImage
-        switch source.sourceSHA256 {
-        case FifthTitleScene.background:
-            return try titleSceneFrame(layer)
-        case Self.fifthPortraitDigest:
-            guard let action = layer.selectedMember, let clock = layer.motionElapsedTicks else { return nil }
-            #if TITLE05_DESKTOP
-            let sampled = recipe.fifthMotionKeys(source, member:action, ticks:clock)
-            #else
-            let sampled = recipe.motionKeys(source, selectedMember:action, time:clock)
-            #endif
-            guard let keys = sampled, let entries = recipe.scopedTextureKeys(keys), entries.count == 1,
-                  let entry = entries.first, entry.texture.texture_numbers?.first == 0,
-                  entry.texture.literalAnchorRatio?.x == 0.5, entry.texture.literalAnchorRatio?.y == 1,
-                  entry.texture.source_areas?.first == [0, 0, 0, 0],
-                  let transform = recipe.axisAlignedState(entry.states + [entry.texture]),
-                  let opacity = recipe.composedOpacity(texture: entry.texture, states: entry.states),
-                  let modes = recipe.composedRasterModes(texture: entry.texture, states: entry.states),
-                  modes.blend == 1,
-                  !layer.unappliedTransform || (layer.fractionalScalePercent != nil &&
-                    layer.unappliedTransformReasons == ["placement_scale_transition"]) else { return nil }
-            guard let ref = layer.boundTextureLocations[0] ?? layer.boundRasterPreview else { return nil }
-            let filter = try FifthImageFilters.portrait(layer)
-            image = try staticRaster(ref, selectedMember: nil, imageFilter:filter).image
-            let sx = layer.fractionalScalePercent.map { Double($0.x) } ?? Double(layer.scaleXPercent)
-            let sy = layer.fractionalScalePercent.map { Double($0.y) } ?? Double(layer.scaleYPercent)
-            guard let scaleX = Int32(exactly: (sx * transform.scaleX).rounded()),
-                  let scaleY = Int32(exactly: (sy * transform.scaleY).rounded()) else { return nil }
-            return PlayerLayer(id: layer.id, image: image, hoverImage: nil, x: layer.x, y: layer.y,
-                priority: layer.priority, opacity: UInt8(clamping: (alpha * Int(opacity) + 127) / 255),
-                scaleXPercent: scaleX, scaleYPercent: scaleY,
-                motionOffset: CGPoint(x: transform.x * sx / 100, y: transform.y * sy / 100),
-                sampledScale: SIMD2(Float(sx * transform.scaleX), Float(sy * transform.scaleY)), isSampledPortrait: true,
-                alignmentXPercent: 50, alignmentYPercent: 100, textureFilter: Int32(modes.sampling),
-                usesVolumeButtonOffsets: false, isWindowControl: false)
-        case "b1a61b289885d5ccb9d64ea6174adec53a0afddf2d317d87751b4fdbd9057d23":
-            image = try fifthTexture(source, "仕切り線.png")
-            x = 50
-            y = 50
-            alpha = (alpha * 63 + 127) / 255
-        case FifthTitleScene.dialog:
-            image = try fifthTexture(source, "確認_フレーム.png")
-            x = 50
-            y = 50
-        case FifthTitleScene.caution:
-            image = try fifthTexture(source, "警告文.png")
-        case FifthTitleScene.frame:
-            image = try fifthTexture(source, "frame.png")
-            alpha = alpha * 102 / 255
-        case FifthTitleScene.button, FifthTitleScene.quit:
-            let quit = source.sourceSHA256 == FifthTitleScene.quit
-            x = quit ? 50 : 0
-            y = 50
-            disabled = layer.researchButtonLocked == true
-            if let idle = layer.boundTextureLocations[0] {
-                image = try staticRaster(idle, selectedMember: nil).image
-            } else {
-                image = try fifthTexture(source, quit ? "quit_off.png" : "album_off.png")
-            }
-            if disabled {
-                hover = nil
-            } else if let active = layer.boundTextureLocations[1] {
-                hover = try staticRaster(active, selectedMember: nil).image
-            } else {
-                hover = try fifthTexture(source, quit ? "quit_on.png" : "album_on.png")
-            }
-        default:
-            return nil
-        }
-        return PlayerLayer(id: layer.id, image: image, hoverImage: hover, x: layer.x, y: layer.y,
-            priority: layer.priority, opacity: UInt8(clamping: alpha), scaleXPercent: layer.scaleXPercent,
-            scaleYPercent: layer.scaleYPercent, alignmentXPercent: x, alignmentYPercent: y,
-            textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false, isWindowControl: false,
-            isLockedTitleLabel: disabled)
+        try fifthLayers.interfaceLayer(layer, recipe: recipe, titleFrame: { try titleSceneFrame(layer) },
+            texture: { try fifthTexture(layer.resource, $0) },
+            raster: { try staticRaster($0, selectedMember: nil, imageFilter: $1).image })
     }
 
     private func textEffectTime(_ layer: ScriptMachine.StaticImageLayer) -> Int32? {
@@ -5185,7 +5073,7 @@ private actor PlayerSession {
                 do {
                     if let effect = FifthEffect(layer) {
                         if let frame = try fifthEffectLayer(effect, layer) { timedImageLayers.append(frame) }
-                    } else if layer.resource.sourceSHA256 == Self.fifthPortraitDigest {
+                    } else if layer.resource.sourceSHA256 == FifthLayerRenderer.portraitDigest {
                         if let frame = try fifthInterfaceLayer(layer) { timedImageLayers.append(frame) }
                     }
                 } catch {
@@ -6092,8 +5980,6 @@ private actor PlayerSession {
         return try result.get()
     }
 
-    private static let fifthWindowControl = "b5fc319a125f6b956448c68b9ed0c9bdcc9e6c36a921e99dc761940413f8e5b8"
-    private static let fifthUpperControl = "8b6f871a0a54047558bd8c4c3d8da41c3bffe4acd71823a33763ab95080c7b4e"
     private static let titleButtonContainerDigest = "0f49b2d5f24def184da0c66b5facc9c4ee743e284fb4ef616d2fee6083ebdc77"
     private static let openingWhiteDigest = "f367f2617668806504ae0ee370797a2adf39ba5afc72b78631bc249a09dcbbee"
     private static let dialogueCursorDigest = "89f5846d3ab5b70e012456b625a27ddd9ae3146376651881b2d01082276e57e9"
@@ -6400,17 +6286,8 @@ private actor PlayerSession {
             let checked = layer.researchButtonChecked == true && layer.researchButtonLocked != true
             return layer.boundTextureLocations[checked ? 1 : 0]
         }
-        if fifthTitle != nil {
-            let sha = layer.resource.sourceSHA256
-            if sha == Self.fifthWindowControl || sha == Self.fifthUpperControl ||
-                sha == FifthTitleScene.option || sha == FifthTitleScene.saveFooter ||
-                sha == FifthTitleScene.extraControl || sha == FifthTitleScene.trackPage ||
-                sha == FifthTitleScene.yes || sha == FifthTitleScene.no {
-                let selected = layer.researchButtonChecked == true && layer.researchButtonLocked != true
-                let slot: Int32 = selected ? 1 : 0
-                return layer.boundTextureLocations[slot] ??
-                    recipe.embeddedTexture(layer.resource, slot: slot)?.location
-            }
+        if fifthTitle != nil, FifthLayerRenderer.isDialogControl(layer.resource.sourceSHA256) {
+            return FifthLayerRenderer.dialogTexture(layer, recipe: recipe)
         }
         guard layer.selectedMember == 0 else { return nil }
         if Self.saveFooterButtonDigests.contains(layer.resource.sourceSHA256) {
@@ -8437,7 +8314,7 @@ struct PlayerWindow: View {
             let digest = (try? JSONEncoder().encode(text))?.sha256Hex ?? "-"
             let more = current.stopCallbackButtons.values.contains { $0.array == "extendbutton" }
             let voice = audio.contains { ScriptMachine.streamSaveChannelIndex($0.key) == 16 && $0.value.isPlaying }
-            let row = "audit_log command=\(command) step=\(current.status.steps) log=\(current.isDialogueLogFrame) rows=\(current.messages.count) more=\(more) scroll=\(current.dialogueLogScrollbar?.value ?? -1) max=\(current.dialogueLogScrollbar?.maximum ?? -1) quick=\(current.hasQuickSlot) text=\(digest) storyVoice=\(voice)"
+            let row = "audit_log command=\(command) step=\(current.status.steps) log=\(current.isDialogueLogFrame) rows=\(current.messages.count) more=\(more) scroll=\(current.dialogueLogScrollbar?.value ?? -1) max=\(current.dialogueLogScrollbar?.maximum ?? -1) quick=\(current.hasQuickSlot) text=\(digest) storyVoice=\(voice) skip=\(current.dialogueFastForwardActive)"
             FileHandle.standardError.write(Data("\(row)\n".utf8))
             if name == "finish" {
                 let ok = masterGain == 0 && issue == nil && !current.isSystemLoadFrame && current.canOpenDialogueLog
@@ -8456,6 +8333,10 @@ struct PlayerWindow: View {
         let input: PlayerSession.Input?
         if let action = logProbe(command, frame: current) {
             input = action
+        } else if command == "skipclock", options.hasPrefix("logcheck fast "),
+                  current.dialogueFastForwardActive, !current.waitingForChoice, !current.isSystemLoadFrame {
+            // Accelerated QA has no idle timer. Send one regular Skip clock input.
+            input = .dialogueClock(64)
         } else if name == "click", !current.isSystemLoadFrame, !current.canStartFromTitle,
            !current.waitingForChoice {
             input = .click

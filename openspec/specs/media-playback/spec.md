@@ -2,7 +2,7 @@
 
 ## Purpose
 
-定义共享图像处理和平台媒体播放之间的职责。证据为基准提交 `ba8e391` 的 [图像配方](../../../native/Sources/MangekyouMedia/ScriptImageRecipe.swift)、[macOS 播放器](../../../native/Sources/MangekyouApp/PlayerWindow.swift) 与 [iPad 宿主](../../../native/iPad/FourthTitle.swift) 静态源码。实际音视频同步与像素等价为 `not_tested`。
+定义共享图像处理和平台媒体播放之间的职责。证据为基准提交 `ba8e391` 的 [图像配方](../../../native/Sources/MangekyouMedia/ScriptImageRecipe.swift)、[macOS 播放器](../../../native/macOS/PlayerWindow.swift) 与 [iPad 宿主](../../../native/iPad/FourthTitle.swift) 静态源码。实际音视频同步与像素等价为 `not_tested`。
 
 ## Requirements
 
