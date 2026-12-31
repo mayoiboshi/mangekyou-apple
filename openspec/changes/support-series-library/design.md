@@ -2,7 +2,7 @@
 
 ## Context
 
-基准提交 `ba8e391` 的 macOS [GameLibrary](../../../native/Sources/MangekyouApp/MangekyouApp.swift#L94) 和 [PlayerSession](../../../native/Sources/MangekyouApp/PlayerWindow.swift#L457) 持有第四作导入和会话逻辑。iPad 入口直接创建 [FourthTitle](../../../native/iPad/MangekyouPad.swift)。两端已共用 [ScriptMachine](../../../native/Sources/MangekyouCore/ScriptMachine.swift#L375) 和媒体库。以上为静态源码范围。
+基准提交 `ba8e391` 的 macOS [GameLibrary](../../../native/macOS/MangekyouMac.swift#L97) 和 [PlayerSession](../../../native/macOS/PlayerWindow.swift#L602) 持有第四作导入和会话逻辑。iPad 入口直接创建 [FourthTitle](../../../native/iPad/MangekyouPad.swift)。两端已共用 [ScriptMachine](../../../native/Sources/MangekyouCore/ScriptMachine.swift#L375) 和媒体库。以上为静态源码范围。
 
 ## Goals / Non-Goals
 

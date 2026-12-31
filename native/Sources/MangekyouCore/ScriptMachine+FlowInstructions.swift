@@ -105,19 +105,16 @@ extension ScriptMachine {
             step.action = "clear_empty_scope_candidate"; return
         }
         var handles: [UInt64] = [], sawEmpty = false
-        var selectorBaseHashes: [String?] = []
         for i in record.fields.indices {
             let raw = try record.field(i)
             if raw.isEmpty { sawEmpty = true; continue }
             guard !sawEmpty else { throw ResourceError.rejected("scope_gap_before_nonempty_selector_unverified") }
             let value = try ScriptExpression.parse(raw).readOnly(in: step.storage, rejectingMutation: "mutating_object_selector_outside_profile")
-            guard case .object(let handle) = value, handle == ScriptStorage.configHandle || handle == ScriptStorage.saveDataHandle || handle == ScriptStorage.temporaryDataHandle || handle == ScriptStorage.memoryDataHandle || handle == ScriptStorage.systemKeyHandle || handle == ScriptStorage.fileLogHandle || handle == ScriptStorage.dialogHandle || handle == ScriptStorage.lineLogHandle || handle == ScriptStorage.dialogueLogHandle || handle == ScriptStorage.mathHandle || handle == ScriptStorage.miscHandle || handle == ScriptStorage.systemHandle || handle == ScriptStorage.effectHandle || ScriptStorage.isStreamHandle(handle) || ScriptStorage.isDirectSoundHandle(handle) || handle == ScriptStorage.inputHandle || handle == ScriptStorage.replacementHandle || handle == ScriptStorage.cameraHandle || step.storage.tables[handle] != nil || step.storage.lists[handle] != nil || step.storage.images[handle] != nil || step.storage.movies[handle] != nil || step.storage.timers[handle] != nil || step.storage.buttons.contains(handle) || step.storage.messages[handle] != nil || step.storage.bars[handle] != nil
+            guard case .object(let handle) = value, handle == ScriptStorage.configHandle || handle == ScriptStorage.saveDataHandle || handle == ScriptStorage.systemDataHandle || handle == ScriptStorage.pathHandle || handle == ScriptStorage.imagePoolHandle || handle == ScriptStorage.temporaryDataHandle || handle == ScriptStorage.memoryDataHandle || handle == ScriptStorage.systemKeyHandle || handle == ScriptStorage.fileLogHandle || handle == ScriptStorage.dialogHandle || handle == ScriptStorage.lineLogHandle || handle == ScriptStorage.dialogueLogHandle || handle == ScriptStorage.mathHandle || handle == ScriptStorage.miscHandle || handle == ScriptStorage.systemHandle || handle == ScriptStorage.effectHandle || ScriptStorage.isStreamHandle(handle) || ScriptStorage.isDirectSoundHandle(handle) || handle == ScriptStorage.inputHandle || handle == ScriptStorage.replacementHandle || handle == ScriptStorage.cameraHandle || step.storage.tables[handle] != nil || step.storage.lists[handle] != nil || step.storage.images[handle] != nil || step.storage.movies[handle] != nil || step.storage.timers[handle] != nil || step.storage.buttons.contains(handle) || step.storage.messages[handle] != nil || step.storage.bars[handle] != nil
             else { throw ResourceError.rejected("non_table_or_string_scope_selector_unverified") }
             handles.append(handle)
-            selectorBaseHashes.append(Self.researchScopeSelectorBaseSHA256(raw))
         }
         step.storage.frames[step.storage.frames.count-1].tableScope = handles
-        pendingResearchScopeSelectorBaseSHA256s = selectorBaseHashes
         step.action = sawEmpty ? "select_scope_empty_suffix_candidate" : "select_table_scope_candidate"
     }
 
@@ -132,7 +129,7 @@ extension ScriptMachine {
         }
         let label = try step.callLabel(1)
         if label.isEmpty {
-            if nativeCommandProfile == .title03 { step.storage.systemFrameEventName = Data() }
+            step.storage.systemFrameEvent = nil
             step.action = "system_frame_event_clear_candidate"
             return
         }
@@ -140,12 +137,11 @@ extension ScriptMachine {
         guard program.ancestors[destination].isEmpty else {
             throw ResourceError.rejected("system_event_target_inside_control_block")
         }
-        // The third-title setter at 0x543639 normalizes the label
-        // through 0x5505fc, which passes literal @@ labels through.
-        if nativeCommandProfile == .title03 {
-            step.storage.systemFrameEventName = try encodeScriptCP932(label)
-        }
-        step.target = records[destination].location
+        // 0x6b34d1 compares the event name and resolves the label
+        // through 0x6c06f0 before replacing the stored target.
+        let location = records[destination].location
+        step.storage.systemFrameEvent = location
+        step.target = location
         step.action = "system_frame_event_registration_candidate"
     }
 
@@ -157,12 +153,14 @@ extension ScriptMachine {
             throw ResourceError.rejected("go_requires_module_path")
         }
         defer { step.repository = activeRepository }
-        pendingModuleCandidates = try activeRepository.catalog.variants(for: path)
-        step.nextProgram = try activeRepository.load(path)
+        let logical = try activeRepository.catalog.resourcePath(path, currentSourceFile: record.location.sourceFile)
+        pendingModuleCandidates = try activeRepository.catalog.variants(for: logical)
+        step.nextProgram = try activeRepository.load(logical)
         step.next = try step.nextProgram.label(step.callLabel())
         guard step.nextProgram.ancestors[step.next].isEmpty else {
             throw ResourceError.rejected("go_target_inside_control_block")
         }
+        step.storage.releaseLocalMessages(fromFrame: 1)
         step.storage.frames.removeSubrange(1...)
         step.storage.frames[0].controls.removeAll()
         step.storage.frames[0].ifConditions.removeAll()
@@ -174,12 +172,17 @@ extension ScriptMachine {
         let record = step.record
         guard command != "jmp" ? (1...18).contains(record.fields.count) : (1...2).contains(record.fields.count)
         else { throw ResourceError.rejected("unsupported_call_argument_slots") }
+        var activeCallerLabelSearchEligible = command == "sub" && record.fields.count == 1
         if record.fields.count >= 2 {
             let raw = try record.field(1)
             guard !raw.isEmpty || record.fields.count > 2 else { throw ResourceError.rejected("empty_module_field_mapping_not_verified") }
             let file: String
-            if raw.isEmpty || asciiLower(raw) == "self" { file = "self" }
+            if raw.isEmpty || asciiLower(raw) == "self" {
+                file = "self"
+                activeCallerLabelSearchEligible = command == "sub"
+            }
             else {
+                activeCallerLabelSearchEligible = false
                 let value = try ScriptExpression.parse(raw).readOnly(in: step.storage, rejectingMutation: "mutating_module_selector_outside_profile")
                 guard case .string(let string) = value else { throw ResourceError.rejected("non_string_module_selector") }
                 file = string
@@ -187,19 +190,9 @@ extension ScriptMachine {
             if asciiLower(file) != "self" {
                 guard var activeRepository = step.repository else { throw ResourceError.rejected("module_catalog_required") }
                 defer { step.repository = activeRepository }
-                let catalog = activeRepository.catalog
-                let location = record.location
-                let thirdTitleValueReset = command == "sub"
-                    && location.rangeSHA256 == "982c481dcf177db37fc33f872f2a78ceb1f98885e7314340c35ac11f9c3bd664"
-                    && (location.sourceSHA256 == "54f1d0f2aa5a80eb93819723d87f42148ff0194f4c28c352c2d4195ddecacd17"
-                        || location.sourceSHA256 == "fdc78040811c11d0243ed16ffaea560017df7409400670810902dae43d5716e1")
-                // Both title 3 root variants name their sibling value.s.
-                // The directory index and reset label agree on that module.
-                let path = thirdTitleValueReset
-                    ? try catalog.relativeResourcePath(file, currentSourceFile: location.sourceFile)
-                    : file
-                pendingModuleCandidates = try catalog.variants(for: path)
-                step.nextProgram = try activeRepository.load(path)
+                let logical = try activeRepository.catalog.resourcePath(file, currentSourceFile: record.location.sourceFile)
+                pendingModuleCandidates = try activeRepository.catalog.variants(for: logical)
+                step.nextProgram = try activeRepository.load(logical)
             }
         }
         let label = try step.callLabel()
@@ -208,11 +201,11 @@ extension ScriptMachine {
         do {
             destination = try step.nextProgram.label(label)
         } catch ResourceError.rejected(let issue)
-            where issue == "unresolved_same_file_target" && command == "sub" && record.fields.count == 1 {
-            // Real helper scripts call labels in an active caller
-            // module with one-operand `sub` (for example the
-            // window-layout hide callback). Do not search the full
-            // catalog: only an unambiguous active caller is eligible.
+            where issue == "unresolved_same_file_target" && activeCallerLabelSearchEligible {
+            // Helper callbacks may target the active caller with a
+            // one-operand call or a self selector plus parameters.
+            // Never search the full catalog; only one active caller
+            // with an exact label match is eligible.
             var matches: [(program: ScriptProgram, index: Int)] = []
             var seen = Set<String>()
             for frame in step.storage.frames.reversed() {
@@ -250,21 +243,41 @@ extension ScriptMachine {
                 while arguments.last == "" { arguments.removeLast() }
                 if arguments.count > 1 { arguments = [arguments.joined(separator: ",")] }
             }
+            var unboundCallNameStringFallbacks = 0
             for (slot, raw) in arguments.enumerated() {
-                if raw.isEmpty { continue }
-                let value = try ScriptExpression.parse(raw).evaluate(read: { name in
-                    if asciiLower(name) == "selffilename",
-                       let source = step.repository?.catalog.reference(forPhysical: program.document.source.relativePath) {
-                        return .string(source.logicalPath)
+                if raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).isEmpty { continue }
+                let expression = try ScriptExpression.parseCallArgument(raw)
+                let value: ScriptValue
+                do {
+                    value = try expression.evaluate(read: { name in
+                        if asciiLower(name) == "selffilename",
+                           let source = step.repository?.catalog.reference(forPhysical: program.document.source.relativePath) {
+                            return .string(source.logicalPath)
+                        }
+                        return try step.storage.read(name)
+                    },
+                        write: { _,_ in throw ResourceError.rejected("mutating_call_parameter_outside_profile") },
+                        readIndexed: { [storage = step.storage] in try storage.readIndexed($0,$1) })
+                } catch ResourceError.unboundScalarNameSHA256(let digest) {
+                    // Static fifth-title call evidence routes type-4 parameters to ParamStr.
+                    // Preserve only a bare unresolved identifier as a string candidate;
+                    // compound expressions and other unknown names still stop.
+                    guard case .name = expression,
+                          raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+                             .range(of: #"^[\p{L}_][\p{L}\p{N}_]*$"#,
+                                    options: .regularExpression) != nil else {
+                        throw ResourceError.unboundScalarNameSHA256(digest)
                     }
-                    return try step.storage.read(name)
-                },
-                    write: { _,_ in throw ResourceError.rejected("mutating_call_parameter_outside_profile") },
-                    readIndexed: { [storage = step.storage] in try storage.readIndexed($0,$1) })
+                    value = .string(raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t")))
+                    unboundCallNameStringFallbacks += 1
+                }
                 switch value {
                 case .integer(let integer):
                     parameters[slot] = integer
-                    strings[slot] = raw.hasPrefix("$") ? raw : String(integer)
+                    // Script calls also use decimal literals as textual label components.
+                    let paddedDecimal = raw.utf8.count > 1 && raw.hasPrefix("0")
+                        && raw.utf8.allSatisfy { (48...57).contains($0) }
+                    strings[slot] = raw.hasPrefix("$") || paddedDecimal ? raw : String(integer)
                 case .string(let string):
                     guard string.utf8.count <= ScriptTextLimits.maximumValueBytes else { throw ResourceError.rejected("call_string_parameter_limit") }
                     strings[slot] = string
@@ -288,10 +301,16 @@ extension ScriptMachine {
                     objectNames[Data(asciiLower(name).utf8)] = handle
                 }
             }
+            if let localized = step.repository?.catalog.firstChinese?.dialog(record.location, original: strings[0]),
+               ["@@!dialogshowanswer", "@@!dialogshowmessage", "@@!dialogkeepmessageenable"].contains(asciiLower(label)) {
+                strings[0] = localized
+            }
             step.storage.frames.append(ScriptFrame(returnIndex: pc+1,returnProgram: program,entryLabel: label,parameterCount: Int32(arguments.count),integerParameters: parameters,objectParameterNames: objectNames,stringParameters: strings))
-            step.action = activeCallerLabelResolved ? "ancestor_module_call_candidate" :
+            let callAction = activeCallerLabelResolved ? "ancestor_module_call_candidate" :
                 (Data(step.nextProgram.document.source.relativePath.utf8) == Data(program.document.source.relativePath.utf8)
                     ? "local_call" : "module_call")
+            step.action = unboundCallNameStringFallbacks > 0
+                ? "\(callAction)_unbound_name_string_candidate" : callAction
         } else {
             let sameProgram = step.nextProgram.document.source.relativePath == program.document.source.relativePath
             if sameProgram {
@@ -307,10 +326,28 @@ extension ScriptMachine {
                 step.storage.frames[frame].controls = destinationScopes
                 step.action = "local_jump"
             } else {
-                guard step.storage.frames.last?.controls.isEmpty == true, step.nextProgram.ancestors[destination].isEmpty else {
+                // SelectReturn and BranchReturn each leave a single case
+                // in the dispatcher. Do not carry that source-local block
+                // into the top-level label of another program.
+                let active = step.storage.frames.count - 1
+                if step.storage.isTitle02, step.storage.frames[active].controls.count == 1,
+                   let control = step.storage.frames[active].controls.last, program.blocks[control]?.family == "case",
+                   SecondTitleProfile.leavesRouteCase(record.location,
+                       from: program.document.records[control].location,
+                       to: step.nextProgram.document.records[destination].location) {
+                    step.storage.frames[active].controls.removeLast()
+                }
+                guard (!step.storage.isTitle02 || step.storage.frames.last?.controls.isEmpty == true),
+                      step.nextProgram.ancestors[destination].isEmpty else {
                     throw ResourceError.rejected("jump_crosses_control_scope")
                 }
-                step.storage.frames[step.storage.frames.count-1].entryLabel = label
+                let frame = step.storage.frames.count - 1
+                for exited in step.storage.frames[frame].controls {
+                    step.storage.frames[frame].forPlans.removeValue(forKey: exited)
+                    step.storage.frames[frame].ifConditions.removeValue(forKey: exited)
+                }
+                step.storage.frames[frame].controls = []
+                step.storage.frames[frame].entryLabel = label
                 step.action = "module_jump_candidate"
             }
         }
@@ -338,9 +375,10 @@ extension ScriptMachine {
             pendingButton = nil
             pendingClick = false
             pendingLoadEscape = false
+            pendingAlbumViewerKey = nil
             pendingDialogueLogNavigation = nil
             pendingDialogueLogWheel = nil
-            syntheticBarCallbackActive = false
+            barInputCallbackActive = false
             callbackElapsedTicks = nil
             pointerPosition = nil
             if stopCallback != nil { phase = .waitingForEvent }
@@ -351,6 +389,7 @@ extension ScriptMachine {
         if allowLabelProgressCandidate, step.storage.frames.last?.completedLineReturnCandidate == true, destination > 0 {
             step.labelProgressReturnedLine = (returnProgram, destination - 1)
         }
+        step.storage.releaseLocalMessages(fromFrame: step.storage.frames.count - 1)
         step.storage.frames.removeLast(); step.next = destination
     }
 }

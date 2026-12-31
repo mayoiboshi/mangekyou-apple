@@ -23,61 +23,6 @@ extension ScriptMachine {
         let routineCount: Int
         let resultSnapshotCount: Int
         let controlBlockCount: Int
-        var controlBlockCountIssue: String? = nil
-        package struct LegacySlotResume: Encodable, Sendable {
-            package let slotVersion: Int32
-            package let decodedStateLength: Int
-            package let decodedStateSHA256: String
-            package let decodedEndOffset: Int
-            package let savedScriptPath: String
-            package let savedLabel: String
-            package let rootRoutineState: UInt8?
-            package let remainingWait: Int32?
-            package let location: ScriptLocation?
-            package let instructionIndex: Int?
-            package var status: EvidenceStatus
-            package var issue: String?
-            package var savedPathReferenceCount: Int? = nil
-            package var savedPathFlag: UInt8? = nil
-            package var readerOpaqueFieldsZero: Bool? = nil
-            package var staticControlDepth: Int? = nil
-            package var stagedListCount: Int? = nil
-            package var stagedTableCount: Int? = nil
-            package var stagedAliasBindingCount: Int? = nil
-            package var stagedScopeCount: Int? = nil
-            package var stagedResultObjectCount: Int? = nil
-            package var legacyDirectAudioStatus: EvidenceStatus? = nil
-            package var stagedDirectAudioChannelCount: Int? = nil
-            package var skippedDefaultDirectAudioChannelCount: Int? = nil
-            package var unsupportedDirectAudioChannelCount: Int? = nil
-            package var scheduledDirectAudioPlaybackCount: Int? = nil
-            package var legacyDirectAudioIssueCodes: [String]? = nil
-            package var isolatedTimedWaitStatus: EvidenceStatus? = nil
-            package var timedWaitRemainingAtRestore: Int32? = nil
-            package var timedWaitElapsedWhileWaiting: Int32? = nil
-            package var timedWaitRemainingAfterAdvance: Int32? = nil
-            package var timedWaitSuccessor: ScriptLocation? = nil
-            package var timedWaitPhaseAfterExpiry: ScriptMachinePhase? = nil
-            package var isolatedTimedWaitIssue: String? = nil
-            package var isolatedCalculationStatus: EvidenceStatus? = nil
-            package var isolatedCalculationBefore: Int32? = nil
-            package var isolatedCalculationAfter: Int32? = nil
-            package var isolatedCalculationCommand: ScriptLocation? = nil
-            package var isolatedCalculationIssue: String? = nil
-            package struct IsolatedContinuation: Encodable, Sendable {
-                package let status: EvidenceStatus
-                package let executedStepCount: Int
-                package let omittedStepCount: Int?
-                package let nextLocation: ScriptLocation?
-                package let stopReason: String
-                package let waitRemaining: Int32?
-                package let simulatedSavedWaitTicks: Int32?
-            }
-            package var isolatedContinuation: IsolatedContinuation? = nil
-            package var isolatedContinuationStatus: EvidenceStatus? = nil
-            package var isolatedContinuationIssue: String? = nil
-        }
-        package var legacySlotResume: LegacySlotResume? = nil
         var controlAlignment: ControlAlignment? = nil
         struct RoutineReturnCandidate: Encodable, Sendable {
             let routineOffset: Int
@@ -104,7 +49,7 @@ extension ScriptMachine {
             let status: EvidenceStatus
             let issue: String?
         }
-        var unresolvedResultObjectReferenceCount: Int
+        let unresolvedResultObjectReferenceCount: Int
         var unresolvedResultButtonReferenceCount: Int? = nil
         package struct SoundResumeRequest: Encodable, Sendable {
             package let recordOffset: Int
@@ -189,6 +134,7 @@ extension ScriptMachine {
             let resource: NestedDisplayResourceCheck
         }
         var savedButtonImageChecks: [SavedButtonImageCheck]? = nil
+        var savedButtonTextCandidateChecks: [ScriptStorage.SavedButtonTextCandidateCheck]? = nil
         var savedImageResourceChecks: [SavedButtonImageCheck]? = nil
         var savedMessageResourceChecks: [SavedButtonImageCheck]? = nil
         struct SavedMessageTextCheck: Encodable, Sendable {
@@ -231,6 +177,9 @@ extension ScriptMachine {
         var embeddedImageChecks: [EmbeddedImageCheck]? = nil
         var displaySurfaceChecks: [EmbeddedImageCheck]? = nil
         var statePrefix: SaveStatePrefix?
+        var stagedSearchPathCount: Int? = nil
+        var stagedEmptyImagePool: Bool? = nil
+        var globalImagePoolIssue: String? = nil
         var directSoundResources: [SaveStatePrefix.SoundResourceMatch]?
         var streamedSoundResources: [SaveStatePrefix.SoundResourceMatch]?
         var variableArrays: SaveVariableArrays.Summary?
@@ -256,11 +205,39 @@ extension ScriptMachine {
         var stagedGlobalObjectAliasCount: Int? = nil
         var globalObjectAliasIssue: String? = nil
         var unstagedGlobalObjectArrayCount: Int? = nil
+        var verifiedBuiltinObjectIdentityCount: Int? = nil
+        var inferredBuiltinObjectIdentityCount: Int? = nil
+        package var savedVisualRecordOrder: [String: Int]? = nil
+        var savedBuiltinIdentityChecks: [ScriptStorage.SavedBuiltinIdentityCheck]? = nil
+        var experimentalV11OpaqueIdentityCandidate: EvidenceStatus? = nil
+        // Individual V11 admission predicates, captured before a rejection.
+        var v11AdmissionChecks: [String: Bool]? = nil
+        struct CandidateReadiness: Encodable, Sendable {
+            let eligible: Bool
+            let blockers: [String]
+            let activeRoutineState: UInt8?
+            let activeRoutineWaitTime: Int32?
+            let activeRoutineSkipTime: Int32?
+            let activeRoutineChannel: Int32?
+            let activeRoutineJumpLabelLength: Int?
+            let activeRoutineEventNameLength: Int?
+            let activeRoutineEventLabelLength: Int?
+            let activeRoutineEventLabelSHA256: String?
+            let savedWaitAvailable: Bool
+            let savedStopLabelFieldsMatch: Bool
+            let savedStopLabelAvailable: Bool
+            let savedStopLabelIssue: String?
+            let savedReturnCount: Int
+            let expectedReturnCount: Int
+        }
+        var candidateReadiness: CandidateReadiness? = nil
         var stagedGlobalButtonIdentityArrayCount: Int? = nil
         var globalButtonIdentityIssue: String? = nil
         var stagedGlobalImageIdentityArrayCount: Int? = nil
         var stagedGlobalMessageIdentityArrayCount: Int? = nil
         var globalMessageIdentityIssue: String? = nil
+        var stagedGlobalTheoraArrayCount: Int? = nil
+        var globalTheoraIdentityIssue: String? = nil
         var stagedGlobalInactiveTimerArrayCount: Int? = nil
         var stagedGlobalActiveCallbackTimerArrayCount: Int? = nil
         var globalTimerIdentityIssue: String? = nil

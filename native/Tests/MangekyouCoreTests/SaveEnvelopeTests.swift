@@ -4,183 +4,204 @@ import MangekyouMedia
 @testable import MangekyouCore
 
 final class SaveEnvelopeTests: XCTestCase {
-    func testLegacyStreamTimeTellWriterUsesSampledSecondsAndZeroForEmptyChannels() throws {
-        let recordBytes = 0x521
-        let state = Data(repeating: 0, count: recordBytes * 2)
-        let candidate = try SaveLegacyAudioBank.replacingTimeTellSeconds(
-            [1.25, 0], in: state, recordOffsets: [0, recordBytes])
-        func seconds(_ offset: Int) -> Float {
-            candidate.withUnsafeBytes {
-                Float(bitPattern: UInt32(littleEndian: $0.loadUnaligned(
-                    fromByteOffset: offset + 0x49d, as: UInt32.self)))
-            }
-        }
-        XCTAssertEqual(seconds(0), 1.25)
-        XCTAssertEqual(seconds(recordBytes), 0)
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingTimeTellSeconds(
-            [1.25], in: state, recordOffsets: [0, recordBytes]))
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingTimeTellSeconds(
-            [Float.nan, 0], in: state, recordOffsets: [0, recordBytes]))
+    func testUnbackedImageRequiresAnExactClearWithoutPixels() {
+        typealias Image = SaveVariableArrays.ImagePayload
+        let state = Data([0x40, 0])
+        let name = SaveReaderCursor.Reference(decodedOffset: 0, length: 2, sha256: state.sha256Hex)
+        let slot = Image.TextureSlot(index: 0, name: name, embeddedOffset: 2, embeddedLength: 0)
+        XCTAssertTrue(Image.isUnbackedSlotClear(source: nil, textureSlots: [slot], state: state))
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: name, textureSlots: [slot], state: state))
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: nil, textureSlots: [slot,slot], state: state))
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: nil, textureSlots: [slot], state: Data([0x41, 0])))
+        let pixels = Image.TextureSlot(index: 0, name: name, embeddedOffset: 2, embeddedLength: 1)
+        XCTAssertFalse(Image.isUnbackedSlotClear(source: nil, textureSlots: [pixels], state: state))
     }
 
-    func testLegacyStreamSampleWriterStoresAll256FloatSlotsAtOffset() throws {
-        let recordBytes = 0x521
-        var first = [Float](repeating: 1, count: 256)
-        first[0] = 0.5
-        first[255] = 2
-        var second = [Float](repeating: 1, count: 256)
-        second[127] = 0.25
-        let state = Data(repeating: 0, count: recordBytes * 2)
-        let candidate = try SaveLegacyAudioBank.replacingSampleValues(
-            [first, second], in: state, recordOffsets: [0, recordBytes])
-        func sample(_ record: Int, _ index: Int) -> Float {
-            candidate.withUnsafeBytes {
-                Float(bitPattern: UInt32(littleEndian: $0.loadUnaligned(
-                    fromByteOffset: record * recordBytes + 0x91 + index * 4, as: UInt32.self)))
-            }
-        }
-        XCTAssertEqual(sample(0, 0), 0.5)
-        XCTAssertEqual(sample(0, 255), 2)
-        XCTAssertEqual(sample(1, 127), 0.25)
-        XCTAssertEqual(sample(1, 255), 1)
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingSampleValues(
-            [[1]], in: state, recordOffsets: [0]))
-        var invalid = first
-        invalid[42] = .infinity
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingSampleValues(
-            [invalid], in: state, recordOffsets: [0]))
-    }
-
-    func testLegacyInitializedStreamRecordUsesMappedV5Defaults() {
-        let record = SaveLegacyAudioBank.initializedStreamRecord()
-        XCTAssertEqual(record.count, 0x521)
-        func int32(_ offset: Int) -> Int32 {
-            record.withUnsafeBytes {
-                Int32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: Int32.self))
-            }
-        }
-        XCTAssertEqual(int32(0x80), 256)
-        XCTAssertEqual(int32(0x84), 0)
-        XCTAssertEqual(record[0x90], 0)
-        XCTAssertEqual(int32(0x499), 0)
-        XCTAssertEqual(int32(0x4a1), 0)
-        XCTAssertEqual(int32(0x4a5), 0)
-        XCTAssertEqual(int32(0x4a9), 0)
-        XCTAssertEqual(int32(0x4ad), 0)
-        XCTAssertEqual(int32(0x4b1), 0)
-        XCTAssertEqual(int32(0x4b5), 3)
-        XCTAssertEqual(record[0x4b9], 1)
-        XCTAssertEqual(record[0x4ba], 1)
-        XCTAssertEqual(int32(0x4bb), 0)
-        XCTAssertEqual(int32(0x4bf), 0)
-        XCTAssertEqual(int32(0x4c3), 0)
-        XCTAssertEqual(int32(0x4c7), 0)
-        XCTAssertEqual(int32(0x4cb), 0)
-        XCTAssertEqual(int32(0x4cf), 0)
-        XCTAssertEqual(int32(0x4d3), 0)
-        for index in 0..<256 {
-            let sample = record.withUnsafeBytes {
-                Float(bitPattern: UInt32(littleEndian: $0.loadUnaligned(
-                    fromByteOffset: 0x91 + index * 4, as: UInt32.self)))
-            }
-            XCTAssertEqual(sample, 1)
-        }
-    }
-
-    func testLegacyStreamSetterOperandWriterStoresSecondV5Arguments() throws {
-        let recordBytes = 0x521
-        let state = Data(repeating: 0, count: recordBytes * 2)
-        let candidate = try SaveLegacyAudioBank.replacingVolumeAndPanSetterArguments(
-            [800, 0], panArguments: [0, 500], in: state,
-            recordOffsets: [0, recordBytes])
-        func int32(_ offset: Int) -> Int32 {
-            candidate.withUnsafeBytes {
-                Int32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: Int32.self))
-            }
-        }
-        XCTAssertEqual(int32(0x84), 800)
-        XCTAssertEqual(int32(0x4b1), 0)
-        XCTAssertEqual(int32(recordBytes + 0x84), 0)
-        XCTAssertEqual(int32(recordBytes + 0x4b1), 500)
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingVolumeAndPanSetterArguments(
-            [800], panArguments: [0], in: state, recordOffsets: [0, recordBytes]))
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingVolumeAndPanSetterArguments(
-            [-1], panArguments: [0], in: state, recordOffsets: [0]))
-    }
-
-    func testLegacyStreamPlayerFlagWriterStoresBothMappedBytes() throws {
-        let recordBytes = 0x521
-        let state = Data(repeating: 0, count: recordBytes * 2)
-        let candidate = try SaveLegacyAudioBank.replacingPlayerFlags(
-            [0, 1], flag501: [1, 0], in: state, recordOffsets: [0, recordBytes])
-        XCTAssertEqual(candidate[0x4b9], 0)
-        XCTAssertEqual(candidate[0x4ba], 1)
-        XCTAssertEqual(candidate[recordBytes + 0x4b9], 1)
-        XCTAssertEqual(candidate[recordBytes + 0x4ba], 0)
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingPlayerFlags(
-            [1], flag501: [0], in: state, recordOffsets: [0, recordBytes]))
-    }
-
-    func testLegacyStreamPlayOptionWriterStoresZeroExtendedDwords() throws {
-        let recordBytes = 0x521
-        let state = Data(repeating: 0xff, count: recordBytes * 2)
-        let candidate = try SaveLegacyAudioBank.replacingPlayOptions(
-            [0, 7], option495: [0, 9], in: state, recordOffsets: [0, recordBytes])
-        func uint32(_ offset: Int) -> UInt32 {
-            candidate.withUnsafeBytes {
-                UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-            }
-        }
-        XCTAssertEqual(uint32(0x491), 0)
-        XCTAssertEqual(uint32(0x495), 0)
-        XCTAssertEqual(uint32(recordBytes + 0x491), 7)
-        XCTAssertEqual(uint32(recordBytes + 0x495), 9)
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingPlayOptions(
-            [1], option495: [0], in: Data(repeating: 0, count: recordBytes), recordOffsets: [1]))
-    }
-
-    func testLegacyStreamControlTailWriterStoresMappedFloatAndIntegerFields() throws {
-        let recordBytes = 0x521
-        let state = Data(repeating: 0xff, count: recordBytes * 2)
-        let tails: [SaveLegacyAudioBank.StreamControlTail] = [
-            .init(volumeDelaySecondsBits: Float(0.5).bitPattern,
-                  volumeDurationSecondsBits: Float(0.8).bitPattern,
-                  volumeTargetGain: 22_050,
-                  panTargetBits: Float(-0.5).bitPattern,
-                  panDurationSecondsBits: Float(0.25).bitPattern,
-                  panThirdValue: 0),
-            .init(volumeDelaySecondsBits: 0, volumeDurationSecondsBits: 0,
-                  volumeTargetGain: 0, panTargetBits: 0,
-                  panDurationSecondsBits: 0, panThirdValue: 0)
+    func testK04RandomBezierUsesAuditedTableAndClock() throws {
+        let prefix = "mode:randombezier,cycle:"
+        let tail = ",fade:out,time:0,delay:0,infinity:true,target:position,x:10,y:10,z:0"
+        let samples: [(String, UInt32, [UInt32])] = [
+            (prefix + "200" + tail, 1, [3236643127, 3233534270, 0]),
+            (prefix + "200" + tail, 200, [1084620148, 1091338427, 0]),
+            (prefix + "400" + tail, 1, [3236648479, 3233604840, 0])
         ]
-        let candidate = try SaveLegacyAudioBank.replacingControlTails(
-            tails, in: state, recordOffsets: [0, recordBytes])
-        func word(_ offset: Int) -> UInt32 {
-            candidate.withUnsafeBytes {
-                UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+        for (descriptor, clock, expected) in samples {
+            XCTAssertEqual(V11CameraSaveState.imageFilterInitialClock(descriptor), 1)
+            XCTAssertThrowsError(try V11CameraSaveState.imageFilterRecord(descriptor, clock: clock))
+            let record = try V11CameraSaveState.imageFilterRecord(descriptor, clock: clock,
+                                                                  usesDefaultRandomTable: true)
+            let words = record.withUnsafeBytes { bytes in
+                [39, 43, 47].map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: UInt32.self)) }
             }
+            XCTAssertEqual(words, expected)
         }
-        XCTAssertEqual(word(0x4bf), Float(0.5).bitPattern)
-        XCTAssertEqual(word(0x4c3), Float(0.8).bitPattern)
-        XCTAssertEqual(word(0x4c7), 22_050)
-        XCTAssertEqual(word(0x4cb), Float(-0.5).bitPattern)
-        XCTAssertEqual(word(0x4cf), Float(0.25).bitPattern)
-        XCTAssertEqual(word(0x4d3), 0)
-        XCTAssertEqual(word(recordBytes + 0x4bf), 0)
-        XCTAssertThrowsError(try SaveLegacyAudioBank.replacingControlTails(
-            [.init(volumeDelaySecondsBits: Float.nan.bitPattern, volumeDurationSecondsBits: 0,
-                   volumeTargetGain: 0, panTargetBits: 0, panDurationSecondsBits: 0, panThirdValue: 0)],
-            in: Data(repeating: 0, count: recordBytes), recordOffsets: [0]))
+        let switched = prefix + "100" + ",fade:out,time:0,delay:0,infinity:true,target:position,x:7,y:7,z:0"
+        let switchedSamples: [(UInt32, [UInt32])] = [
+            (1, [3232008362, 3229742271, 0]), (99, [1080578158, 1086527413, 0]),
+            (100, [1080582870, 1086633017, 0]), (101, [1080567573, 1086733821, 0]),
+            (200, [3232435820, 1075434041, 0])
+        ]
+        for (clock, expected) in switchedSamples {
+            let record = try V11CameraSaveState.imageFilterRecord(switched, clock: clock, usesDefaultRandomTable: true)
+            let words = record.withUnsafeBytes { bytes in
+                [39, 43, 47].map { UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: UInt32.self)) }
+            }
+            XCTAssertEqual(words, expected)
+        }
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(switched + ",unknown:1"))
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(switched.replacingOccurrences(of: "cycle:100", with: "cycle:0")))
+        let hash = K04RandomBezierProfile.sourceSHA256
+        let source = ScriptLocation(sourceFile: "fixture.png", sourceSHA256: hash, byteOffset: 0,
+                                    byteLength: 1, rangeSHA256: hash, lineNumber: 1)
+        XCTAssertTrue(K04RandomBezierProfile.matches(source: source, member: 0, bindings: [:], descriptors: [switched]))
+        XCTAssertTrue(K04RandomBezierProfile.matchesStandaloneSource(source, member: 0, bindings: [:]))
+        XCTAssertFalse(K04RandomBezierProfile.matchesStandaloneSource(source, member: nil, bindings: [:]))
+        XCTAssertFalse(K04RandomBezierProfile.matches(source: source, member: 1, bindings: [:], descriptors: [switched]))
+        XCTAssertFalse(K04RandomBezierProfile.matches(source: source, member: 0, bindings: [:], descriptors: [switched, switched]))
     }
 
-    func testThirdTitleModeSevenSamplesBothHalvesAndRoundsMidpoint() {
-        var movement = ScriptStorage.PlacementTransition(destination: [100, 0, 0], duration: 1024, elapsed: 256)
-        XCTAssertEqual(movement.sampleAxis(from: 0, to: 100, mode: 7), 40.52677, accuracy: 0.0001)
-        movement.elapsed = 512
-        XCTAssertEqual(movement.sampleSavedAxis(from: 10, to: 11, mode: 7), 11)
-        XCTAssertEqual(movement.sampleSavedAxis(from: -10, to: -11, mode: 7), -11)
-        movement.elapsed = 768
-        XCTAssertEqual(movement.sampleAxis(from: 0, to: 100, mode: 7), 59.47323, accuracy: 0.0001)
+    func testK05GradientRequiresExactDescriptorAndBinding() throws {
+        let rootHash = ImageGradientOverlayCandidate.containerSHA256
+        let childHash = String(repeating: "a", count: 64)
+        let root = ScriptLocation(sourceFile: "fixture.b", sourceSHA256: rootHash, byteOffset: 0,
+                                  byteLength: 10, rangeSHA256: rootHash, lineNumber: 1)
+        let child = ScriptLocation(sourceFile: "child.dpng", sourceSHA256: childHash, byteOffset: 0,
+                                   byteLength: 10, rangeSHA256: childHash, lineNumber: 1)
+        var storage = ScriptStorage()
+        try storage.declare("Picture", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(storage.images.keys.first)
+        var image = try XCTUnwrap(storage.images[handle])
+        image.resource = root
+        image.hasExtendedContainerMetadata = true
+        image.selectedMember = 0
+        image.boundImages = [0: child]
+        image.boundImageNames = [0: "child.dpng"]
+        image.filterOverrides = [0: "goverlay,vertical,255,$000000,255,$000000,0,$000000,0,0,0,normal,255"]
+        XCTAssertNotNil(ScriptStorage.k05GradientBinding(image))
+        image.enabled = true
+        XCTAssertNotNil(ScriptStorage.k05GradientBinding(image))
+        image.boundImageNames = [:]
+        XCTAssertNil(ScriptStorage.k05GradientBinding(image))
+        image.boundImageNames = [0: "child.dpng"]
+        image.filterOverrides = [0: "unknown"]
+        XCTAssertNil(ScriptStorage.k05GradientBinding(image))
+        image.enabled = false
+        image.boundImages = [:]
+        image.boundImageNames = [:]
+        XCTAssertNil(ScriptStorage.k05InactiveUnboundGradient(image))
+        image.filterOverrides = [0: "goverlay,vertical,255,$000000,255,$000000,0,$000000,0,0,0,normal,255"]
+        XCTAssertNotNil(ScriptStorage.k05InactiveUnboundGradient(image))
+        image.savedDrawGate = true
+        XCTAssertNil(ScriptStorage.k05InactiveUnboundGradient(image))
+        image.savedDrawGate = nil
+        image.boundImageNames = [0: "missing.dpng"]
+        XCTAssertNil(ScriptStorage.k05InactiveUnboundGradient(image))
+        image.boundImageNames = [:]
+        image.enabled = true
+        XCTAssertNil(ScriptStorage.k05InactiveUnboundGradient(image))
+        XCTAssertEqual(ImageGradientOverlayCandidate.blackChannel(200, alpha: 255), 200)
+        XCTAssertEqual(ImageGradientOverlayCandidate.blackChannel(200, alpha: 127), 100)
+        XCTAssertEqual(ImageGradientOverlayCandidate.blackChannel(200, alpha: 0), 0)
+    }
+
+    func testV11PositionFadeImageFilterGeneratorRoundTripsKnownDurations() throws {
+        let descriptors = [
+            ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:1,y:0,z:0", 400, 1, 0),
+            ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:2,y:0,z:0", 400, 2, 0),
+            ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:10,y:0,z:0", 400, 10, 0),
+            ("mode:sin,cycle:100,fade:out,time:800,delay:0,infinity:false,target:position,x:10,y:0,z:0", 800, 10, 0),
+            ("mode:sin,cycle:100,fade:out,time:400,delay:0,infinity:false,target:position,x:0,y:5,z:0", 400, 0, 5),
+            ("mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:4,z:0", 400, 0, 4),
+            ("mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:10,z:0", 400, 0, 10),
+        ]
+        let template = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+
+        for (descriptor, duration, x, y) in descriptors {
+            XCTAssertEqual(V11CameraSaveState.imageFilterInitialClock(descriptor), 0)
+            var live = ScriptStorage()
+            try live.declare("Picture", category: "gvar", type: "img")
+            let handle = try XCTUnwrap(live.images.keys.first)
+            live.savedObjectBaseWords[handle] = 0
+            live.images[handle]?.generatorFilterRequests = [descriptor]
+            live.images[handle]?.generatorFilterModeClock = 25
+
+            let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+                handle: handle, storage: live, repository: nil)
+            let encoded = try SaveVariableArrays.encodeCalValValues(
+                template: template, storage: live, newBindingKeys: [Data("picture".utf8)],
+                objectPayloads: [handle: payload])
+            let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+            let image = try XCTUnwrap(arrays.summary(in: encoded, at: 0).imagePayloads.first)
+            let group = try XCTUnwrap(image.generatorGroup)
+            XCTAssertEqual(try group.utf16Text(in: encoded), descriptor)
+            let generator = try XCTUnwrap(image.generatorGroupRecords.first)
+            XCTAssertEqual(generator.rawWordsAt04, [25, UInt32(duration), 100,
+                                                   Float(x).bitPattern, Float(y).bitPattern, 0])
+            let fade = 1 - 25 / Float(duration)
+            XCTAssertEqual(generator.generatorOutputsAt24[0], Float(x) * fade)
+            XCTAssertEqual(generator.generatorOutputsAt24[1], Float(y) * fade)
+            XCTAssertEqual(generator.rawFlagsAt1C, [7, 0, 2])
+            XCTAssertEqual(generator.generatorOutputsAt24[2], 0)
+            if duration == 400 {
+                let expired = try V11CameraSaveState.imageFilterRecord(descriptor, clock: 400)
+                XCTAssertTrue(expired[39..<51].allSatisfy { $0 == 0 })
+            }
+
+            var restored = ScriptStorage()
+            XCTAssertEqual(try restored.stageSavedGlobalImageIdentities(arrays, savedState: encoded), 1)
+            let restoredHandle = try XCTUnwrap(restored.images.keys.first)
+            XCTAssertEqual(restored.images[restoredHandle]?.generatorFilterRequests, [descriptor])
+            XCTAssertEqual(restored.images[restoredHandle]?.generatorFilterModeClock, 25)
+        }
+
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(
+            "mode:sin,cycle:100,fade:out,time:600,delay:0,infinity:false,target:position,x:10,y:0,z:0"))
+    }
+
+    func testV11K05ImagePulseReachesThePeakAndExpires() throws {
+        let pulse = "mode:abssin,cycle:500,fade:none,time:250,delay:0,infinity:false,target:position,x:5,y:0,z:0"
+        XCTAssertEqual(V11CameraSaveState.imageFilterInitialClock(pulse), 0)
+        let peak = try V11CameraSaveState.imageFilterRecord(pulse, clock: 125)
+        XCTAssertEqual(Array(peak[12...14]), [8, 0, 0])
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(pulse, clock: 125,
+            usesDefaultRandomTable: false), SIMD3<Float>(5, 0, 0))
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(pulse, clock: 250,
+            usesDefaultRandomTable: false), .zero)
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(pulse.replacingOccurrences(of: "x:5", with: "x:6")))
+    }
+
+    func testV11K17PersistentClockAndDepthRecord() throws {
+        let loop = "mode:sin,cycle:2000,fade:none,delay:0,infinity:true,target:position,x:1,y:0,z:0"
+        XCTAssertEqual(V11CameraSaveState.imageFilterInitialClock(loop), 1)
+        XCTAssertThrowsError(try V11CameraSaveState.imageFilterRecord(loop, clock: 0))
+        let record = try V11CameraSaveState.imageFilterRecord(loop, clock: 2500)
+        XCTAssertEqual(record[51], 1)
+        XCTAssertEqual(record.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 15, as: UInt32.self)) }, 2500)
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(loop, clock: 2500,
+            usesDefaultRandomTable: false), SIMD3<Float>(1, 0, 0))
+
+        let depth = "mode:abssin,cycle:1000,fade:none,time:500,delay:0,infinity:false,target:position,x:0,y:0,z:5"
+        let peak = try V11CameraSaveState.imageFilterRecord(depth, clock: 250)
+        XCTAssertEqual(peak.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 47, as: UInt32.self)) }, Float(5).bitPattern)
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(depth, clock: 250,
+            usesDefaultRandomTable: false), SIMD3<Float>(0, 0, 5))
+        var camera = V11CameraSaveState()
+        XCTAssertTrue(camera.depthPreservesImagePlane(at: 250, usesDefaultRandomTable: false))
+        camera.place(.init(position: [0, 0, 0], scale: [100, 100, 100], rotation: [15, 0, 0],
+                           duration: 0, loop: 0), mode: 1, strength: 100, at: 0)
+        XCTAssertFalse(camera.depthPreservesImagePlane(at: 250, usesDefaultRandomTable: false))
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(depth, clock: 500,
+            usesDefaultRandomTable: false), .zero)
+    }
+
+    func testV11FiniteQuakeRequiresTheDefaultRandomTable() throws {
+        let quake = "mode:random,cycle:25,fade:out,time:500,infinity:false,target:position,x:10,y:10,z:0"
+        XCTAssertThrowsError(try V11CameraSaveState.imageFilterRecord(quake, clock: 25))
+        XCTAssertNil(V11CameraSaveState.imageFilterInitialClock(quake.replacingOccurrences(of: "time:500", with: "time:501")))
+        let sample = try V11CameraSaveState.imageFilterRecord(quake, clock: 25, usesDefaultRandomTable: true)
+        XCTAssertEqual(Array(sample[12...14]), [1, 0, 2])
+        XCTAssertNotEqual(try V11CameraSaveState.imageFilterPosition(quake, clock: 25, usesDefaultRandomTable: true), .zero)
+        XCTAssertEqual(try V11CameraSaveState.imageFilterPosition(quake, clock: 500, usesDefaultRandomTable: true), .zero)
     }
 
     func testLayerClockWordsConvertBetweenSerializedIntegersAndRuntimeFloats() throws {
@@ -192,6 +213,23 @@ final class SaveEnvelopeTests: XCTestCase {
         let fractional = [Int32(bitPattern: Float(7.5).bitPattern), Int32(bitPattern: Float(8.5).bitPattern)]
         XCTAssertEqual(try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: fractional), [8, 8])
         XCTAssertThrowsError(try SaveLayerClockWords.savedWords(fromRuntimeFloatBitPatterns: [Int32(bitPattern: Float.nan.bitPattern)]))
+    }
+
+    func testStopBeforeElsePreservesActiveTrueArmLayout() throws {
+        let source = Data("@@Start\n\\scp,sys\n\\if,1\\then\n\\stop,@@!Avg_MessageWaitAutoOnStop\r\n\t\\else\n\\cal,0\n\\end\n\\wait,1\n@@!Avg_MessageWaitAutoOnStop\n\\play\n\\ret\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "branch.s"))
+        var live = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
+        try live.run()
+        XCTAssertEqual(live.phase, .waitingForEvent)
+        let thread = try live.encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64))
+        let reader = try SaveReaderCursor(threadState: thread)
+        let position = try program.sourcePosition(for: reader, anchor: program.document.records[0].location)
+        try program.validateSavedStop(position, label: "@@!Avg_MessageWaitAutoOnStop")
+        let next = try program.savedResumeIndex(position, reader: reader)
+        XCTAssertEqual(next, live.pc)
+        XCTAssertEqual(program.document.records[next].kind, .layout)
+        XCTAssertEqual(program.document.records[next + 1].command, "else")
+        XCTAssertEqual(program.ancestors[next], live.storage.frames[0].controls)
     }
 
     func testPlainStopWaitThreadAndCallbackRoundTrip() throws {
@@ -236,704 +274,50 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try timedLive.encodeTimedWaitThread(readerOpaqueFields: Data(repeating: 0, count: 64)))
     }
 
-    func testLegacyTimedWaitThreadAndReaderWriteV5ByteCursor() throws {
-        let fixtures: [(path: String, source: String, state: UInt8, integers: [Int32], text: [String])] = [
-            ("wait.s", "@@Start\n\\wait,120\n\\ret\n", 3, [120, 120, 0, 0], ["", "", ""]),
-            ("click.s", "@@Start\n\\clk\n\\ret\n", 4, [-1, -1, 0, 0], ["", "", ""]),
-            ("stop.s", "@@Start\n\\stop,@@Callback\n@@Callback\n\\ret\n", 2,
-             [-1, -1, 0, 0], ["", "@@Callback", ""])
-        ]
-        for fixture in fixtures {
-            let program = try ScriptProgram(ScriptDocument(data: Data(fixture.source.utf8),
-                                                           relativePath: fixture.path))
-            var machine = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
-            try machine.run()
-            let encoded = try machine.encodeLegacyTimedWaitThreadAndReader(
-                readerOpaqueFields: Data(repeating: 0, count: 257))
-            let thread = try SaveLegacyThread(state: encoded.thread)
-            let root = try XCTUnwrap(thread.routines.first)
-            XCTAssertEqual(root.rawState, fixture.state)
-            XCTAssertEqual(root.integerFields, fixture.integers)
-            XCTAssertEqual(try root.textFields.map { try $0.cp932Text(in: encoded.thread) }, fixture.text)
-            XCTAssertEqual(root.controlBlocks.count, 0)
+    func testV11SavedStopCallbackAcceptsBoundedIndentation() throws {
+        let source = Data("@@Start\n  \\stop,@@Callback\n  \\clk\n@@Callback\n\\ret\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "stop-v11-indent.s"))
+        let anchor = try XCTUnwrap(program.document.records.first { $0.kind == .label }?.location)
+        let stop = try XCTUnwrap(program.document.records.first { $0.command == "stop" })
+        let readerLine = "\\stop,@@Callback"
+        let reader = try SaveReaderCursor.encodeRecord(
+            relativeLine: Int32(stop.location.lineNumber - anchor.lineNumber),
+            utf16Position: Int32(readerLine.utf16.count), replaceEnableByte: 0,
+            opaqueFields: Data(repeating: 0, count: 64), lineBuffer: readerLine,
+            scriptPath: "stop-v11-indent.s", label: "Start", textPrefix: "", emptyLineText: "",
+            replacements: [])
+        let thread = try SaveReaderCursor.encodeThread(routines: [], reader: reader)
+        let cursor = try SaveReaderCursor(threadState: thread)
+        let position = try program.sourcePosition(for: cursor, anchor: anchor, slotHeaderVersion: 11)
 
-            let combined = encoded.thread + encoded.reader
-            let reader = try SaveLegacyReader(state: combined, decodedOffset: thread.nextDecodedOffset)
-            XCTAssertEqual(reader.relativeLine, 1)
-            XCTAssertEqual(Int(reader.bufferBytePosition), reader.lineBuffer.length)
-            XCTAssertEqual(try reader.scriptPath.cp932Text(in: combined), fixture.path)
-            XCTAssertEqual(try reader.lineBuffer.cp932Text(in: combined),
-                           String(fixture.source.split(separator: "\n")[1]))
-            XCTAssertEqual(reader.nextDecodedOffset, combined.count)
-        }
+        try program.validateSavedStop(position, label: "@@Callback")
+        XCTAssertEqual(position.lineNumber, stop.location.lineNumber)
+        XCTAssertEqual(position.byteLength, 0)
+        XCTAssertEqual(position.byteOffset, stop.location.byteOffset + stop.location.byteLength)
     }
 
-    func testLegacyTimedWaitThreadAndReaderWriteNestedCallReturnBlocks() throws {
-        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/legacy-v5-thread-tests/" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let source = Data("@@Root\n\\sub,@@Caller\n\\ret\n@@Caller\n\\sub,@@Child\n\\ret\n@@Child\n\\wait,9\n\\ret\n".utf8)
-        try source.write(to: directory.appendingPathComponent("nested-wait.s"))
-        let catalog = try ScriptModuleCatalog(entries: [
-            .init(logicalPath: "nested-wait.s", sourceFile: "nested-wait.s", sourceSHA256: source.sha256Hex)
-        ])
-        var repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
-        let program = try repository.load("nested-wait.s")
-        var machine = try ScriptMachine(program: program, allowExperimental: true,
-            entryLabel: "@@Root", repository: repository)
-        try machine.run()
-
-        let encoded = try machine.encodeLegacyTimedWaitThreadAndReader(
-            readerOpaqueFields: Data(repeating: 0, count: 257))
-        let thread = try SaveLegacyThread(state: encoded.thread)
-        XCTAssertEqual(thread.rootRoutines, 3)
-        XCTAssertEqual(thread.totalRoutines, 3)
-        XCTAssertEqual(thread.controlBlockCount, 2)
-        XCTAssertEqual(thread.routines.map(\.rawState), [0, 0, 3])
-        XCTAssertEqual(thread.routines.map { $0.controlBlocks.count }, [0, 1, 1])
-        for index in 1..<thread.routines.count {
-            let block = thread.routines[index].controlBlocks[0]
-            XCTAssertEqual(block.runtimeState, 1)
-            XCTAssertEqual(try block.firstText.cp932Text(in: encoded.thread), "nested-wait.s")
-            XCTAssertGreaterThan(block.firstValue, 0)
-            XCTAssertGreaterThan(block.secondValue, 0)
-        }
-
-        let reader = try SaveLegacyReader(state: encoded.thread + encoded.reader,
-            decodedOffset: thread.nextDecodedOffset)
-        XCTAssertEqual(try reader.scriptPath.cp932Text(in: encoded.thread + encoded.reader), "nested-wait.s")
-        XCTAssertEqual(try reader.lineBuffer.cp932Text(in: encoded.thread + encoded.reader), "\\wait,9")
-        XCTAssertEqual(reader.nextDecodedOffset, encoded.thread.count + encoded.reader.count)
-    }
-
-    func testLegacyTimedWaitThreadAndReaderWriteActiveIfCandidateBlock() throws {
-        let source = Data("@@Start\n\\if,1\n\\wait,9\n\\end\n\\ret\n".utf8)
-        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "active-if.s"))
-        var machine = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
-        try machine.run()
-        XCTAssertEqual(machine.phase, .waiting)
-
-        let encoded = try machine.encodeLegacyTimedWaitThreadAndReader(
-            readerOpaqueFields: Data(repeating: 0, count: 257))
-        let thread = try SaveLegacyThread(state: encoded.thread)
-        XCTAssertEqual(thread.rootRoutines, 1)
-        XCTAssertEqual(thread.controlBlockCount, 1)
-        let routine = try XCTUnwrap(thread.routines.first)
-        XCTAssertEqual(routine.rawState, 3)
-        let control = try XCTUnwrap(routine.controlBlocks.first)
-        XCTAssertEqual(control.runtimeState, 2)
-        XCTAssertEqual(try control.firstText.cp932Text(in: encoded.thread), "active-if.s")
-        XCTAssertEqual(try control.secondText.cp932Text(in: encoded.thread), "Start")
-        XCTAssertEqual(control.firstValue, 1)
-        XCTAssertEqual(control.secondValue, 5)
-        XCTAssertEqual(try control.strings.first?.cp932Text(in: encoded.thread), "1")
-        XCTAssertTrue(control.strings.dropFirst().allSatisfy { $0.length == 0 })
-
-        let reader = try SaveLegacyReader(state: encoded.thread + encoded.reader,
-            decodedOffset: thread.nextDecodedOffset)
-        XCTAssertEqual(try reader.scriptPath.cp932Text(in: encoded.thread + encoded.reader), "active-if.s")
-        XCTAssertEqual(try reader.lineBuffer.cp932Text(in: encoded.thread + encoded.reader), "\\wait,9")
-        XCTAssertEqual(reader.nextDecodedOffset, encoded.thread.count + encoded.reader.count)
-    }
-
-    func testLegacyStateRebasesThreadAndReaderWhilePreservingCompleteSuffix() throws {
-        func word(_ value: Int32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func scene() -> Data {
-            let fixedLength = 0x12a8
-            let transitionOffset = fixedLength + 16 * 2 + 32 * 6 + 64 * 2 + 256
-            var data = Data(repeating: 0, count: transitionOffset + 4 * 48 + 2)
-            data.replaceSubrange(2..<6, with: [0x00, 0x01, 0x00, 0x00])
-            data[0xdf2] = 1
-            data[0xdf3] = 6
-            for index in 0..<4 {
-                data.replaceSubrange((transitionOffset + index * 48)..<(transitionOffset + index * 48 + 4),
-                                     with: word(3))
-            }
-            return data
-        }
-        func inlineList(_ bindingName: String, ownerName: String, lines: [String]) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            var record = try fixed + ansi(bindingName) + ansi("list")
-            for dimension in [Int32(1), 1, 1, 1, 1] { record += word(dimension) }
-            record += try ansi(ownerName)
-            record += word(Int32(lines.count))
-            for line in lines { record += try ansi(line) }
-            return record
-        }
-        func scalar(_ name: String, _ value: Int32) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 0
-            var record = try fixed + ansi(name) + ansi("int")
-            for dimension in [Int32(1), 1, 1, 1, 1] { record += word(dimension) }
-            record += word(value)
-            return record
-        }
-
-        let opaque = Data(repeating: 0, count: 257)
-        let oldRoutine = try SaveLegacyThread.Routine.encode(controlBlocks: [],
-            scope: ["Items"] + Array(repeating: "", count: 15), rawState: 3,
-            integerFields: [5, 5, 0, 0], textFields: ["", "", ""], resultSnapshot: nil)
-        let oldThread = try SaveLegacyThread.encode(routineRecords: [oldRoutine])
-        let oldLine = try encodeScriptCP932("\\wait,5")
-        let oldReader = try SaveLegacyReader.encodeRecord(scriptPath: "old.s", label: "Start",
-            relativeLine: 1, lineBuffer: oldLine, bytePosition: oldLine.count,
-            opaqueFields: opaque, replacements: [])
-        let script = #"""
+    func testV11LiveThreadPreservesLiteralReplacement() throws {
+        let source = Data([0xef, 0xbb, 0xbf]) + Data("""
         @@Start
-        \gvar,list,Items
-        \scp,camex
-        \mm,1,50
-        \pri,10,20
-        \bm,14
-        \tf,2
-        \scp,flog
-        \i
-        \a,"unused"
-        \a,"画像\cg"
-        \a,"画像\cg"
-        \d,"unused"
-        \lk,1
-        \scp,llog
-        \lk,1
-        \scp,Items
-        \a,"saved"
-        \wait,9
-        \ret
-        """#
-        let program = try ScriptProgram(ScriptDocument(data: encodeScriptCP932(script), relativePath: "new.s"))
-        var machine = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
-        machine.nativeCommandProfile = .title03
-        try machine.configureHeadlessDirectSound(channelCount: 3, lockMilliseconds: 0)
-        try machine.run()
-        guard let resultClk = try machine.value(named: "ResultClkInt").integer else {
-            return XCTFail("expected a live result click integer")
+        \\scp,rep
+        \\a,"雪","空"
+        \\scp,
+        \\clk,100
+        \\ret
+        """.utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "v11-replacement.s"))
+        var live = try ScriptMachine(program: program, allowExperimental: true, entryLabel: "@@Start")
+        try live.run()
+        let opaque = Data(repeating: 0, count: 64)
+
+        XCTAssertThrowsError(try live.encodeTimedWaitThread(readerOpaqueFields: opaque)) { error in
+            XCTAssertEqual(String(describing: error), "saved_reader_replacement_outside_profile")
         }
-
-        var state = oldThread + oldReader
-        state += word(0) + Data([0]) + word(0) + word(0)
-        state += Data(repeating: 0, count: 256 * (3 * 2 + 4 * 4))
-        let directAudioOffset = state.count
-        var directAudio = Data(repeating: 0, count: 0x112)
-        withUnsafeBytes(of: Int32(256).littleEndian) { directAudio.replaceSubrange(0x80..<0x84, with: $0) }
-        directAudio[0x84] = 1
-        withUnsafeBytes(of: Int32(3).littleEndian) { directAudio.replaceSubrange(0x85..<0x89, with: $0) }
-        directAudio[0x8d] = 0
-        withUnsafeBytes(of: Int32(2).littleEndian) { directAudio.replaceSubrange(0x96..<0x9a, with: $0) }
-        state += directAudio + (try ansi("sound/direct.wav"))
-        state += scene() + scene()
-
-        var graphics = Data(repeating: 0, count: 0x8a1)
-        graphics += scene() + Data(repeating: 0, count: 5)
-        state += graphics
-        state += Data(repeating: 0, count: 0xa1 + 0x9c + 3 * 2 + 4)
-        state += Data("CalVal\0\0".utf8) + word(1) + word(0) + word(2)
-        state += try scalar("ResultClkInt", resultClk)
-        state += try inlineList("Items", ownerName: "Items", lines: [])
-
-        var engineFixed = Data(repeating: 0, count: 0x4af)
-        engineFixed[0x3b0] = 5
-        state += engineFixed
-        state += Data([0]) + Data(repeating: 0, count: 0x1001 + 0x896) + word(0)
-        for (length, version) in [(21, 2), (125, 2), (168, 1)] {
-            var record = Data(repeating: 0, count: length)
-            record.replaceSubrange(0..<4, with: word(Int32(version)))
-            state += record
-        }
-        for _ in 0..<4 { state += word(3) + Data(repeating: 0, count: 44) }
-        state += try ansi("") + word(0)
-        var auxiliary = Data(repeating: 0, count: 28)
-        auxiliary.replaceSubrange(0..<4, with: word(1))
-        state += auxiliary
-        state += Data(repeating: 0, count: 8 * 2)
-
-        let donor = try SaveLegacyDecodedState(state: state, directChannelCount: 1, streamChannelCount: 0)
-        var streamFixture = state
-        let streamRecord = try SaveLegacyAudioBank.replacingModeAndLoopCounters([3], loopCounters: [-1],
-            in: SaveLegacyAudioBank.initializedStreamRecord(), recordOffsets: [0])
-        let positionedStream = try SaveLegacyAudioBank.replacingTimeTellSeconds([1.25],
-            in: streamRecord, recordOffsets: [0])
-        streamFixture.insert(contentsOf: try positionedStream + ansi("music/track.ogg") + ansi(""),
-            at: donor.audioBanks.streamOffset)
-        let streamDonor = try SaveLegacyDecodedState(state: streamFixture, directChannelCount: 1, streamChannelCount: 1)
-        var stagedStream = ScriptStorage()
-        let streamLocation = ScriptLocation(sourceFile: "music/track.ogg", sourceSHA256: String(repeating: "a", count: 64),
-            byteOffset: 0, byteLength: 32, rangeSHA256: String(repeating: "a", count: 64), lineNumber: 1)
-        try streamDonor.audioBanks.stageStreamChannels(in: streamFixture, storage: &stagedStream) { name in
-            XCTAssertEqual(name, "music/track.ogg")
-            return streamLocation
-        }
-        let channel = try XCTUnwrap(stagedStream.soundChannels[ScriptStorage.soundHandle])
-        XCTAssertTrue(channel.playing)
-        XCTAssertEqual(channel.loopRequest, -1)
-        XCTAssertEqual(channel.seekSecondsRequest, 1.25)
-        XCTAssertEqual(channel.resource, streamLocation)
-
-        var finishedStream = stagedStream
-        finishedStream.soundChannels[ScriptStorage.soundHandle]?.playing = false
-        finishedStream.soundChannels[ScriptStorage.soundHandle]?.playbackStartStep = 8
-        finishedStream.soundChannels[ScriptStorage.soundHandle]?.naturalCompletionStep = 8
-        finishedStream.soundChannels[ScriptStorage.soundHandle]?.loopRequest = 0
-        let tellOffset = streamDonor.audioBanks.streamChannels[0].fixedRecord.decodedOffset + 0x49d
-        let finishedPosition = try streamDonor.audioBanks.replacingLiveStreamTimeTell(
-            in: streamFixture, storage: finishedStream, positions: [:])
-        XCTAssertEqual(finishedPosition.subdata(in: tellOffset..<(tellOffset + 4)), word(0))
-        let finishedBank = try streamDonor.audioBanks.replacingLiveStreamBank(
-            in: streamFixture, storage: finishedStream, positions: [:], panSamples: [:],
-            currentVolumeSamples: [:], repeatSamples: [:])
-        XCTAssertEqual(finishedBank.subdata(in: tellOffset..<(tellOffset + 4)), word(0))
-
-        var transitioningStream = stagedStream
-        transitioningStream.soundChannels[ScriptStorage.soundHandle]?.playbackStartStep = 0
-        transitioningStream.soundChannels[ScriptStorage.soundHandle]?.volumeDuration = 2_000
-        XCTAssertThrowsError(try streamDonor.audioBanks.replacingLiveStreamBank(
-            in: streamFixture, storage: transitioningStream, positions: [0: 1_250], panSamples: [:],
-            currentVolumeSamples: [:], repeatSamples: [:])) { error in
-            XCTAssertTrue(String(describing: error).contains("legacy_stream_current_volume_sample_missing:channel=0"))
-        }
-        let sampledVolumeBank = try streamDonor.audioBanks.replacingLiveStreamBank(
-            in: streamFixture, storage: transitioningStream, positions: [0: 1_250], panSamples: [:],
-            currentVolumeSamples: [0: 160], repeatSamples: [:])
-        let currentVolumeOffset = streamDonor.audioBanks.streamChannels[0].fixedRecord.decodedOffset + 0x80
-        XCTAssertEqual(sampledVolumeBank.subdata(in: currentVolumeOffset..<(currentVolumeOffset + 4)), word(160))
-
-        let cursor = try XCTUnwrap(SaveLegacyScenePair.InitialCursor(targetCount: 16))
-        let cursorState = try donor.scenes.replacingInitialCursors(in: state, with: cursor)
-        let cursorDecoded = try SaveLegacyDecodedState(state: cursorState, directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertTrue(cursorDecoded.scenes.matchesInitialCursors(in: cursorState, cursor: cursor))
-        XCTAssertFalse(donor.scenes.matchesInitialCursors(in: state, cursor: cursor))
-        XCTAssertEqual(Data(cursorState.suffix(from: cursorDecoded.scenes.nextDecodedOffset)),
-                       Data(state.suffix(from: donor.scenes.nextDecodedOffset)))
-        for scene in cursorDecoded.scenes.scenes {
-            let fixed = try scene.fixedRecord.verifiedBytes(in: cursorState)
-            XCTAssertEqual(fixed.subdata(in: 0x81a..<0x822), word(-1) + word(11))
-            XCTAssertEqual(fixed.subdata(in: 0x932..<0x93a), word(-10_000) + word(-10_000))
-            XCTAssertEqual(scene.opacity.current, 255)
-            XCTAssertEqual(scene.opacity.start, 255)
-            XCTAssertEqual(scene.opacity.target, 255)
-            XCTAssertEqual(try scene.layerFlags.verifiedBytes(in: cursorState), Data(repeating: 1, count: 256))
-            XCTAssertTrue(scene.capturedImages.allSatisfy { $0 == nil })
-            XCTAssertEqual(try scene.transitionRecords.map { try $0.verifiedBytes(in: cursorState) },
-                           Array(repeating: LegacyV5GeneratorStateCandidate.defaultCameraTGeneratorRecord, count: 4))
-        }
-        var graphicsStorage = ScriptStorage()
-        graphicsStorage.title03InitialCursor = cursor
-        graphicsStorage.effectCapturePriority = 60000
-        graphicsStorage.effectFillColor = 0xff00_0000
-        graphicsStorage.effectField5F = 3
-        graphicsStorage.fadeInMode = 0
-        graphicsStorage.fadeInDuration = 12
-        graphicsStorage.fadeInStartTick = 1
-        graphicsStorage.visualTicks = 14
-        let settledGraphics = try SaveLegacyGraphicAndKeyState.title03GraphicsRecord(
-            storage: graphicsStorage, cursor: cursor, streamCount: 32
-        ) {
-            XCTFail("a completed fade must not serialize its old bitmap")
-            return Data()
-        }
-        graphicsStorage.systemKeyBindings = [
-            51: .init(name: "log", target: "@@History", legacyNumericText: "-3", legacyExtraText: "項目"),
-            32: .init(name: "menu", target: nil),
-        ]
-        graphicsStorage.title03SystemKeyOrder = [51, 32]
-        let keys = try XCTUnwrap(SaveLegacyGraphicAndKeyState.title03SystemKeyRecord(storage: graphicsStorage))
-        let graphicsState = try cursorDecoded.graphicsKeys.replacingRecords(
-            in: cursorState, graphics: settledGraphics, keys: keys)
-        let reopenedGraphics = try SaveLegacyDecodedState(state: graphicsState,
-            directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(reopenedGraphics.graphicsKeys.graphics.mode, 0)
-        XCTAssertEqual(reopenedGraphics.graphicsKeys.graphics.version, 3)
-        XCTAssertEqual(try reopenedGraphics.graphicsKeys.graphicsBytes(in: graphicsState), settledGraphics)
-        XCTAssertEqual(reopenedGraphics.graphicsKeys.systemKeys.bindings.map { $0.key }, [51, 32])
-        XCTAssertEqual(try reopenedGraphics.graphicsKeys.systemKeyBytes(in: graphicsState), keys)
-        XCTAssertEqual(Data(graphicsState.suffix(from: reopenedGraphics.graphicsKeys.nextDecodedOffset)),
-                       Data(cursorState.suffix(from: cursorDecoded.graphicsKeys.nextDecodedOffset)))
-        var resumedGraphics = ScriptStorage()
-        resumedGraphics.title03InitialCursor = cursor
-        try reopenedGraphics.graphicsKeys.restoreSettledTitle03Graphics(
-            in: graphicsState, streamCount: 32, storage: &resumedGraphics)
-        XCTAssertTrue(resumedGraphics.title03GraphicsKnown)
-        XCTAssertEqual(resumedGraphics.fadeInStartTick, -12)
-        XCTAssertEqual(resumedGraphics.fadeInDuration, 12)
-        XCTAssertEqual(resumedGraphics.effectField5F, 3)
-        reopenedGraphics.graphicsKeys.restoreTitle03SystemKeys(in: graphicsState, storage: &resumedGraphics)
-        XCTAssertEqual(resumedGraphics.title03SystemKeyOrder, [51, 32])
-        XCTAssertEqual(resumedGraphics.systemKeyBindings[51]?.legacyExtraText, "項目")
-        XCTAssertEqual(resumedGraphics.systemKeyBindings[51]?.legacyNumericText, "-3")
-        XCTAssertEqual(resumedGraphics.systemKeyEnabled, false)
-        let presentationRecord = try SaveLegacyPresentationState.title03AtRestRecord()
-        let presentationState = try reopenedGraphics.presentation.replacing(in: graphicsState, with: presentationRecord)
-        let reopenedPresentation = try SaveLegacyDecodedState(state: presentationState,
-            directChannelCount: 1, streamChannelCount: 0)
-        let presentation = reopenedPresentation.presentation
-        XCTAssertEqual(try presentation.bytes(in: presentationState), presentationRecord)
-        let cameraFixed = try presentation.camera.verifiedBytes(in: presentationState)
-        XCTAssertEqual(cameraFixed[0x20], 1)
-        XCTAssertEqual(cameraFixed.subdata(in: 0x21..<0x39), (0..<6).reduce(into: Data()) { data, _ in data.append(word(1_000)) })
-        XCTAssertEqual(presentation.movie.marker, 0xfe86_3265)
-        XCTAssertEqual(presentation.movie.version, 3)
-        XCTAssertEqual(presentation.movie.filename.length, 0)
-        XCTAssertEqual(try presentation.movie.fixedRecord.verifiedBytes(in: presentationState)
-            .subdata(in: 0xa4..<0xa8), word(15))
-        XCTAssertEqual(try presentation.textDialog.strings.map { try $0.cp932Text(in: presentationState) },
-                       ["テキスト入力ダイアログ", "入力してください。", ""])
-        XCTAssertEqual(presentation.textDialog.integerField, -1)
-        XCTAssertEqual(Data(presentationState.suffix(from: presentation.variableSectionOffset)),
-                       Data(graphicsState.suffix(from: reopenedGraphics.presentation.variableSectionOffset)))
-        let savedDirect = try XCTUnwrap(donor.audioBanks.directChannels.first)
-        XCTAssertEqual(savedDirect.rawVersion, 2)
-        XCTAssertEqual(try savedDirect.strings.map { try $0.cp932Text(in: state) }, ["sound/direct.wav"])
-        var directStorage = ScriptStorage()
-        let directResource = ScriptLocation(sourceFile: "data7.pack/sound/direct.wav",
-            sourceSHA256: String(repeating: "a", count: 64), byteOffset: 0, byteLength: 44,
-            rangeSHA256: String(repeating: "b", count: 64), lineNumber: 1)
-        var resolvedDirectNames: [String] = []
-        let directStage = ScriptMachine.stageLegacyDirectAudioChannels(from: donor, into: &directStorage) { name in
-            resolvedDirectNames.append(name)
-            return (directResource, "sound/direct.wav")
-        }
-        XCTAssertEqual(directStage.status, .inferred)
-        XCTAssertEqual(directStage.stagedChannelCount, 1)
-        XCTAssertEqual(directStage.skippedDefaultChannelCount, 0)
-        XCTAssertEqual(directStage.unsupportedChannelCount, 0)
-        XCTAssertEqual(resolvedDirectNames, ["sound/direct.wav"])
-        let directHandle = ScriptStorage.directSoundHandle(0)
-        XCTAssertEqual(directStorage.directSoundChannelCount, 1)
-        XCTAssertEqual(directStorage.directSoundChannels[directHandle]?.resourceName, "sound/direct.wav")
-        XCTAssertEqual(directStorage.directSoundChannels[directHandle]?.volume, 256)
-        XCTAssertEqual(directStorage.directSoundChannels[directHandle]?.volumeType, 3)
-
-        let directCatalog = try ScriptModuleCatalog(entries: [
-            .init(logicalPath: "sound/direct.wav", sourceFile: "data7.pack/sound/direct.wav",
-                  sourceSHA256: String(repeating: "a", count: 64))
-        ])
-        let loadedDirectWritten = try donor.audioBanks.replacingLiveDirectChannels(
-            in: state, storage: directStorage, catalog: directCatalog)
-        let loadedDirectReopened = try SaveLegacyDecodedState(state: loadedDirectWritten,
-            directChannelCount: 1, streamChannelCount: 0)
-        let loadedDirectRecord = try XCTUnwrap(loadedDirectReopened.audioBanks.directChannels.first)
-        let loadedDirectFixed = try loadedDirectRecord.fixedRecord.verifiedBytes(in: loadedDirectWritten)
-        XCTAssertEqual(loadedDirectFixed[0x84], 1)
-        XCTAssertEqual(try loadedDirectRecord.strings[0].cp932Text(in: loadedDirectWritten), "sound/direct.wav")
-
-        let expandedDirectState = try donor.audioBanks.appendingInitializedDirectChannels(
-            to: 3, in: state, streamChannelCount: 0)
-        let expandedDirectDonor = try SaveLegacyDecodedState(state: expandedDirectState,
-            directChannelCount: 3, streamChannelCount: 0)
-        XCTAssertEqual(expandedDirectDonor.audioBanks.directChannels.count, 3)
-        XCTAssertEqual(Data(state.suffix(from: donor.audioBanks.nextDecodedOffset)),
-            Data(expandedDirectState.suffix(from: expandedDirectDonor.audioBanks.nextDecodedOffset)))
-        var expandedDirectStorage = directStorage
-        expandedDirectStorage.directSoundChannelCount = 3
-        let expandedDirectWritten = try expandedDirectDonor.audioBanks.replacingLiveDirectChannels(
-            in: expandedDirectState, storage: expandedDirectStorage, catalog: directCatalog)
-        let expandedDirectReopened = try SaveLegacyDecodedState(state: expandedDirectWritten,
-            directChannelCount: 3, streamChannelCount: 0)
-        for index in 1..<3 {
-            let channel = expandedDirectReopened.audioBanks.directChannels[index]
-            let fixed = try channel.fixedRecord.verifiedBytes(in: expandedDirectWritten)
-            XCTAssertEqual(channel.rawVersion, 2)
-            XCTAssertEqual(Int32(littleEndian: fixed.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: 0x80, as: Int32.self)
-            }), 256)
-            XCTAssertEqual(fixed[0x84], 0)
-            XCTAssertEqual(try channel.strings[0].cp932Text(in: expandedDirectWritten), "")
-        }
-
-        var oneShotState = state
-        oneShotState[directAudioOffset + 0x84] = 2
-        let oneShotDonor = try SaveLegacyDecodedState(state: oneShotState, directChannelCount: 1, streamChannelCount: 0)
-        var oneShotStorage = ScriptStorage()
-        let oneShot = ScriptMachine.stageLegacyDirectAudioChannels(from: oneShotDonor, into: &oneShotStorage) { name in
-            XCTAssertEqual(name, "sound/direct.wav")
-            return (directResource, "sound/direct.wav")
-        }
-        XCTAssertEqual(oneShot.status, .inferred)
-        XCTAssertEqual(oneShot.scheduledPlaybackCount, 1)
-        XCTAssertEqual(oneShot.playbackModes.map(\.channelIndex), [0])
-        XCTAssertEqual(oneShot.playbackModes.map(\.loopRequest), [0])
-        let oneShotHandle = ScriptStorage.directSoundHandle(0)
-        oneShotStorage.soundChannels[oneShotHandle] = .init(playing: true, playbackStartStep: 7,
-            loopRequest: 0, resource: directResource)
-        let oneShotWritten = try oneShotDonor.audioBanks.replacingLiveDirectChannels(
-            in: oneShotState, storage: oneShotStorage, catalog: directCatalog)
-        let oneShotReopened = try SaveLegacyDecodedState(state: oneShotWritten,
-            directChannelCount: 1, streamChannelCount: 0)
-        let oneShotRecord = try XCTUnwrap(oneShotReopened.audioBanks.directChannels.first)
-        let oneShotFixed = try oneShotRecord.fixedRecord.verifiedBytes(in: oneShotWritten)
-        XCTAssertEqual(oneShotFixed[0x84], 2)
-        XCTAssertEqual(Int32(littleEndian: oneShotFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x80, as: Int32.self)
-        }), 256)
-        XCTAssertEqual(Int32(littleEndian: oneShotFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x85, as: Int32.self)
-        }), 3)
-        XCTAssertEqual(try oneShotRecord.strings[0].cp932Text(in: oneShotWritten), "sound/direct.wav")
-        var idleDirectStorage = ScriptStorage()
-        idleDirectStorage.directSoundChannelCount = 1
-        let idleDirectWritten = try oneShotDonor.audioBanks.replacingLiveDirectChannels(
-            in: oneShotState, storage: idleDirectStorage, catalog: directCatalog)
-        let idleDirectReopened = try SaveLegacyDecodedState(state: idleDirectWritten,
-            directChannelCount: 1, streamChannelCount: 0)
-        let idleDirectRecord = try XCTUnwrap(idleDirectReopened.audioBanks.directChannels.first)
-        let idleDirectFixed = try idleDirectRecord.fixedRecord.verifiedBytes(in: idleDirectWritten)
-        XCTAssertEqual(idleDirectFixed[0x84], 0)
-        XCTAssertEqual(try idleDirectRecord.strings[0].cp932Text(in: idleDirectWritten), "")
-
-        var loopingState = state
-        loopingState[directAudioOffset + 0x84] = 3
-        let loopingDonor = try SaveLegacyDecodedState(state: loopingState, directChannelCount: 1, streamChannelCount: 0)
-        var loopingStorage = ScriptStorage()
-        let looping = ScriptMachine.stageLegacyDirectAudioChannels(from: loopingDonor, into: &loopingStorage) { name in
-            XCTAssertEqual(name, "sound/direct.wav")
-            return (directResource, "sound/direct.wav")
-        }
-        XCTAssertEqual(looping.status, .inferred)
-        XCTAssertEqual(looping.scheduledPlaybackCount, 1)
-        XCTAssertEqual(looping.playbackModes.map(\.loopRequest), [-1])
-        let loopingHandle = ScriptStorage.directSoundHandle(0)
-        loopingStorage.soundChannels[loopingHandle] = .init(playing: true, playbackStartStep: 9,
-            loopRequest: -1, resource: directResource)
-        let loopingWritten = try loopingDonor.audioBanks.replacingLiveDirectChannels(
-            in: loopingState, storage: loopingStorage, catalog: directCatalog)
-        let loopingReopened = try SaveLegacyDecodedState(state: loopingWritten,
-            directChannelCount: 1, streamChannelCount: 0)
-        let loopingRecord = try XCTUnwrap(loopingReopened.audioBanks.directChannels.first)
-        let loopingFixed = try loopingRecord.fixedRecord.verifiedBytes(in: loopingWritten)
-        XCTAssertEqual(loopingFixed[0x84], 3)
-        XCTAssertEqual(try loopingRecord.strings[0].cp932Text(in: loopingWritten), "sound/direct.wav")
-
-        var activeState = state
-        activeState[directAudioOffset + 0x84] = 4
-        let activeDonor = try SaveLegacyDecodedState(state: activeState, directChannelCount: 1, streamChannelCount: 0)
-        var unsupportedStorage = ScriptStorage()
-        let unsupported = ScriptMachine.stageLegacyDirectAudioChannels(from: activeDonor, into: &unsupportedStorage)
-        XCTAssertEqual(unsupported.status, .unsupported)
-        XCTAssertEqual(unsupported.unsupportedChannelCount, 1)
-        XCTAssertEqual(unsupported.issueCodes, ["legacy_direct_audio_unknown_mode_unrestored"])
-        XCTAssertTrue(unsupportedStorage.directSoundChannels.isEmpty)
-        let updatedNames = ["SaveA", "SaveB", "SaveC", "SaveD", "SaveE", "SaveF", "SaveG", ""]
-        let renamedState = try donor.engine.replacingSystemNamesAndMappedCameraFields(in: state, with: updatedNames)
-        let renamed = try SaveLegacyDecodedState(state: renamedState, directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(try renamed.engine.systemNames.map { try $0.cp932Text(in: renamedState) }, updatedNames)
-
-        let descriptorPrefix = donor.engine.camera.transitionList.decodedOffset - 2
-        var cameraFilterDonorState = state
-        cameraFilterDonorState.replaceSubrange(descriptorPrefix..<(descriptorPrefix + 2),
-            with: try ansi("mode") + LegacyV5GeneratorStateCandidate.defaultCameraTGeneratorRecord)
-        let cameraFilterDonor = try SaveLegacyDecodedState(state: cameraFilterDonorState,
-            directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(cameraFilterDonor.engine.camera.listedTransitions.count, 1)
-        let frameEventName = try encodeScriptCP932("@@!実行")
-        let registeredState = try cameraFilterDonor.engine.replacingSystemNamesAndMappedCameraFields(
-            in: cameraFilterDonorState, with: updatedNames, lineLogLockTag: 1, frameEventName: frameEventName,
-            cameraBlendMode: 14, cameraFilterListKnownEmpty: true)
-        let registered = try SaveLegacyDecodedState(state: registeredState,
-            directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(try registered.engine.optionalName?.verifiedBytes(in: registeredState), frameEventName)
-        XCTAssertEqual(registered.engine.rawFlag, 1)
-        XCTAssertEqual(registered.engine.camera.transitionList.length, 0)
-        XCTAssertTrue(registered.engine.camera.listedTransitions.isEmpty)
-        XCTAssertEqual(registered.engine.camera.rawMode, 14)
-        let clearedState = try registered.engine.replacingSystemNamesAndMappedCameraFields(
-            in: registeredState, with: updatedNames, frameEventName: Data())
-        let cleared = try SaveLegacyDecodedState(state: clearedState, directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(cleared.engine.optionalName?.length, 0)
-        XCTAssertEqual(cleared.engine.rawFlag, 1)
-        XCTAssertEqual(cleared.engine.camera.rawMode, 14)
-
-        var cameraColor = ScriptStorage.CameraColorState()
-        cameraColor.setRequest(alpha: 200, rgb: 0x0012_3456, duration: 8)
-        cameraColor.advance(ticks: 4)
-        let cameraColorState = try donor.engine.replacingSystemNamesAndMappedCameraFields(
-            in: state, with: updatedNames, cameraColorState: cameraColor)
-        let cameraColorDecoded = try SaveLegacyDecodedState(state: cameraColorState,
-            directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(try cameraColorDecoded.engine.camera.colorTransitionRecord.verifiedBytes(in: cameraColorState),
-                       cameraColor.serializedRecord())
-        XCTAssertEqual(try ScriptStorage.CameraColorState.restored(
-            from: cameraColorDecoded.engine.camera.colorTransitionRecord.verifiedBytes(in: cameraColorState)), cameraColor)
-        let cameraGenerator = try ScriptStorage.GeneratorRequest.title03Candidate(index: 1,
-            arguments: [0, 0, 12, 0, 0, 0, 0, 2], activeOperand: 0)
-        var finishedGenerator = try ScriptStorage.GeneratorRequest.title03Candidate(index: 0,
-            arguments: [8, 250, 500, 0, 10, 0, 0, 0], activeOperand: 0)
-        finishedGenerator.currentTime = 249
-        XCTAssertFalse(LegacyV5GeneratorStateCandidate.supportsTGeneratorRequests([0: finishedGenerator]))
-        finishedGenerator.currentTime = 20_750
-        let cameraGeneratorState = try donor.engine.replacingSystemNamesAndMappedCameraFields(
-            in: state, with: updatedNames, cameraGeneratorRequests: [0: finishedGenerator, 1: cameraGenerator])
-        let cameraGeneratorDecoded = try SaveLegacyDecodedState(state: cameraGeneratorState,
-            directChannelCount: 1, streamChannelCount: 0)
-        let expectedCameraGenerator = try LegacyV5GeneratorStateCandidate.tGeneratorRecord(cameraGenerator)
-        let expectedFinished = try LegacyV5GeneratorStateCandidate.tGeneratorRecord(finishedGenerator)
-        XCTAssertEqual(expectedFinished.subdata(in: 23..<27), word(Int32(bitPattern: Float(10).bitPattern)))
-        XCTAssertEqual(expectedFinished.subdata(in: 31..<43), Data(repeating: 0, count: 12))
-        let defaultCameraGenerator = LegacyV5GeneratorStateCandidate.defaultCameraTGeneratorRecord
-        for (transition, expected) in zip(cameraGeneratorDecoded.engine.camera.transitions,
-            [expectedFinished, expectedCameraGenerator, defaultCameraGenerator, defaultCameraGenerator]) {
-            XCTAssertEqual(try transition.verifiedBytes(in: cameraGeneratorState), expected)
-        }
-        let restoredGenerators = try cameraGeneratorDecoded.engine.camera.restoredGenerators(in: cameraGeneratorState)
-        XCTAssertEqual(restoredGenerators[0]?.arguments, finishedGenerator.arguments)
-        XCTAssertEqual(restoredGenerators[0]?.currentTime, finishedGenerator.currentTime)
-        XCTAssertEqual(restoredGenerators[0]?.active, false)
-        let cameraFilterDescriptor =
-            "mode:sin,cycle:100,fade:out,time:400,infinity:false,target:position,x:0,y:10,z:0"
-        var cameraFilterRequest = try XCTUnwrap(
-            LegacyV5GeneratorStateCandidate.cameraFilterGeneratorRequest(cameraFilterDescriptor, index: 0))
-        cameraFilterRequest.currentTime = 399
-        XCTAssertFalse(LegacyV5GeneratorStateCandidate.supportsCameraGeneratorFilters(
-            [(cameraFilterDescriptor, cameraFilterRequest)]))
-        cameraFilterRequest.currentTime = 20_750
-        let cameraFilterState = try donor.engine.replacingSystemNamesAndMappedCameraFields(
-            in: state, with: updatedNames,
-            cameraGeneratorFilters: [(cameraFilterDescriptor, cameraFilterRequest)])
-        let cameraFilterDecoded = try SaveLegacyDecodedState(state: cameraFilterState,
-            directChannelCount: 1, streamChannelCount: 0)
-        XCTAssertEqual(try cameraFilterDecoded.engine.camera.transitionList.cp932Text(in: cameraFilterState),
-                       cameraFilterDescriptor)
-        XCTAssertEqual(cameraFilterDecoded.engine.camera.listedTransitions.count, 1)
-        let restoredCameraFilters = try cameraFilterDecoded.engine.camera.restoredGeneratorFilters(in: cameraFilterState)
-        XCTAssertEqual(restoredCameraFilters.descriptors, [cameraFilterDescriptor])
-        XCTAssertEqual(restoredCameraFilters.generators.first?.arguments, cameraFilterRequest.arguments)
-        XCTAssertEqual(restoredCameraFilters.generators.first?.currentTime, cameraFilterRequest.currentTime)
-        let expectedCameraFilterRecord = try XCTUnwrap(cameraFilterDecoded.engine.camera.listedTransitions.first)
-            .verifiedBytes(in: cameraFilterState)
-        XCTAssertEqual(expectedCameraFilterRecord,
-                       try LegacyV5GeneratorStateCandidate.tGeneratorRecord(cameraFilterRequest))
-        var earlyCameraFilter = try XCTUnwrap(
-            LegacyV5GeneratorStateCandidate.cameraFilterGeneratorRequest(cameraFilterDescriptor, index: 0))
-        XCTAssertTrue(LegacyV5GeneratorStateCandidate.supportsCameraGeneratorFilters(
-            [(cameraFilterDescriptor, earlyCameraFilter)]))
-        earlyCameraFilter.currentTime = 1
-        XCTAssertFalse(LegacyV5GeneratorStateCandidate.supportsCameraGeneratorFilters(
-            [(cameraFilterDescriptor, earlyCameraFilter)]))
-        let randomCameraFilterDescriptor =
-            "mode:random,cycle:7,fade:out,time:2,infinity:false,target:position,x:1,y:-1,z:3"
-        var randomCameraFilterRequest = try XCTUnwrap(
-            LegacyV5GeneratorStateCandidate.cameraFilterGeneratorRequest(randomCameraFilterDescriptor, index: 0))
-        XCTAssertEqual(randomCameraFilterRequest.arguments, [1, 2, 7, 1, -1, 3, 0, 2])
-        XCTAssertTrue(LegacyV5GeneratorStateCandidate.supportsCameraGeneratorFilters(
-            [(randomCameraFilterDescriptor, randomCameraFilterRequest)]))
-        let initialRandomRecord = try LegacyV5GeneratorStateCandidate.tGeneratorRecord(randomCameraFilterRequest)
-        XCTAssertEqual(initialRandomRecord.subdata(in: 31..<43), Data(repeating: 0, count: 12))
-        let initialRandomState = try donor.engine.replacingSystemNamesAndMappedCameraFields(
-            in: state, with: updatedNames,
-            cameraGeneratorFilters: [(randomCameraFilterDescriptor, randomCameraFilterRequest)])
-        let initialRandomDecoded = try SaveLegacyDecodedState(state: initialRandomState,
-            directChannelCount: 1, streamChannelCount: 0)
-        let restoredInitialRandom = try initialRandomDecoded.engine.camera
-            .restoredGeneratorFilters(in: initialRandomState)
-        XCTAssertEqual(restoredInitialRandom.descriptors, [randomCameraFilterDescriptor])
-        XCTAssertEqual(restoredInitialRandom.generators.first?.currentTime, 0)
-        XCTAssertEqual(try XCTUnwrap(initialRandomDecoded.engine.camera.listedTransitions.first)
-            .verifiedBytes(in: initialRandomState), initialRandomRecord)
-        randomCameraFilterRequest.currentTime = 2
-        XCTAssertTrue(LegacyV5GeneratorStateCandidate.supportsCameraGeneratorFilters(
-            [(randomCameraFilterDescriptor, randomCameraFilterRequest)]))
-        let randomCameraFilterState = try donor.engine.replacingSystemNamesAndMappedCameraFields(
-            in: state, with: updatedNames,
-            cameraGeneratorFilters: [(randomCameraFilterDescriptor, randomCameraFilterRequest)])
-        let randomCameraFilterDecoded = try SaveLegacyDecodedState(state: randomCameraFilterState,
-            directChannelCount: 1, streamChannelCount: 0)
-        let restoredRandomCameraFilter = try randomCameraFilterDecoded.engine.camera
-            .restoredGeneratorFilters(in: randomCameraFilterState)
-        XCTAssertEqual(restoredRandomCameraFilter.descriptors, [randomCameraFilterDescriptor])
-        XCTAssertEqual(restoredRandomCameraFilter.generators.first?.arguments, randomCameraFilterRequest.arguments)
-        XCTAssertEqual(restoredRandomCameraFilter.generators.first?.currentTime, 2)
-        let randomCameraFilterRecord = try XCTUnwrap(randomCameraFilterDecoded.engine.camera.listedTransitions.first)
-            .verifiedBytes(in: randomCameraFilterState)
-        XCTAssertEqual(randomCameraFilterRecord[4], 1)
-        XCTAssertEqual(randomCameraFilterRecord.subdata(in: 31..<43), Data(repeating: 0, count: 12))
-        XCTAssertThrowsError(try donor.engine.replacingSystemNamesAndMappedCameraFields(in: state, with: updatedNames,
-            cameraMotion: (mode: 1, strength: 201)))
-        XCTAssertThrowsError(try donor.engine.replacingSystemNamesAndMappedCameraFields(in: state, with: updatedNames,
-            cameraBlendMode: 15))
-        let encoded = try machine.encodeLegacyTimedWaitThreadAndReader(readerOpaqueFields: opaque)
-        let rebased = try donor.replacingThreadAndReader(thread: encoded.thread, reader: encoded.reader)
-        XCTAssertEqual(Data(state[donor.reader.nextDecodedOffset...]),
-                       Data(rebased.state[rebased.reader.nextDecodedOffset...]))
-        let updated = try machine.assembleLegacyTimedWaitTemplateCandidate(
-            from: donor, readerOpaqueFields: opaque)
-
-        let updatedCameraFixed = try updated.engine.camera.fixedRecord.verifiedBytes(in: updated.state)
-        XCTAssertEqual(Int32(littleEndian: updatedCameraFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 4, as: Int32.self)
-        }), 10)
-        XCTAssertEqual(Int32(littleEndian: updatedCameraFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 8, as: Int32.self)
-        }), 20)
-        XCTAssertEqual(Int32(littleEndian: updatedCameraFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 12, as: Int32.self)
-        }), 1)
-        XCTAssertEqual(Int32(littleEndian: updatedCameraFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 16, as: Int32.self)
-        }), 50)
-        XCTAssertEqual(updatedCameraFixed[20], 2)
-        XCTAssertEqual(updated.engine.camera.rawMode, 14)
-
-        XCTAssertEqual(updated.thread.routines.first?.rawState, 3)
-        XCTAssertEqual(updated.thread.routines.first?.integerFields, [9, 9, 0, 0])
-        XCTAssertEqual(try updated.reader.lineBuffer.cp932Text(in: updated.state), "\\wait,9")
-        let restored = try updated.variables.stageRootStorage(in: updated.state,
-                                                               routine: try XCTUnwrap(updated.thread.routines.first))
-        guard case .object(let restoredListHandle) = try restored.read("Items") else {
-            return XCTFail("expected restored list handle")
-        }
-        XCTAssertEqual(restored.lists[restoredListHandle]?.rawLines, ["saved"])
-        XCTAssertEqual(try restored.read("ResultClkInt").integer, resultClk)
-        XCTAssertEqual(updated.engine.nextDecodedOffset, updated.state.count)
-        XCTAssertEqual(Data(state[donor.reader.nextDecodedOffset..<donor.variables.globalSectionOffset]),
-                       Data(updated.state[updated.reader.nextDecodedOffset..<updated.variables.globalSectionOffset]))
-        XCTAssertEqual(try donor.engine.camera.easingRecord.verifiedBytes(in: state),
-                       try updated.engine.camera.easingRecord.verifiedBytes(in: updated.state))
-        XCTAssertEqual(try donor.engine.camera.matrixRecord.verifiedBytes(in: state),
-                       try updated.engine.camera.matrixRecord.verifiedBytes(in: updated.state))
-        for after in updated.engine.camera.transitions {
-            XCTAssertEqual(try after.verifiedBytes(in: updated.state),
-                LegacyV5GeneratorStateCandidate.defaultCameraTGeneratorRecord)
-        }
-        XCTAssertEqual(try donor.engine.camera.transitionList.verifiedBytes(in: state),
-                       try updated.engine.camera.transitionList.verifiedBytes(in: updated.state))
-        XCTAssertEqual(try donor.engine.camera.colorTransitionRecord.verifiedBytes(in: state),
-                       try updated.engine.camera.colorTransitionRecord.verifiedBytes(in: updated.state))
-        XCTAssertEqual(try donor.engine.fixedRecord.verifiedBytes(in: state),
-                       try updated.engine.fixedRecord.verifiedBytes(in: updated.state))
-        let expectedFileLog = SaveLegacyEngineState.FileLogRegistration(locked: true,
-            slots: ["", #"画像\cg"#, #"画像\cg"#] + Array(repeating: "", count: 61))
-        XCTAssertEqual(try updated.engine.fileLogRegistration(in: updated.state), expectedFileLog)
-        XCTAssertEqual(try donor.engine.flash.verifiedBytes(in: state),
-                       try updated.engine.flash.verifiedBytes(in: updated.state))
-        XCTAssertEqual(try updated.engine.systemNames.map { try $0.cp932Text(in: updated.state) },
-                       Array(repeating: "", count: 8))
-
-        let legacyHeader = Data((0..<32).map(UInt8.init))
-        let slotBytes = try machine.encodeTimedWaitResearchSlot(template: state, positions: [:],
-            metadata: Array(repeating: "", count: 8), thumbnail: Data(), savedDays: 46_000.5,
-            seed: 321, clearHeaderTemplate: legacyHeader, headerSeed: 321,
-            legacyDirectChannelCount: 1, legacyStreamChannelCount: 0)
-        let slot = try SaveLegacySlot(data: slotBytes, headerTemplate: legacyHeader)
-        XCTAssertEqual(slot.summary.version, 5)
-        let savedState = try slot.decodeState()
-        let savedDecoded = try SaveLegacyDecodedState(state: savedState, directChannelCount: 3, streamChannelCount: 0)
-        XCTAssertEqual(savedDecoded.audioBanks.directChannels.count, 3)
-        let savedCameraFixed = try savedDecoded.engine.camera.fixedRecord.verifiedBytes(in: savedState)
-        XCTAssertEqual(savedCameraFixed, updatedCameraFixed)
-        XCTAssertEqual(savedDecoded.engine.camera.rawMode, 14)
-        XCTAssertEqual(try savedDecoded.engine.fileLogRegistration(in: savedState), expectedFileLog)
-        XCTAssertEqual(savedDecoded.engine.rawFlag, 1)
-        let roundTrippedDirect = try XCTUnwrap(savedDecoded.audioBanks.directChannels.first)
-        let roundTrippedDirectFixed = try roundTrippedDirect.fixedRecord.verifiedBytes(in: savedState)
-        XCTAssertEqual(roundTrippedDirectFixed[0x84], 0)
-        XCTAssertEqual(try roundTrippedDirect.strings[0].cp932Text(in: savedState), "")
-        XCTAssertEqual(try savedDecoded.reader.lineBuffer.cp932Text(in: savedState), "\\wait,9")
+        let thread = try live.encodeTimedWaitThread(readerOpaqueFields: opaque, slotHeaderVersion: 11)
+        let cursor = try SaveReaderCursor(threadState: thread)
+        var restored = ScriptStorage()
+        try restored.restoreReaderReplacements(cursor, in: thread, slotHeaderVersion: 11)
+        XCTAssertEqual(restored.replacementRules[Data("雪".utf8)]?.value, "空")
     }
 
     func testTimedStopSaveFindsCommandAcrossTrailingLayoutSpans() throws {
@@ -1127,6 +511,24 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(restoredText.primaryTextWriteCandidate()?.displayed, "選ぶ")
     }
 
+    func testV11ButtonTextDuplicateCandidateRequiresExactFullBufferCopy() {
+        let primaryBytes = Data([UInt8(ascii: "A"), 0])
+        let primary = SaveReaderCursor.Reference(decodedOffset: 20, length: primaryBytes.count,
+                                                sha256: primaryBytes.sha256Hex)
+        let duplicate = SaveReaderCursor.Reference(decodedOffset: 24, length: primaryBytes.count,
+                                                   sha256: primaryBytes.sha256Hex)
+        XCTAssertTrue(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                  cursor: 1, slotHeaderVersion: 11))
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                   cursor: 0, slotHeaderVersion: 11))
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: duplicate,
+                                                                   cursor: 1, slotHeaderVersion: 10))
+        let different = SaveReaderCursor.Reference(decodedOffset: 24, length: primaryBytes.count,
+            sha256: Data([0, 0]).sha256Hex)
+        XCTAssertFalse(ScriptStorage.isV11DuplicateSavedButtonText(primary: primary, secondary: different,
+                                                                   cursor: 1, slotHeaderVersion: 11))
+    }
+
     func testResearchVideoSaveRequiresExactProfileAndCurrentClock() throws {
         var storage = ScriptStorage()
         try storage.declare("Video", category: "gvar", type: "img")
@@ -1178,6 +580,59 @@ final class SaveEnvelopeTests: XCTestCase {
             auxiliary: [Int32](repeating: 0, count: 256), visualTick: storage.visualTicks - 1)
         XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
                                                                                   repository: nil, researchVideoProfiles: [sourceHash: profile]))
+    }
+
+    func testResearchVideoSaveAllowsOneFrameStaleUnfilteredCandidate() throws {
+        var storage = ScriptStorage()
+        try storage.declare("Video", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(storage.images.keys.first)
+        let sourceHash = String(repeating: "d", count: 64)
+        let profile = ResearchVideoSaveProfile(sourceSHA256: sourceHash,
+            filterSHA256: Data().sha256Hex, duration: 13_466, maximumStaleSnapshotTicks: 33)
+        storage.savedObjectBaseWords[handle] = 0
+        storage.images[handle]?.resource = ScriptLocation(sourceFile: "opening.ogv", sourceSHA256: sourceHash,
+            byteOffset: 0, byteLength: 12, rangeSHA256: sourceHash, lineNumber: 1)
+        storage.images[handle]?.resourceName = "opening.ogv"
+        storage.images[handle]?.isTheoraResource = true
+        storage.images[handle]?.memberCount = 1
+        storage.images[handle]?.selectedMember = 0
+        storage.images[handle]?.motionStartTick = 0
+        storage.images[handle]?.enabled = true
+        storage.visualTicks = 350
+        var times = [Int32](repeating: 0, count: 256)
+        times[0] = Int32(bitPattern: Float(350).bitPattern)
+        storage.images[handle]?.savedLayerTimeSnapshot = .init(times: times,
+            auxiliary: [Int32](repeating: 0, count: 256), visualTick: 317)
+
+        XCTAssertNoThrow(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: profile]))
+        times[0] = Int32(bitPattern: Float(317).bitPattern)
+        storage.images[handle]?.savedLayerTimeSnapshot = .init(times: times,
+            auxiliary: [Int32](repeating: 0, count: 256), visualTick: 317)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: profile]))
+        times[0] = Int32(bitPattern: Float(350).bitPattern)
+        storage.images[handle]?.savedLayerTimeSnapshot = .init(times: times,
+            auxiliary: [Int32](repeating: 0, count: 256), visualTick: 317)
+        let tooShort = ResearchVideoSaveProfile(sourceSHA256: sourceHash,
+            filterSHA256: Data().sha256Hex, duration: 13_466, maximumStaleSnapshotTicks: 32)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: tooShort]))
+        let filtered = ResearchVideoSaveProfile(sourceSHA256: sourceHash,
+            filterSHA256: String(repeating: "e", count: 64), duration: 13_466, maximumStaleSnapshotTicks: 33)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(handle: handle, storage: storage,
+            repository: nil, researchVideoProfiles: [sourceHash: filtered]))
+    }
+
+    func testV11DefaultRandomCameraSampleUsesSeparateAxisOffsets() throws {
+        var state = V11CameraSaveState()
+        state.setFilter("mode:random,cycle:100,time:500,x:10,y:10,z:10", reset: true, at: 0)
+        XCTAssertThrowsError(try state.encoded(at: 300, priorities: nil, movement: nil, textureFilter: 0, blend: nil))
+        let data = try state.encoded(at: 300, priorities: nil, movement: nil, textureFilter: 0,
+                                     blend: nil, usesDefaultRandomTable: true)
+        let pose = try data.withUnsafeBytes { try SaveCameraTransform(bytes: $0, offset: 182) }
+        XCTAssertEqual([pose.position.x.bitPattern, pose.position.y.bitPattern, pose.position.z.bitPattern],
+                       [0xc0f45dbe, 0x405bbe9a, 0x3fd01174])
     }
 
     func testStandaloneVideoPauseAndResumeKeepActionAndLayerClocksTogether() throws {
@@ -1289,6 +744,147 @@ final class SaveEnvelopeTests: XCTestCase {
         try machine.run()
         machine.advanceVisualClock(ticks: 1500)
         XCTAssertEqual(machine.staticImageLayers.first?.motionElapsedTicks, 15)
+    }
+
+    func testV11StandaloneVideoKeepsWaveRateSeparateFromSavedLayerClock() throws {
+        var live = ScriptStorage()
+        try live.declare("Clip", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(live.images.keys.first)
+        let digest = String(repeating: "a", count: 64)
+        let location = ScriptLocation(sourceFile: "fixture.ogv", sourceSHA256: digest,
+                                      byteOffset: 0, byteLength: 10, rangeSHA256: digest, lineNumber: 1)
+        var image = try XCTUnwrap(live.images[handle])
+        image.resource = location
+        image.resourceName = location.sourceFile
+        image.isTheoraResource = true
+        image.standaloneVideoDuration = 7_000
+        image.placement = [0, 0, 0]
+        image.enabled = true
+        image.memberCount = 1
+        image.hasIndependentActionClock = true
+        image.selectNativeMotion(0, at: 0, rowFlags: nil)
+        live.savedObjectBaseWords[handle] = 0
+        live.images[handle] = image
+
+        let source = Data("\\scp,Clip\n\\ps,50\n\\clk\n".utf8)
+        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "video-rate.s"))
+        var machine = try XCTUnwrap(ScriptMachine.makeSavedExecutionMachine(program: program, index: 0,
+            storage: live, repository: nil, wait: nil, maximumSteps: 100, retainFullTrace: false,
+            imageLoader: nil, imageMemberLookup: nil, imageExtendedValues: nil, imageMotionNames: nil))
+        try machine.run()
+        machine.advanceVisualClock(ticks: 1_066)
+        XCTAssertEqual(machine.staticImageLayers.first?.standaloneVideoLayerTicks, 1_066)
+        XCTAssertEqual(machine.staticImageLayers.first?.motionElapsedTicks, 1_066)
+        live.visualTicks = 1_066
+        live.images[handle]?.playbackSpeed = 50
+        live.images[handle]?.savedLayerTimeSnapshot = .init(
+            times: [Int32(bitPattern: Float(1_066).bitPattern)] + Array(repeating: 0, count: 255),
+            auxiliary: Array(repeating: 0, count: 256), visualTick: live.visualTicks)
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: handle, storage: live, repository: nil))
+        let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: handle, storage: live, repository: nil, slotHeaderVersion: 11)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: live,
+            newBindingKeys: [Data("clip".utf8)], objectPayloads: [handle: payload], slotHeaderVersion: 11)
+        let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0, slotHeaderVersion: 11)
+        let saved = try XCTUnwrap(arrays.summary(in: encoded, at: 0).imagePayloads.first)
+        XCTAssertEqual(saved.rawActionSpeed, 50)
+        XCTAssertEqual(saved.nativeV11AnimationSpeedBits, Float(100).bitPattern)
+        XCTAssertEqual(saved.nativeActionElapsed, 1_066)
+        XCTAssertEqual(saved.layerTiming.timeWords.first, 1_066)
+
+        let resource = ScriptStorage.SavedImageResource(location: location, resourceName: location.sourceFile,
+            width: 1, height: 1, memberCount: 1, hasExtendedContainerMetadata: false,
+            isTheoraResource: true, motionCount: 1, standaloneVideoDuration: 7_000)
+        var restored = ScriptStorage()
+        XCTAssertEqual(try restored.stageSavedGlobalImageIdentities(arrays, resources: [saved.decodedOffset: resource],
+            savedState: encoded), 1)
+        let resumed = try XCTUnwrap(restored.images.values.first)
+        XCTAssertEqual(resumed.playbackSpeed, 50)
+        XCTAssertEqual(resumed.actionAdvancePercent, 100)
+        XCTAssertEqual(resumed.standaloneVideoLayerTick(at: restored.visualTicks), 1_066)
+    }
+
+    func testV11ImageClockAtOriginWritesNativeRecordAndReadsItBack() throws {
+        var live = ScriptStorage()
+        try live.declare("Picture", category: "gvar", type: "img")
+        let handle = try XCTUnwrap(live.images.keys.first)
+        let digest = String(repeating: "a", count: 64)
+        let source = ScriptLocation(sourceFile: "fixture.b", sourceSHA256: digest,
+                                    byteOffset: 0, byteLength: 10, rangeSHA256: digest, lineNumber: 1)
+        var image = try XCTUnwrap(live.images[handle])
+        image.resource = source
+        image.resourceName = "fixture.b"
+        image.memberCount = 2
+        image.hasExtendedContainerMetadata = true
+        image.hasIndependentActionClock = true
+        image.animationSpeed = 1
+        image.selectNativeMotion(1, at: 0, rowFlags: [1])
+        image.motionElapsedBeforeSpeedChange = 66
+        image.layerClockRemainder = 1
+        live.images[handle] = image
+        live.savedObjectBaseWords[handle] = 0
+
+        XCTAssertThrowsError(try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: handle, storage: live, repository: nil)) { error in
+            XCTAssertTrue(String(describing: error).hasPrefix("save_image_native_clock_at_origin_ambiguous"))
+        }
+        let payload = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: handle, storage: live, repository: nil, slotHeaderVersion: 11)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0, 0, 0, 0, 0]) + Data(repeating: 0, count: 4)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: live,
+            newBindingKeys: [Data("picture".utf8)], objectPayloads: [handle: payload], slotHeaderVersion: 11)
+        let arrays = try SaveVariableArrays.readCalVal(state: encoded, at: 0, slotHeaderVersion: 11)
+        let saved = try XCTUnwrap(arrays.summary(in: encoded, at: 0).imagePayloads.first)
+        XCTAssertEqual(saved.nativeActionIndex, 1)
+        XCTAssertEqual(saved.rawActionIndex, 0)
+        XCTAssertEqual(saved.nativeV11AnimationSpeedBits, Float(1).bitPattern)
+        XCTAssertEqual(saved.nativeActionElapsed, 1)
+        XCTAssertEqual(saved.nativeLayerRemainder, 0)
+
+        let resource = ScriptStorage.SavedImageResource(location: source, resourceName: "fixture.b",
+            width: 1, height: 1, memberCount: 2, hasExtendedContainerMetadata: true, motionCount: 2)
+        var restored = ScriptStorage()
+        XCTAssertEqual(try restored.stageSavedGlobalImageIdentities(arrays,
+            resources: [saved.decodedOffset: resource], savedState: encoded), 1)
+        let restoredImage = try XCTUnwrap(restored.images.values.first)
+        XCTAssertEqual(restoredImage.selectedMember, 1)
+        XCTAssertEqual(restoredImage.actionAdvancePercent, 1)
+        XCTAssertEqual(restoredImage.motionElapsedHundredths(at: 0), 100)
+        XCTAssertEqual(restoredImage.layerClockRemainder, 0)
+    }
+
+    func testZeroSpeedNativeClockAtOriginMatchesLegacyBytes() throws {
+        let sourceHash = String(repeating: "f", count: 64)
+        let source = ScriptLocation(sourceFile: "cursorimage.bin", sourceSHA256: sourceHash,
+            byteOffset: 0, byteLength: 12, rangeSHA256: sourceHash, lineNumber: 1)
+        func storage(nativeClock: Bool) throws -> (ScriptStorage, UInt64) {
+            var value = ScriptStorage()
+            try value.declare("Cursor", category: "gvar", type: "img")
+            let handle = try XCTUnwrap(value.images.keys.first)
+            var image = try XCTUnwrap(value.images[handle])
+            image.resource = source
+            image.resourceName = "cursorimage.bin"
+            image.hasExtendedContainerMetadata = true
+            image.hasIndependentActionClock = true
+            image.memberCount = 2
+            image.animationSpeed = 0
+            image.enabled = true
+            image.selectNativeMotion(0, at: 0, rowFlags: [1])
+            image.hasIndependentActionClock = nativeClock
+            value.images[handle] = image
+            value.savedObjectBaseWords[handle] = 0
+            return (value, handle)
+        }
+
+        let (native, nativeHandle) = try storage(nativeClock: true)
+        let (legacy, legacyHandle) = try storage(nativeClock: false)
+        let nativeBytes = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: nativeHandle, storage: native, repository: nil)
+        let legacyBytes = try SaveVisualObjectEncoder.encodeImageObjectPayload(
+            handle: legacyHandle, storage: legacy, repository: nil)
+        XCTAssertEqual(nativeBytes, legacyBytes)
     }
 
     func testImageAlphaOnlyColorRequestSavesAndResumesOpacity() throws {
@@ -1814,6 +1410,23 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertThrowsError(try SaveEnvelope.decodeSlotState(encoded))
     }
 
+    func testV11SlotEncodingUsesPlaintextFeedbackInHeaderAndState() throws {
+        let state = Data("thread\0\0".utf8) + Data((0..<41).map { UInt8(truncatingIfNeeded: $0 * 37) })
+        let clearHeader = Data((0..<40).map { UInt8(truncatingIfNeeded: $0 * 11 + 7) })
+        let seed: UInt32 = 0x34a9_17c2
+        let metadata = ["slot"] + Array(repeating: "", count: 7)
+        let thumbnail = Data([0xff, 0xd8, 0xff, 0xd9])
+
+        let encoded = try SaveEnvelope.encodeSlot(state: state, metadata: metadata, thumbnail: thumbnail,
+            savedDays: 45_000.5, seed: seed, clearHeaderTemplate: clearHeader, headerVersion: 11)
+
+        // Oracle assembled independently with Python struct and save_slot_probe.
+        XCTAssertEqual(encoded.sha256Hex, "7904c8a086f2da971527ccca8c4f8b32a76d35fc550d1701f8187fba03ed0caf")
+        XCTAssertEqual(try SaveEnvelope(encoded).slot?.headerVersion, 11)
+        XCTAssertEqual(try SaveEnvelope.validatedSlotSeed(encoded, clearTemplate: clearHeader), seed)
+        XCTAssertEqual(try SaveEnvelope.decodeSlotState(encoded, inferSeed: true), state)
+    }
+
     func testSystemDataCanStartWithoutDonorAndRollBackNewFile() throws {
         let header = Data((0..<44).map(UInt8.init))
         var storage = ScriptStorage()
@@ -1839,2099 +1452,6 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(try directory.read("SystemData.dat"), bytes)
         try directory.removeCreatedFile("SystemData.dat", sha256: bytes.sha256Hex, limit: SaveEnvelope.maxFileBytes)
         XCTAssertTrue(try directory.entries().isEmpty)
-    }
-
-    func testLegacySystemDataReencodesChangedCP932ValuesAndLogs() throws {
-        let header = Data((0..<32).map(UInt8.init))
-        var storage = ScriptStorage()
-        try storage.declare("StoryText", category: "svar", type: "str")
-        try storage.write("StoryText", .string("初回"))
-        let original = try SaveSystemData.encodeNew(from: storage, headerTemplate: header, seed: 41)
-        let donor = try SaveSystemData(data: original, headerTemplate: header)
-        try storage.write("StoryText", .string("更新"))
-        storage.fileLogValues[Data("image/背景".utf8)] = 3
-        storage.lineLogValues[Data("route@@章".utf8)] = 12
-        let updated = try donor.replacingScalars(from: storage)
-        XCTAssertNotEqual(updated, original)
-        let restored = try SaveSystemData(data: updated, headerTemplate: header)
-        XCTAssertEqual(try restored.scalarBindings()[Data("storytext".utf8)]?.elements, [.string("更新")])
-        XCTAssertEqual(restored.fileLog.values, storage.fileLogValues)
-        XCTAssertEqual(restored.labelLog.values, storage.lineLogValues)
-    }
-
-    func testLegacySlotValidatesFixedHeaderAndDecodesStoredState() throws {
-        let template = Data((0..<32).map(UInt8.init))
-        let metadata = ["最初", "", "場面", "Chapter", "", "", "終"]
-        let thumbnail = Data([0xff, 0xd8, 0xff, 0xd9])
-        let state = Data((0..<75).map(UInt8.init))
-        let slotBytes = try SaveLegacySlot.encode(state: state, thumbnail: thumbnail, metadata: metadata,
-                                                  savedLocalDays: 46_000.5, headerTemplate: template, seed: 321)
-        let slot = try SaveLegacySlot(data: slotBytes, headerTemplate: template)
-        XCTAssertEqual(slot.summary.version, 5)
-        XCTAssertEqual(slot.summary.codec, 1)
-        XCTAssertEqual(slot.metadata, metadata)
-        XCTAssertEqual(slot.savedLocalDays, 46_000.5)
-        XCTAssertEqual(slot.summary.savedLocalTime?.year, 2025)
-        XCTAssertEqual(slot.summary.savedLocalTime?.month, 12)
-        XCTAssertEqual(slot.summary.savedLocalTime?.day, 9)
-        XCTAssertEqual(slot.summary.savedLocalTime?.hour, 12)
-        XCTAssertEqual(slot.summary.savedMillisecond, 0)
-        XCTAssertEqual(slot.summary.thumbnail.offset, 1040)
-        XCTAssertEqual(slot.summary.thumbnail.length, thumbnail.count)
-        XCTAssertEqual(try slot.decodeState(), state)
-        XCTAssertThrowsError(try SaveEnvelope(slotBytes))
-        XCTAssertThrowsError(try SaveLegacySlot(data: slotBytes, headerTemplate: Data(repeating: 0, count: 32)))
-
-        var invalidPayload = Data(slotBytes.dropFirst(12))
-        invalidPayload[0x1a] = 128
-        XCTAssertThrowsError(try SaveLegacySlot(data: SaveEnvelope.wrapPayload(invalidPayload, usesLegacyChecksum: true),
-                                                headerTemplate: template))
-    }
-
-    func testLegacySlotAndSystemDataPublishAsOneV5Transaction() throws {
-        let slotTemplate = Data((0..<32).map(UInt8.init))
-        let systemTemplate = Data((32..<64).map(UInt8.init))
-        let state = Data((0..<257).map { UInt8(truncatingIfNeeded: $0 &* 13) })
-        let metadata = ["最初", "", "場面", "Chapter", "", "", "終"]
-        let slotBytes = try SaveLegacySlot.encode(state: state, thumbnail: Data(), metadata: metadata,
-            savedLocalDays: 46_000.5, headerTemplate: slotTemplate, seed: 321)
-        let systemBytes = try SaveSystemData.encodeNew(from: ScriptStorage(), headerTemplate: systemTemplate, seed: 321)
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/legacy-slot-v5-transaction/" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let directory = try SafeDirectory(root)
-
-        try SaveTransaction.withRecoveredDirectory(directory,
-            legacySlotHeaderTemplate: slotTemplate, legacySystemHeaderTemplate: systemTemplate) { transaction in
-            _ = try transaction.replacePair(slotName: "SaveData1.svd", slotData: slotBytes, slotSeed: 321,
-                expectedSlot: .absent, systemName: "SystemData.dat", originalSystem: nil,
-                updatedSystem: systemBytes)
-        }
-
-        let publishedSlot = try directory.read("SaveData1.svd", limit: SaveEnvelope.maxFileBytes)
-        XCTAssertEqual(try SaveLegacySlot(data: publishedSlot, headerTemplate: slotTemplate).decodeState(), state)
-        _ = try SaveSystemData(data: directory.read("SystemData.dat", limit: SaveEnvelope.maxFileBytes),
-                               headerTemplate: systemTemplate)
-        XCTAssertFalse(try directory.entries().contains { $0.name == ".mangekyou-save-transaction" })
-        var storage = ScriptStorage()
-        try storage.recordSessionSaveSlot(name: "SaveData1.svd", bytes: publishedSlot,
-                                          legacyHeaderTemplate: slotTemplate)
-        XCTAssertTrue(try storage.containsSessionSave("SaveData1.svd"))
-        XCTAssertEqual(storage.sessionSaveMetadata[Data("savedata1.svd".utf8)]?.strings, metadata + [""])
-    }
-
-    func testLegacySlotInventoryRecognizesThirdTitleV5Files() throws {
-        let template = Data((0..<32).map(UInt8.init))
-        let metadata = ["最初", "", "場面", "Chapter", "", "", "終"]
-        let thumbnail = Data([0xff, 0xd8, 0xff, 0xd9])
-        let state = Data((0..<75).map(UInt8.init))
-        let slot = try SaveLegacySlot.encode(state: state, thumbnail: thumbnail, metadata: metadata,
-                                             savedLocalDays: 46_000.5, headerTemplate: template, seed: 321)
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/legacy-slot-inventory/" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let directory = try SafeDirectory(root)
-        try directory.replaceAtomically("SaveData1.svd", data: slot, expectedDestination: .absent)
-
-        let entries = try SaveSlotInventory.scanForPlayback(directory, headerTemplate: template)
-        let entry = try XCTUnwrap(entries.first)
-        XCTAssertEqual(entries.count, 1)
-        XCTAssertEqual(entry.name, "SaveData1.svd")
-        XCTAssertEqual(entry.status, .verified)
-        XCTAssertEqual(entry.legacySlot?.version, 5)
-        XCTAssertEqual(entry.metadata, metadata)
-        XCTAssertEqual(entry.sourceSHA256, slot.sha256Hex)
-        XCTAssertEqual(entry.stateValidation, .notTested)
-        XCTAssertEqual(entry.stateValidationIssue, "legacy_full_state_requires_audio_channel_counts")
-        XCTAssertEqual(entry.legacyRuntimeResumeStatus, .notTested)
-        XCTAssertEqual(entry.legacyRuntimeResumeIssue, "legacy_runtime_resume_not_tested")
-        XCTAssertEqual(entry.thumbnail?.rangeSHA256, thumbnail.sha256Hex)
-    }
-
-    func testLegacyIndexedLocalScalarsRewriteExistingIntAndStringRecords() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func scalar(_ name: String, type: String, kind: UInt8, value: Data) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = kind
-            return try fixed + ansi(name) + ansi(type) + word(1) + word(1) + word(1) + word(1) + word(1) + value
-        }
-
-        var state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(0)
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(2)
-        state += word(2)
-        state += try scalar("LocalInt", type: "int", kind: 0, value: word(7))
-        state += try scalar("LocalText", type: "str", kind: 1, value: ansi("before"))
-        state += word(2)
-        state += try scalar("LocalInt", type: "int", kind: 0, value: word(9))
-        state += try scalar("LocalText", type: "str", kind: 1, value: ansi("second"))
-        let variables = try SaveLegacyVariableArrays(state: state, at: 0)
-
-        var frame = ScriptFrame(returnIndex: nil)
-        frame.locals[Data("localint".utf8)] = ScriptBinding(elements: [.integer(13)])
-        frame.locals[Data("localtext".utf8)] = ScriptBinding(elements: [.string("更新")])
-        var secondFrame = ScriptFrame(returnIndex: nil)
-        secondFrame.parameterCount = 0
-        secondFrame.locals[Data("localint".utf8)] = ScriptBinding(elements: [.integer(29)])
-        secondFrame.locals[Data("localtext".utf8)] = ScriptBinding(elements: [.string("二番目")])
-        let rewrittenState = try variables.replacingIndexedLocalScalars(in: state, frames: [frame, secondFrame])
-        let rewritten = try SaveLegacyVariableArrays(state: rewrittenState, at: 0)
-        XCTAssertEqual(rewritten.indexedGroups.count, 2)
-        let firstGroup = rewritten.indexedGroups[0]
-        let secondGroup = rewritten.indexedGroups[1]
-        guard case .integers(let firstIntegers) = firstGroup.records[0].values,
-              case .strings(let firstStrings) = firstGroup.records[1].values,
-              case .integers(let secondIntegers) = secondGroup.records[0].values,
-              case .strings(let secondStrings) = secondGroup.records[1].values else {
-            return XCTFail("expected rewritten indexed integer and string locals")
-        }
-        XCTAssertEqual(firstIntegers, [13])
-        XCTAssertEqual(try firstStrings.map { try $0.cp932Text(in: rewrittenState) }, ["更新"])
-        XCTAssertEqual(secondIntegers, [29])
-        XCTAssertEqual(try secondStrings.map { try $0.cp932Text(in: rewrittenState) }, ["二番目"])
-    }
-
-    func testLegacyV5WriterCreatesIndexedGroupsForLiveScalarFrames() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func scalar(_ name: String, type: String, kind: UInt8, value: Data) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = kind
-            return try fixed + ansi(name) + ansi(type) + word(1) + word(1) + word(1) + word(1) + word(1) + value
-        }
-
-        var state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(2)
-        state += try scalar("ExampleInt", type: "int", kind: 0, value: word(4))
-        state += try scalar("ExampleText", type: "str", kind: 1, value: ansi("old"))
-        state += Data([0x44, 0x55, 0x66, 0x77])
-        let variables = try SaveLegacyVariableArrays(state: state, at: 0)
-        XCTAssertTrue(variables.indexedGroups.isEmpty)
-
-        var firstFrame = ScriptFrame(returnIndex: nil)
-        firstFrame.locals[Data("localint".utf8)] = ScriptBinding(elements: [.integer(13)])
-        var secondFrame = ScriptFrame(returnIndex: nil)
-        secondFrame.locals[Data("localtext".utf8)] = ScriptBinding(elements: [.string("更新")])
-        let rewrittenState = try variables.replacingIndexedLocalScalars(in: state, frames: [firstFrame, secondFrame])
-        let rewritten = try SaveLegacyVariableArrays(state: rewrittenState, at: 0)
-        XCTAssertEqual(rewritten.indexedGroups.count, 2)
-        guard case .integers(let integers) = rewritten.indexedGroups[0].records[0].values,
-              case .strings(let strings) = rewritten.indexedGroups[1].records[0].values else {
-            return XCTFail("expected generated integer and string local groups")
-        }
-        XCTAssertEqual(integers, [13])
-        XCTAssertEqual(try strings.map { try $0.cp932Text(in: rewrittenState) }, ["更新"])
-        XCTAssertEqual(Data(rewrittenState[rewritten.nextDecodedOffset...]), Data([0x44, 0x55, 0x66, 0x77]))
-    }
-
-    func testLegacyV5ImageGeneratorRecordRoundTripsRestrictedModeZeroRequest() throws {
-        let request = try ScriptStorage.GeneratorRequest.title03Candidate(
-            index: 9, arguments: [13, 55, 42, 0, 0, 0, 8, 1])
-        XCTAssertEqual(request.index, 3)
-        XCTAssertEqual(request.arguments, [0, 55, 42, 0, 0, 0, 0, 1])
-        XCTAssertTrue(request.active)
-        XCTAssertEqual(request.currentTime, 0)
-        XCTAssertTrue(LegacyV5GeneratorStateCandidate.supportsTGeneratorRequests([3: request]))
-
-        let record = try LegacyV5GeneratorStateCandidate.tGeneratorRecord(request)
-        XCTAssertEqual(record.count, 48)
-        var slots = Array(repeating: LegacyV5GeneratorStateCandidate.emptyTGeneratorRecord, count: 4)
-        slots[3] = record
-        let restored = try LegacyV5GeneratorStateCandidate.restoredTGeneratorRequests(from: slots)
-        let restoredRequest = try XCTUnwrap(restored[3])
-        XCTAssertEqual(restoredRequest.arguments, request.arguments)
-        XCTAssertEqual(restoredRequest.active, request.active)
-        XCTAssertEqual(restoredRequest.currentTime, request.currentTime)
-
-        let nonzeroOutput = try ScriptStorage.GeneratorRequest.title03Candidate(
-            index: 0, arguments: [0, 55, 42, 1, 0, 0, 0, 0])
-        XCTAssertFalse(LegacyV5GeneratorStateCandidate.supportsTGeneratorRequests([0: nonzeroOutput]))
-        XCTAssertThrowsError(try LegacyV5GeneratorStateCandidate.tGeneratorRecord(nonzeroOutput))
-    }
-
-    func testLegacySimpleImageSceneRewritesMappedFieldsAndPreservesSceneTail() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        let path = "image/scene.png"
-        let resource = ScriptLocation(sourceFile: "data7.pack/image/scene.png",
-            sourceSHA256: String(repeating: "a", count: 64), byteOffset: 0, byteLength: 8,
-            rangeSHA256: String(repeating: "b", count: 64), lineNumber: 1)
-        var fixed = Data(repeating: 0, count: 0x12a8)
-        fixed[0xdf2] = 1
-        fixed[0xdf3] = 6
-        fixed.replaceSubrange(0xc3d..<0xc41, with: word(100))
-        fixed.replaceSubrange(0xc42..<0xc46, with: word(1))
-        fixed.replaceSubrange(0xc46..<0xc4a, with: word(3))
-        for offset in [0xc4e, 0xc52, 0xc56, 0xc5a, 0xc5e, 0xc62, 0xee6, 0xeea, 0xeee] {
-            fixed.replaceSubrange(offset..<(offset + 4), with: word(100))
-        }
-        for offset in [0xe8a, 0xe8e, 0xe92] {
-            fixed.replaceSubrange(offset..<(offset + 4), with: word(0x00ff_ffff))
-        }
-        var sceneBytes = fixed
-        for _ in 0..<16 { sceneBytes += try ansi("") }
-        for _ in 0..<32 { sceneBytes += try ansi("") + word(0) }
-        for _ in 0..<2 {
-            for _ in 0..<32 { sceneBytes += try ansi("") }
-        }
-        sceneBytes += Data(repeating: 0, count: 256)
-        for _ in 0..<4 { sceneBytes += word(3) + Data(repeating: 0, count: 44) }
-        sceneBytes += try ansi("")
-
-        let parsed = try sceneBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, sceneBytes.count)
-            return scene
-        }
-        var liveLayerFlagSceneBytes = sceneBytes
-        let layerFlagsStart = parsed.layerFlags.decodedOffset
-        liveLayerFlagSceneBytes.replaceSubrange(layerFlagsStart..<(layerFlagsStart + 256),
-                                                with: Data(repeating: 1, count: 256))
-        let liveLayerFlagScene = try liveLayerFlagSceneBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            return try SaveLegacyScenePair.readScene(in: &cursor)
-        }
-        var staticImage = ScriptStorage.ImageObject()
-        staticImage.resource = resource
-        staticImage.resourceName = path
-        staticImage.memberCount = 1
-        let liveLayerFlagBytes = try liveLayerFlagScene.replacingSimpleImageState(in: liveLayerFlagSceneBytes,
-            image: staticImage, sourceName: path, hasActivePlacementTransition: false)
-        let liveLayerFlagRoundTrip = try liveLayerFlagBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            return try SaveLegacyScenePair.readScene(in: &cursor)
-        }
-        XCTAssertEqual(try liveLayerFlagRoundTrip.layerFlags.verifiedBytes(in: liveLayerFlagBytes),
-                       Data(repeating: 1, count: 256))
-        var mismatchedLayerFlags = staticImage
-        mismatchedLayerFlags.layerAuxiliaryFlags = Array(repeating: 0, count: 256)
-        XCTAssertThrowsError(try liveLayerFlagScene.replacingSimpleImageState(in: liveLayerFlagSceneBytes,
-            image: mismatchedLayerFlags, sourceName: path, hasActivePlacementTransition: false)) { error in
-            XCTAssertTrue(String(describing: error).contains("legacy_layer_flags_live_mismatch"))
-        }
-        var image = ScriptStorage.ImageObject()
-        image.enabled = true
-        image.savedDrawGate = false
-        image.inputMask = 0x12345678
-        image.outputMask = 0x7f
-        image.nativeTabParameter = 137
-        image.nativeRuntimeActionSpeed = 145
-        image.nativeVtnValue = 5
-        image.animationSpeed = 145
-        image.hasIndependentActionClock = true
-        image.nativeSPParameters = SIMD2(31, 47)
-        image.extendedScalarValues = [0: 17, 11: 3, 31: -9]
-        image.setNativeBlendMode(3)
-        image.setNativeTextureFilter(2)
-        image.drawChannel = 2
-        image.alignment = (50, -100)
-        image.motion = .init(mode: 3, strength: 140)
-        image.resource = resource
-        image.resourceName = path
-        image.memberCount = 2
-        image.placement = [10, 20, 30]
-        image.immediateOpacity = 128
-        image.opacityEndpoint = (255, 5, 10, 0)
-        let rewrittenBytes = try parsed.replacingSimpleImageState(in: sceneBytes, image: image,
-            sourceName: path, hasActivePlacementTransition: false)
-        XCTAssertEqual(rewrittenBytes.count, sceneBytes.count)
-        XCTAssertEqual(Data(rewrittenBytes[parsed.nextDecodedOffset...]), Data())
-
-        let rewrittenScene = try rewrittenBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, rewrittenBytes.count)
-            return scene
-        }
-        XCTAssertEqual(try rewrittenScene.inlineInputs[0].cp932Text(in: rewrittenBytes), path)
-        XCTAssertEqual(rewrittenScene.drawGate, 0)
-        XCTAssertEqual(rewrittenScene.enableFlag, 1)
-        XCTAssertEqual(rewrittenScene.placement.current, [10, 20, 30])
-        XCTAssertEqual(rewrittenScene.opacity.current, 192)
-        XCTAssertEqual(rewrittenScene.opacity.start, 128)
-        XCTAssertEqual(rewrittenScene.opacity.target, 255)
-        XCTAssertEqual(rewrittenScene.opacity.remainingTicks, 5)
-        XCTAssertEqual(rewrittenScene.opacity.duration, 10)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa93, as: Int32.self)
-        }), 0x12345678)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa97, as: Int32.self)
-        }), 0x7f)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xc42, as: Int32.self)
-        }), 137)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xc46, as: Int32.self)
-        }), 6)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x81e, as: Int32.self)
-        }), 2)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa8b, as: Int32.self)
-        }), 50)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa8f, as: Int32.self)
-        }), -100)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xc3d, as: Int32.self)
-        }), 145)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa9b, as: Int32.self)
-        }), 31)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa9f, as: Int32.self)
-        }), 47)
-        XCTAssertEqual(Float(bitPattern: UInt32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xdc4, as: UInt32.self)
-        })), 17)
-        let reservedScalarBits = UInt32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xdf0, as: UInt32.self)
-        })
-        XCTAssertEqual(reservedScalarBits, 0x0601_0000)
-        XCTAssertEqual(rewrittenBytes[0xdf2], 1)
-        XCTAssertEqual(rewrittenBytes[0xdf3], 6)
-        XCTAssertEqual(Int32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xdf4, as: Int32.self)
-        }), 3)
-        XCTAssertEqual(rewrittenBytes[0xdf8], 2)
-        XCTAssertEqual(Float(bitPattern: UInt32(littleEndian: rewrittenBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xdc4 + 31 * 4, as: UInt32.self)
-        })), -9)
-        let restored = try rewrittenScene.restoreImage(in: rewrittenBytes) { _ in
-            var resolved = ScriptStorage.ImageObject()
-            resolved.resource = resource
-            resolved.resourceName = path
-            resolved.memberCount = 2
-            return resolved
-        }
-        XCTAssertEqual(restored.enabled, true)
-        XCTAssertEqual(restored.savedDrawGate, false)
-        XCTAssertEqual(restored.inputMask, 0x12345678)
-        XCTAssertEqual(restored.outputMask, 0x7f)
-        XCTAssertEqual(restored.placement, [10, 20, 30])
-        XCTAssertEqual(restored.presentedOpacity, 192)
-        XCTAssertEqual(restored.nativeTabParameter, 137)
-        XCTAssertEqual(restored.nativeRuntimeActionSpeed, 145)
-        XCTAssertEqual(restored.nativeVtnValue, 5)
-        XCTAssertEqual(restored.extendedScalarValues[0], 17)
-        XCTAssertEqual(restored.extendedScalarValues[11]?.bitPattern, 0x0601_0000)
-        XCTAssertEqual(restored.extendedScalarValues[12]?.bitPattern, 3)
-        XCTAssertEqual(restored.extendedScalarValues[13]?.bitPattern, 2)
-        XCTAssertEqual(restored.extendedScalarValues[31], -9)
-        XCTAssertEqual(restored.blendMode, 3)
-        XCTAssertEqual(restored.textureFilter, 2)
-        XCTAssertEqual(restored.drawChannel, 2)
-        XCTAssertEqual(restored.alignment?.x, 50)
-        XCTAssertEqual(restored.alignment?.y, -100)
-        XCTAssertNil(restored.motion)
-        XCTAssertEqual(restored.memberCount, 2)
-        XCTAssertEqual(restored.animationSpeed, 145)
-        XCTAssertTrue(restored.hasIndependentActionClock)
-        XCTAssertEqual(restored.nativeSPParameters, SIMD2(31, 47))
-
-        var imageWithoutSP = image
-        imageWithoutSP.nativeSPParameters = nil
-        let defaultSP = try rewrittenScene.replacingSimpleImageState(in: rewrittenBytes, image: imageWithoutSP,
-            sourceName: path, hasActivePlacementTransition: false)
-        XCTAssertEqual(defaultSP.subdata(in: 0xa9b..<0xaa3), Data(repeating: 0, count: 8))
-
-        var generatorRequest = try ScriptStorage.GeneratorRequest.title03Candidate(
-            index: 1, arguments: [0, 55, 42, 0, 0, 0, 0, 1])
-        generatorRequest.currentTime = 7
-        var generatorImage = image
-        generatorImage.generatorRequests[1] = generatorRequest
-        generatorImage.volume = 141
-        let generatorBytes = try parsed.replacingSimpleImageState(in: sceneBytes, image: generatorImage,
-            sourceName: path, hasActivePlacementTransition: false)
-        XCTAssertEqual(generatorBytes.count, sceneBytes.count)
-        XCTAssertEqual(Int32(littleEndian: generatorBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x002, as: Int32.self)
-        }), 141)
-        let generatorScene = try generatorBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, generatorBytes.count)
-            return scene
-        }
-        let restoredGeneratorImage = try generatorScene.restoreImage(in: generatorBytes) { _ in
-            var resolved = ScriptStorage.ImageObject()
-            resolved.resource = resource
-            resolved.resourceName = path
-            resolved.memberCount = 2
-            return resolved
-        }
-        XCTAssertEqual(restoredGeneratorImage.generatorRequests[1]?.arguments, generatorRequest.arguments)
-        XCTAssertEqual(restoredGeneratorImage.generatorRequests[1]?.active, true)
-        XCTAssertEqual(restoredGeneratorImage.generatorRequests[1]?.currentTime, 7)
-        XCTAssertEqual(restoredGeneratorImage.volume, 141)
-
-        generatorRequest.currentTime = 15
-        generatorImage.generatorRequests[1] = generatorRequest
-        let resavedGeneratorBytes = try generatorScene.replacingSimpleImageState(in: generatorBytes,
-            image: generatorImage, sourceName: path, hasActivePlacementTransition: false)
-        let generatorSlot = generatorScene.transitionRecords[1].decodedOffset
-        XCTAssertEqual(resavedGeneratorBytes.subdata(in: generatorSlot..<(generatorSlot + 48)),
-                       try LegacyV5GeneratorStateCandidate.tGeneratorRecord(generatorRequest))
-        var clearedGeneratorImage = image
-        clearedGeneratorImage.volume = 0
-        let clearedGeneratorBytes = try generatorScene.replacingSimpleImageState(in: generatorBytes,
-            image: clearedGeneratorImage, sourceName: path, hasActivePlacementTransition: false)
-        XCTAssertEqual(clearedGeneratorBytes, rewrittenBytes)
-
-        var simpleActionImage = image
-        simpleActionImage.memberCount = 1
-        simpleActionImage.animationSpeed = 100
-        simpleActionImage.playbackSpeed = 100
-        simpleActionImage.hasIndependentActionClock = false
-        simpleActionImage.selectNativeMotion(0, at: 0, rowFlags: Array(repeating: 1, count: 256))
-        let simpleActionBytes = try parsed.replacingSimpleImageState(in: sceneBytes, image: simpleActionImage,
-            sourceName: path, hasActivePlacementTransition: false)
-        let simpleActionScene = try simpleActionBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, simpleActionBytes.count)
-            return scene
-        }
-        let restoredSimpleActionImage = try simpleActionScene.restoreImage(in: simpleActionBytes) { _ in
-            var resolved = ScriptStorage.ImageObject()
-            resolved.resource = resource
-            resolved.resourceName = path
-            resolved.memberCount = 1
-            return resolved
-        }
-        XCTAssertEqual(restoredSimpleActionImage.selectedMember, 0)
-        XCTAssertEqual(restoredSimpleActionImage.motionStartTick, 0)
-        XCTAssertEqual(restoredSimpleActionImage.savedLayerTimeSnapshot?.times, Array(repeating: 0, count: 256))
-        XCTAssertEqual(restoredSimpleActionImage.layerAuxiliaryFlags, Array(repeating: 1, count: 256))
-
-        // A playback-speed assignment can accumulate elapsed ticks without moving
-        // the native one-member raster's selected frame or any of its layer clocks.
-        simpleActionImage.motionElapsedBeforeSpeedChange = 1_925_000
-        let elapsedSimpleActionBytes = try parsed.replacingSimpleImageState(in: sceneBytes,
-            image: simpleActionImage, sourceName: path, hasActivePlacementTransition: false)
-        XCTAssertEqual(elapsedSimpleActionBytes, simpleActionBytes)
-
-        let videoPath = "image/scene.ogv"
-        let videoResource = ScriptLocation(sourceFile: "data3.pack/image/scene.ogv",
-            sourceSHA256: String(repeating: "c", count: 64), byteOffset: 0, byteLength: 8,
-            rangeSHA256: String(repeating: "c", count: 64), lineNumber: 1)
-        var videoImage = ScriptStorage.ImageObject()
-        videoImage.resource = videoResource
-        videoImage.resourceName = videoPath
-        videoImage.memberCount = 1
-        videoImage.isTheoraResource = true
-        videoImage.standaloneVideoDuration = 3600
-        videoImage.enabled = true
-        videoImage.selectNativeMotion(0, at: 1_000, rowFlags: Array(repeating: 1, count: 256))
-        videoImage.savedLayerTimeSnapshot = .init(
-            times: [Int32(bitPattern: Float(500).bitPattern)] + Array(repeating: 0, count: 255),
-            auxiliary: Array(repeating: 0, count: 256), visualTick: 1_500)
-        let savedVideoBytes = try parsed.replacingSimpleImageState(in: sceneBytes, image: videoImage,
-            sourceName: videoPath, hasActivePlacementTransition: false, currentVisualTick: 1_500)
-        let savedVideoScene = try savedVideoBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            return try SaveLegacyScenePair.readScene(in: &cursor)
-        }
-        let restoredVideo = try savedVideoScene.restoreImage(in: savedVideoBytes) { _ in
-            var resolved = ScriptStorage.ImageObject()
-            resolved.resource = videoResource
-            resolved.resourceName = videoPath
-            resolved.memberCount = 1
-            resolved.isTheoraResource = true
-            resolved.standaloneVideoDuration = 3_600
-            return resolved
-        }
-        XCTAssertEqual(restoredVideo.standaloneVideoLayerTick(at: 0), 500)
-        XCTAssertEqual(restoredVideo.motionElapsedHundredths(at: 0), 50_000)
-
-        var staticColorImage = image
-        staticColorImage.opacityEndpoint = nil
-        staticColorImage.title03ColorSceneState = true
-        staticColorImage.colorRequest = (128, 0x12_3456, 0, 0, 0xab_cdef)
-        staticColorImage.colorMultiply = 0x12_3456
-        staticColorImage.colorAdd = 0xab_cdef
-        staticColorImage.colorTransitionActive = false
-        staticColorImage.colorTransitionChangesRGB = false
-        let colorBytes = try parsed.replacingSimpleImageState(in: sceneBytes, image: staticColorImage,
-            sourceName: path, hasActivePlacementTransition: false)
-        for offset in [0xe8a, 0xe8e, 0xe92] {
-            XCTAssertEqual(Int32(littleEndian: colorBytes.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: offset, as: Int32.self)
-            }), 0x12_3456)
-        }
-        for offset in [0xe96, 0xe9a, 0xe9e] {
-            XCTAssertEqual(Int32(littleEndian: colorBytes.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: offset, as: Int32.self)
-            }), 0xab_cdef)
-        }
-        let colorScene = try colorBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, colorBytes.count)
-            return scene
-        }
-        let restoredColor = try colorScene.restoreImage(in: colorBytes) { _ in
-            var resolved = ScriptStorage.ImageObject()
-            resolved.resource = resource
-            resolved.resourceName = path
-            resolved.memberCount = 2
-            return resolved
-        }
-        XCTAssertEqual(restoredColor.colorMultiply, 0x12_3456)
-        XCTAssertEqual(restoredColor.colorAdd, 0xab_cdef)
-        XCTAssertEqual(restoredColor.colorRequest?.duration, 0)
-        XCTAssertTrue(restoredColor.title03ColorSceneState)
-
-        var transitioningColor = staticColorImage
-        transitioningColor.colorRequest = (128, 0x12_3456, 0, 100, 0xab_cdef)
-        transitioningColor.colorTransitionActive = true
-        transitioningColor.colorTransitionChangesRGB = true
-        XCTAssertThrowsError(try parsed.replacingSimpleImageState(in: sceneBytes, image: transitioningColor,
-            sourceName: path, hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_state_outside_profile"))
-        }
-
-        let blank = ScriptStorage.ImageObject()
-        let blankBytes = try parsed.replacingSimpleImageState(in: sceneBytes, image: blank,
-            sourceName: "", hasActivePlacementTransition: false)
-        let blankScene = try blankBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, blankBytes.count)
-            return scene
-        }
-        XCTAssertEqual(blankScene.inlineInputs[0].length, 0)
-        var blankResolverCalled = false
-        let restoredBlank = try blankScene.restoreImage(in: blankBytes) { _ in
-            blankResolverCalled = true
-            return ScriptStorage.ImageObject()
-        }
-        XCTAssertFalse(blankResolverCalled)
-        XCTAssertNil(restoredBlank.resourceName)
-        XCTAssertNil(restoredBlank.resource)
-        XCTAssertEqual(restoredBlank.memberCount, 0)
-
-        var clockedBlankSceneBytes = sceneBytes
-        clockedBlankSceneBytes.replaceSubrange(0x00a..<0x00e, with: word(5700))
-        clockedBlankSceneBytes.replaceSubrange(0x40a..<0x40e, with: word(250))
-        clockedBlankSceneBytes.replaceSubrange(0xee2..<0xee6, with: word(5700))
-        let clockedBlankFlagsStart = parsed.layerFlags.decodedOffset
-        clockedBlankSceneBytes.replaceSubrange(clockedBlankFlagsStart..<(clockedBlankFlagsStart + 256),
-                                               with: Data(repeating: 1, count: 256))
-        let clockedBlankScene = try clockedBlankSceneBytes.withUnsafeBytes {
-            bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            return try SaveLegacyScenePair.readScene(in: &cursor)
-        }
-        let clearedBlankClockBytes = try clockedBlankScene.replacingSimpleImageState(
-            in: clockedBlankSceneBytes, image: blank, sourceName: "",
-            hasActivePlacementTransition: false)
-        for offset in [0x00a, 0x40a, 0xee2] {
-            XCTAssertEqual(Int32(littleEndian: clearedBlankClockBytes.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: offset, as: Int32.self)
-            }), 0)
-        }
-        let clearedBlankClockScene = try clearedBlankClockBytes.withUnsafeBytes {
-            bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            return try SaveLegacyScenePair.readScene(in: &cursor)
-        }
-        let restoredClockedBlank = try clearedBlankClockScene.restoreImage(in: clearedBlankClockBytes) { _ in
-            XCTFail("blank scene unexpectedly requested a resource")
-            return ScriptStorage.ImageObject()
-        }
-        XCTAssertNil(restoredClockedBlank.resource)
-        XCTAssertNil(restoredClockedBlank.savedLayerTimeSnapshot)
-        XCTAssertEqual(restoredClockedBlank.layerAuxiliaryFlags, Array(repeating: 1, count: 256))
-        var nonblankUnknownClockImage = blank
-        nonblankUnknownClockImage.resource = resource
-        nonblankUnknownClockImage.resourceName = path
-        nonblankUnknownClockImage.memberCount = 1
-        XCTAssertThrowsError(try clockedBlankScene.replacingSimpleImageState(
-            in: clockedBlankSceneBytes, image: nonblankUnknownClockImage, sourceName: path,
-            hasActivePlacementTransition: false)) {
-                XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_fixed_state_unmapped"))
-            }
-
-        var filterOverrideImage = blank
-        filterOverrideImage.filterOverrides[0] = "slot-zero-filter"
-        filterOverrideImage.filterOverrides[31] = "slot-thirty-one-filter"
-        let filterOverrideBytes = try blankScene.replacingSimpleImageState(in: blankBytes,
-            image: filterOverrideImage, sourceName: "", hasActivePlacementTransition: false)
-        let filterOverrideScene = try filterOverrideBytes.withUnsafeBytes {
-            bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, filterOverrideBytes.count)
-            return scene
-        }
-        XCTAssertEqual(try filterOverrideScene.layerNameGroups[1][0].cp932Text(in: filterOverrideBytes),
-                       "slot-zero-filter")
-        XCTAssertEqual(try filterOverrideScene.layerNameGroups[1][31].cp932Text(in: filterOverrideBytes),
-                       "slot-thirty-one-filter")
-        let restoredFilterOverrides = try filterOverrideScene.restoreImage(in: filterOverrideBytes) { _ in
-            XCTFail("blank filter override candidate must not resolve an image")
-            return ScriptStorage.ImageObject()
-        }
-        XCTAssertEqual(restoredFilterOverrides.filterOverrides, filterOverrideImage.filterOverrides)
-        let filterOverrideRoundtrip = try filterOverrideScene.replacingSimpleImageState(
-            in: filterOverrideBytes, image: restoredFilterOverrides, sourceName: "",
-            hasActivePlacementTransition: false)
-        XCTAssertEqual(filterOverrideRoundtrip, filterOverrideBytes)
-        var invalidFilterOverride = blank
-        invalidFilterOverride.filterOverrides[32] = "outside-native-slots"
-        XCTAssertThrowsError(try blankScene.replacingSimpleImageState(in: blankBytes,
-            image: invalidFilterOverride, sourceName: "", hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains(
-                "legacy_scene_image_filter_override_index_outside_profile"))
-        }
-
-        var buttonImage = blank
-        buttonImage.inputMask = 0x10203040
-        buttonImage.outputMask = 0x50607080
-        let buttonBytes = try blankScene.replacingSimpleButtonState(in: blankBytes,
-            image: buttonImage, sourceName: "", soundNames: Array(repeating: "", count: 32),
-            layerImages: Array(repeating: (name: "", payload: Data()), count: 32),
-            userIntegers: [0: 0x12345678, 3: -7], userStrings: [0: "action", 3: "button"],
-            currentVisualTick: 0)
-        XCTAssertEqual(buttonBytes.count, blankBytes.count)
-        XCTAssertEqual(Data(buttonBytes[0x12a8...]), Data(blankBytes[0x12a8...]))
-        XCTAssertEqual(Int32(littleEndian: buttonBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x97b, as: Int32.self)
-        }), 0x12345678)
-        XCTAssertEqual(Int32(littleEndian: buttonBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x987, as: Int32.self)
-        }), -7)
-        XCTAssertEqual(Array(buttonBytes[0x98b..<0x98b + 0x40]),
-                       Array(Data("action".utf8)) + Array(repeating: UInt8(0), count: 0x40 - 6))
-        XCTAssertEqual(Array(buttonBytes[0xa4b..<0xa4b + 0x40]),
-                       Array(Data("button".utf8)) + Array(repeating: UInt8(0), count: 0x40 - 6))
-        XCTAssertEqual(Int32(littleEndian: buttonBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa93, as: Int32.self)
-        }), 0x10203040)
-        XCTAssertEqual(Int32(littleEndian: buttonBytes.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa97, as: Int32.self)
-        }), 0x50607080)
-        XCTAssertThrowsError(try blankScene.replacingSimpleButtonState(in: blankBytes,
-            image: blank, sourceName: "", soundNames: Array(repeating: "", count: 32),
-            layerImages: Array(repeating: (name: "", payload: Data()), count: 32),
-            userIntegers: [:], userStrings: [0: String(repeating: "x", count: 64)]))
-
-        var filterImage = blank
-        filterImage.generatorFilterRequests = ["plain-filter"]
-        let filterBytes = try blankScene.replacingSimpleImageState(in: blankBytes, image: filterImage,
-            sourceName: "", hasActivePlacementTransition: false)
-        let filterScene = try filterBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, filterBytes.count)
-            return scene
-        }
-        XCTAssertEqual(try filterScene.transitionList.cp932Text(in: filterBytes), "plain-filter")
-        XCTAssertEqual(filterScene.listedTransitionRecords.count, 1)
-        let filterGenerator = try XCTUnwrap(filterScene.listedTransitionRecords.first?.verifiedBytes(in: filterBytes))
-        XCTAssertEqual(filterGenerator.count, 48)
-        XCTAssertEqual(Int32(littleEndian: filterGenerator.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0, as: Int32.self)
-        }), 3)
-        XCTAssertEqual(Array(filterGenerator[4..<7]), [0, 0, 0])
-        XCTAssertEqual(Int32(littleEndian: filterGenerator.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 7, as: Int32.self)
-        }), 1)
-        XCTAssertEqual(Int32(littleEndian: filterGenerator.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 11, as: Int32.self)
-        }), 1)
-        XCTAssertEqual(Int32(littleEndian: filterGenerator.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 15, as: Int32.self)
-        }), 100)
-        let restoredFilter = try filterScene.restoreImage(in: filterBytes) { _ in
-            XCTFail("blank filter candidate must not resolve an image")
-            return ScriptStorage.ImageObject()
-        }
-        XCTAssertEqual(restoredFilter.generatorFilterRequests, ["plain-filter"])
-        let filterRoundtrip = try filterScene.replacingSimpleImageState(in: filterBytes, image: restoredFilter,
-            sourceName: "", hasActivePlacementTransition: false)
-        XCTAssertEqual(filterRoundtrip, filterBytes)
-
-        var parameterizedFilter = blank
-        parameterizedFilter.generatorFilterRequests = ["cycle:25"]
-        XCTAssertThrowsError(try blankScene.replacingSimpleImageState(in: blankBytes, image: parameterizedFilter,
-            sourceName: "", hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("generator_filter_requests"))
-            XCTAssertTrue(String(describing: $0).contains("g2_filter_0_contains_colon_parameters"))
-            XCTAssertFalse(String(describing: $0).contains("cycle:25"))
-        }
-
-        var layered = image
-        layered.boundImages[0] = resource
-        XCTAssertThrowsError(try parsed.replacingSimpleImageState(in: sceneBytes, image: layered,
-            sourceName: path, hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_state_outside_profile"))
-        }
-
-        let rawLayerTexture = Data("raw-layer-texture".utf8)
-        let jpegLayerTexture = Data([0xff, 0xd8, 0xff, 0xd9])
-        var layerStorage = ScriptStorage()
-        layerStorage.savedTextureData[resource] = rawLayerTexture
-        var boundLayered = blank
-        boundLayered.boundImages[31] = resource
-        boundLayered.boundImageNames[31] = "nested/image.png"
-        let layerCandidates = try layerStorage.title03ImageLayerCandidates(
-            image: boundLayered, repository: nil, jpegEncoder: { _ in jpegLayerTexture })
-        let boundLayerBytes = try blankScene.replacingSimpleImageState(in: blankBytes,
-            image: boundLayered, sourceName: "", hasActivePlacementTransition: false,
-            layerImageCandidates: layerCandidates)
-        let boundLayerScene = try boundLayerBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, boundLayerBytes.count)
-            return scene
-        }
-        XCTAssertEqual(try boundLayerScene.layerImages[31].name.cp932Text(in: boundLayerBytes),
-                       "nested/image.jpg")
-        XCTAssertEqual(try boundLayerScene.layerImages[31].payload.verifiedBytes(in: boundLayerBytes),
-                       jpegLayerTexture)
-        let restoredBoundLayer = try boundLayerScene.restoreImage(in: boundLayerBytes) { _ in
-            XCTFail("blank layer candidate must not resolve a base image")
-            return ScriptStorage.ImageObject()
-        }
-        XCTAssertEqual(restoredBoundLayer.boundImageNames[31], "nested/image.jpg")
-        let restoredLayerLocation = try XCTUnwrap(restoredBoundLayer.boundImages[31])
-        layerStorage.savedTextureData[restoredLayerLocation] =
-            try boundLayerScene.layerImages[31].payload.verifiedBytes(in: boundLayerBytes)
-        let restoredLayerCandidates = try layerStorage.title03ImageLayerCandidates(
-            image: restoredBoundLayer, repository: nil, jpegEncoder: { _ in jpegLayerTexture })
-        let boundLayerRoundtrip = try boundLayerScene.replacingSimpleImageState(in: boundLayerBytes,
-            image: restoredBoundLayer, sourceName: "", hasActivePlacementTransition: false,
-            layerImageCandidates: restoredLayerCandidates)
-        XCTAssertEqual(boundLayerRoundtrip, boundLayerBytes)
-
-        var invalidIndex = image
-        invalidIndex.extendedScalarValues[32] = 1
-        XCTAssertThrowsError(try parsed.replacingSimpleImageState(in: sceneBytes, image: invalidIndex,
-            sourceName: path, hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_extended_scalar_index_outside_profile"))
-        }
-        var invalidBlendAlias = image
-        invalidBlendAlias.blendMode = 4
-        XCTAssertThrowsError(try parsed.replacingSimpleImageState(in: sceneBytes, image: invalidBlendAlias,
-            sourceName: path, hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_blend_scalar_alias_mismatch"))
-        }
-        var invalidDrawChannel = image
-        invalidDrawChannel.drawChannel = 4
-        XCTAssertThrowsError(try parsed.replacingSimpleImageState(in: sceneBytes, image: invalidDrawChannel,
-            sourceName: path, hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_draw_channel_outside_profile"))
-        }
-        var unmappedDrawChannelBytes = sceneBytes
-        unmappedDrawChannelBytes.replaceSubrange(0x81e..<0x822, with: word(2))
-        let unmappedDrawChannelScene = try unmappedDrawChannelBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, unmappedDrawChannelBytes.count)
-            return scene
-        }
-        XCTAssertThrowsError(try unmappedDrawChannelScene.replacingSimpleImageState(in: unmappedDrawChannelBytes,
-            image: ScriptStorage.ImageObject(), sourceName: "", hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_draw_channel_unmapped"))
-        }
-        var unmappedAlignmentBytes = sceneBytes
-        unmappedAlignmentBytes.replaceSubrange(0xa8b..<0xa93, with: word(7) + word(-3))
-        let unmappedAlignmentScene = try unmappedAlignmentBytes.withUnsafeBytes { bytes -> SaveLegacyScenePair.Scene in
-            var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-            let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-            XCTAssertEqual(cursor.offset, unmappedAlignmentBytes.count)
-            return scene
-        }
-        XCTAssertThrowsError(try unmappedAlignmentScene.replacingSimpleImageState(in: unmappedAlignmentBytes,
-            image: ScriptStorage.ImageObject(), sourceName: "", hasActivePlacementTransition: false)) {
-            XCTAssertTrue(String(describing: $0).contains("legacy_scene_image_alignment_unmapped"))
-        }
-    }
-
-    func testLegacyCalValWriterRebuildsAndCreatesSimpleObjectPayloads() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func sceneRecord() throws -> Data {
-            var fixed = Data(repeating: 0, count: 0x12a8)
-            fixed[0xdf2] = 1
-            fixed[0xdf3] = 6
-            fixed.replaceSubrange(0xc3d..<0xc41, with: word(100))
-            fixed.replaceSubrange(0xc42..<0xc46, with: word(1))
-            fixed.replaceSubrange(0xc46..<0xc4a, with: word(3))
-            for offset in [0xc4e, 0xc52, 0xc56, 0xc5a, 0xc5e, 0xc62, 0xee6, 0xeea, 0xeee] {
-                fixed.replaceSubrange(offset..<(offset + 4), with: word(100))
-            }
-            for offset in [0xe8a, 0xe8e, 0xe92] {
-                fixed.replaceSubrange(offset..<(offset + 4), with: word(0x00ff_ffff))
-            }
-            var scene = fixed
-            for _ in 0..<16 { scene += try ansi("") }
-            for _ in 0..<32 { scene += try ansi("") + word(0) }
-            for _ in 0..<2 {
-                for _ in 0..<32 { scene += try ansi("") }
-            }
-            scene += Data(repeating: 0, count: 256)
-            for _ in 0..<4 { scene += word(3) + Data(repeating: 0, count: 44) }
-            scene += try ansi("")
-            return scene
-        }
-        func parseScene(_ data: Data) throws -> SaveLegacyScenePair.Scene {
-            try data.withUnsafeBytes { bytes in
-                var cursor = LegacyStateCursor(bytes: bytes, offset: 0)
-                let scene = try SaveLegacyScenePair.readScene(in: &cursor)
-                guard cursor.offset == data.count else {
-                    throw ResourceError.rejected("test_scene_fixture_boundary")
-                }
-                return scene
-            }
-        }
-
-        let savedScene = try sceneRecord()
-        let savedSceneModel = try parseScene(savedScene)
-        XCTAssertEqual(savedSceneModel.nextDecodedOffset, savedScene.count)
-        var fixedVariable = Data(repeating: 0, count: 14)
-        fixedVariable[8] = 2
-        var objectRecord = try fixedVariable + ansi("SceneBinding") + ansi("img")
-        for dimension in [Int32(1), 1, 1, 1] { objectRecord += word(dimension) }
-        objectRecord += word(1) + (try ansi("Banner")) + savedScene
-        var state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(1)
-        state += objectRecord
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(0)
-        let variables = try SaveLegacyVariableArrays(state: state, at: 0)
-
-        let imageHandle: UInt64 = 41
-        let newImageHandle: UInt64 = 42
-        let sceneSourceSHA = String(repeating: "a", count: 64)
-        let scriptSourceSHA = String(repeating: "c", count: 64)
-        var image = ScriptStorage.ImageObject()
-        image.resourceName = "image/scene.png"
-        image.resource = .init(sourceFile: "data7.pack/image/scene.png", sourceSHA256: sceneSourceSHA,
-            byteOffset: 0, byteLength: 8, rangeSHA256: String(repeating: "b", count: 64), lineNumber: 1)
-        image.resourceLoadLocation = .init(sourceFile: "data8.pack/scenario/root.s", sourceSHA256: scriptSourceSHA,
-            byteOffset: 0, byteLength: 8, rangeSHA256: scriptSourceSHA, lineNumber: 1)
-        image.enabled = true
-        image.savedDrawGate = false
-        image.outputMask = 0x7f
-        image.placement = [10, 20, 30]
-        image.immediateOpacity = 128
-        image.opacityEndpoint = (255, 5, 10, 0)
-        var storage = ScriptStorage()
-        storage.images[imageHandle] = image
-        storage.legacyObjectInstanceNamesByHandle[imageHandle] = "Banner"
-        var newImage = image
-        newImage.placement = [40, 50, 60]
-        newImage.hasExtendedContainerMetadata = true
-        newImage.memberCount = 1
-        newImage.selectedMember = 1
-        newImage.motionStartTick = 0
-        newImage.motionElapsedBeforeSpeedChange = 200
-        newImage.layerAuxiliaryFlags = (0..<256).map { UInt8($0 % 2) }
-        newImage.savedLayerTimeSnapshot = .init(
-            times: Array(repeating: Int32(bitPattern: Float(1).bitPattern), count: 256),
-            auxiliary: Array(repeating: Int32(bitPattern: Float(2).bitPattern), count: 256),
-            visualTick: 0)
-        storage.images[newImageHandle] = newImage
-        storage.visualObjectTypes[newImageHandle] = "img"
-        storage.legacyObjectInstanceNamesByHandle[newImageHandle] = "NewBanner"
-        storage.global[Data("scenebinding".utf8)] = .init(elements: [.object(imageHandle)])
-        storage.global[Data("newscenebinding".utf8)] = .init(elements: [.object(newImageHandle)])
-        let messageHandle: UInt64 = 44
-        var blankMessage = ScriptStorage.MessageObject()
-        blankMessage.usesLegacyJapaneseOutput = true
-        let displayedMessageText = "表示"
-        let pendingMessageText = "続き"
-        blankMessage.enqueueOutput(displayedMessageText,
-            parsed: try ScriptStorage.MessageObject.parseOutput(displayedMessageText, legacyJapanese: true))
-        try blankMessage.commitOutput()
-        blankMessage.enqueueOutput(pendingMessageText,
-            parsed: try ScriptStorage.MessageObject.parseOutput(pendingMessageText, legacyJapanese: true))
-        blankMessage.placement = [10, 20, 30]
-        blankMessage.transform = .init(depth: 0, scale: [100, 100, 100], rotation: [0, 0, 0], loop: 0)
-        blankMessage.alignment = (2, 3)
-        blankMessage.enabled = true
-        blankMessage.drawChannel = 2
-        blankMessage.textBounds = [1, 2, 101, 102]
-        blankMessage.textMargins = [4, 5]
-        blankMessage.returnSpacing = (6, 7)
-        let longLineStart = String(repeating: "始", count: 80)
-        blankMessage.prohibitedLineStart = longLineStart
-        blankMessage.prohibitedLineEnd = "終"
-        blankMessage.apEnabled = true
-        blankMessage.kinsokuWordLength = 3
-        storage.messages[messageHandle] = blankMessage
-        storage.legacyObjectInstanceNamesByHandle[messageHandle] = "NewCaption"
-        let backgroundMessageHandle: UInt64 = 45
-        var backgroundMessage = ScriptStorage.MessageObject()
-        backgroundMessage.backgroundName = "../image/scene.png"
-        backgroundMessage.background = .init(sourceFile: "data7.pack/image/scene.png",
-            sourceSHA256: sceneSourceSHA, byteOffset: 0, byteLength: 8,
-            rangeSHA256: String(repeating: "b", count: 64), lineNumber: 1)
-        backgroundMessage.backgroundResourceLoadLocation = .init(sourceFile: "data8.pack/scenario/root.s",
-            sourceSHA256: scriptSourceSHA, byteOffset: 0, byteLength: 8,
-            rangeSHA256: scriptSourceSHA, lineNumber: 1)
-        backgroundMessage.backgroundMemberCount = 1
-        storage.messages[backgroundMessageHandle] = backgroundMessage
-        storage.legacyObjectInstanceNamesByHandle[backgroundMessageHandle] = "NewBackgroundCaption"
-        storage.global[Data("newmessagebinding".utf8)] = .init(
-            elements: [.object(messageHandle), .object(backgroundMessageHandle)])
-        let tableHandle: UInt64 = 43
-        var table = ScriptTable()
-        try table.setValue("73", for: "answer")
-        storage.tables[tableHandle] = table
-        storage.legacyObjectInstanceNamesByHandle[tableHandle] = "Grid"
-        storage.global[Data("newtablebinding".utf8)] = .init(elements: [.object(tableHandle)])
-        XCTAssertTrue(try storage.declare("ArrayGrid", category: "gvar", type: "table",
-                                          count: 2, explicitArray: true))
-        let arrayTableBinding = try XCTUnwrap(storage.global[Data("arraygrid".utf8)])
-        for (index, value) in arrayTableBinding.elements.enumerated() {
-            guard case .object(let handle) = value, var arrayTable = storage.tables[handle] else {
-                return XCTFail("expected two newly declared table-array elements")
-            }
-            try arrayTable.setValue("value\(index)", for: "answer")
-            storage.tables[handle] = arrayTable
-            let candidate = try XCTUnwrap(storage.legacyArrayOwnerNameCandidatesByHandle[handle])
-            XCTAssertEqual(candidate.status, .inferred)
-        }
-        let aliasKey = Data("newalias".utf8)
-        storage.global[aliasKey] = .init(elements: [.object(tableHandle)])
-        storage.globalObjectAliases.insert(aliasKey)
-        storage.globalAliasReferences[aliasKey] = ["newtablebinding"]
-        let catalog = try ScriptModuleCatalog(entries: [
-            .init(logicalPath: "image/scene.png", sourceFile: "data7.pack/image/scene.png",
-                  sourceSHA256: sceneSourceSHA),
-            .init(logicalPath: "scenario/root.s", sourceFile: "data8.pack/scenario/root.s",
-                  sourceSHA256: scriptSourceSHA)
-        ])
-
-        let rewrittenState = try variables.replacingExistingGlobalTextObjects(
-            in: state, storage: storage, catalog: catalog)
-        let rewritten = try SaveLegacyVariableArrays(state: rewrittenState, at: 0)
-        XCTAssertEqual(rewritten.globals.records.count, 6)
-        let retainedImage = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "SceneBinding"
-        })
-        let createdImage = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "newscenebinding"
-        })
-        guard case .objects(let objects) = retainedImage.values,
-              case .scene(let rewrittenScene)? = objects.first?.payload else {
-            return XCTFail("expected a rewritten V5 image scene payload")
-        }
-        XCTAssertEqual(try rewrittenScene.inlineInputs[0].cp932Text(in: rewrittenState), "image/scene.png")
-        XCTAssertEqual(rewrittenScene.drawGate, 0)
-        XCTAssertEqual(rewrittenScene.enableFlag, 1)
-        XCTAssertEqual(rewrittenScene.placement.current, [10, 20, 30])
-        XCTAssertEqual(rewrittenScene.opacity.current, 192)
-        XCTAssertEqual(rewrittenScene.opacity.remainingTicks, 5)
-        guard case .objects(let createdObjects) = createdImage.values,
-              let createdObject = createdObjects.first,
-              case .scene(let createdScene)? = createdObject.payload else {
-            return XCTFail("expected a new V5 image scene binding")
-        }
-        XCTAssertEqual(try createdObject.name.cp932Text(in: rewrittenState), "NewBanner")
-        XCTAssertEqual(try createdScene.inlineInputs[0].cp932Text(in: rewrittenState), "image/scene.png")
-        XCTAssertEqual(createdScene.placement.current, [40, 50, 60])
-        let createdFixed = try createdScene.fixedRecord.verifiedBytes(in: rewrittenState)
-        XCTAssertEqual(Int32(littleEndian: createdFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 6, as: Int32.self)
-        }), 1)
-        XCTAssertEqual(Int32(littleEndian: createdFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xee2, as: Int32.self)
-        }), 2)
-        XCTAssertEqual((0..<256).map { index in
-            Int32(littleEndian: createdFixed.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: 0x00a + index * 4, as: Int32.self)
-            })
-        }, Array(repeating: 1, count: 256))
-        XCTAssertEqual((0..<256).map { index in
-            Int32(littleEndian: createdFixed.withUnsafeBytes {
-                $0.loadUnaligned(fromByteOffset: 0x40a + index * 4, as: Int32.self)
-            })
-        }, Array(repeating: 2, count: 256))
-        XCTAssertEqual(try createdScene.layerFlags.verifiedBytes(in: rewrittenState),
-                       Data((0..<256).map { UInt8($0 % 2) }))
-        var resolvedImage = ScriptStorage.ImageObject()
-        resolvedImage.resourceName = "image/scene.png"
-        resolvedImage.hasExtendedContainerMetadata = true
-        resolvedImage.memberCount = 1
-        let restoredExtendedScene = try createdScene.restoreImage(in: rewrittenState) { _ in resolvedImage }
-        XCTAssertEqual(restoredExtendedScene.selectedMember, 1)
-        XCTAssertEqual(restoredExtendedScene.motionElapsedBeforeSpeedChange, 200)
-        XCTAssertEqual(restoredExtendedScene.layerAuxiliaryFlags, (0..<256).map { UInt8($0 % 2) })
-        XCTAssertEqual(restoredExtendedScene.savedLayerTimeSnapshot?.times,
-                       Array(repeating: Int32(bitPattern: Float(1).bitPattern), count: 256))
-        XCTAssertEqual(restoredExtendedScene.savedLayerTimeSnapshot?.auxiliary,
-                       Array(repeating: Int32(bitPattern: Float(2).bitPattern), count: 256))
-        let createdMessage = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "newmessagebinding"
-        })
-        XCTAssertEqual(try createdMessage.descriptor.cp932Text(in: rewrittenState), "msg")
-        guard case .objects(let messageObjects) = createdMessage.values,
-              messageObjects.count == 2,
-              let messageObject = messageObjects.first,
-              let backgroundMessageObject = messageObjects.last,
-              case .message(let savedMessage)? = messageObject.payload,
-              case .message(let savedBackgroundMessage)? = backgroundMessageObject.payload else {
-            return XCTFail("expected two V5 message payloads")
-        }
-        XCTAssertEqual(try messageObject.name.cp932Text(in: rewrittenState), "NewCaption")
-        XCTAssertEqual(try savedMessage.strings.map { try $0.cp932Text(in: rewrittenState) },
-                       [displayedMessageText, pendingMessageText, "", ""])
-        var expectedMessageFixed = Data(repeating: 0, count: 0x29c)
-        expectedMessageFixed[0] = 1
-        expectedMessageFixed[0x4e] = 6
-        expectedMessageFixed[0x52] = 7
-        expectedMessageFixed[0x0a] = 1
-        expectedMessageFixed[0x0e] = 2
-        expectedMessageFixed[0x12] = 101
-        expectedMessageFixed[0x16] = 102
-        expectedMessageFixed[0x21a] = 0
-        expectedMessageFixed[0x21b] = 1
-        expectedMessageFixed[0x21d] = 1
-        expectedMessageFixed[0x21f] = 2
-        expectedMessageFixed[0x223] = 4
-        expectedMessageFixed[0x227] = 5
-        let lineStartBytes = try encodeScriptCP932(longLineStart)
-        let savedLineStartBytes = Data(lineStartBytes.prefix(0x7f))
-        expectedMessageFixed[0x76] = UInt8(savedLineStartBytes.count)
-        expectedMessageFixed.replaceSubrange(0x77..<(0x77 + savedLineStartBytes.count), with: savedLineStartBytes)
-        let prohibitedLineEnd = try encodeScriptCP932("終")
-        expectedMessageFixed[0xf6] = UInt8(prohibitedLineEnd.count)
-        expectedMessageFixed.replaceSubrange(0xf7..<(0xf7 + prohibitedLineEnd.count), with: prohibitedLineEnd)
-        let savedMessageFixed = try savedMessage.fixedRecord.verifiedBytes(in: rewrittenState)
-        XCTAssertEqual(savedMessageFixed, expectedMessageFixed)
-        XCTAssertEqual(savedMessageFixed[0x21f], 2)
-        XCTAssertEqual(try savedMessage.scene.inlineInputs[0].cp932Text(in: rewrittenState), "")
-        XCTAssertEqual(savedMessage.scene.placement.current, [10, 20, 30])
-        XCTAssertEqual(savedMessage.scene.drawGate, 1)
-        XCTAssertEqual(savedMessage.scene.enableFlag, 1)
-        let messageSceneFixed = try savedMessage.scene.fixedRecord.verifiedBytes(in: rewrittenState)
-        XCTAssertEqual(Int32(littleEndian: messageSceneFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x81e, as: Int32.self)
-        }), 2)
-        XCTAssertEqual(Int32(littleEndian: messageSceneFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa8b, as: Int32.self)
-        }), 2)
-        XCTAssertEqual(Int32(littleEndian: messageSceneFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa8f, as: Int32.self)
-        }), 3)
-        XCTAssertEqual(try backgroundMessageObject.name.cp932Text(in: rewrittenState), "NewBackgroundCaption")
-        XCTAssertEqual(try savedBackgroundMessage.scene.inlineInputs[0].cp932Text(in: rewrittenState),
-                       "image/scene.png")
-        let originalIndexedOffset = try XCTUnwrap(variables.indexedSectionOffset)
-        let rewrittenIndexedOffset = try XCTUnwrap(rewritten.indexedSectionOffset)
-        XCTAssertEqual(Data(rewrittenState[rewrittenIndexedOffset...]), Data(state[originalIndexedOffset...]))
-
-        var deletedTemplateStorage = storage
-        deletedTemplateStorage.global.removeValue(forKey: Data("scenebinding".utf8))
-        deletedTemplateStorage.deletedGlobalBindings.insert(Data("scenebinding".utf8))
-        let deletedScalarState = try variables.replacingExistingGlobalScalars(
-            in: state, storage: deletedTemplateStorage)
-        let deletedVariables = try SaveLegacyVariableArrays(state: deletedScalarState, at: 0)
-        XCTAssertTrue(deletedVariables.globals.records.isEmpty)
-        let recreatedState = try deletedVariables.replacingExistingGlobalTextObjects(
-            in: deletedScalarState, storage: deletedTemplateStorage, catalog: catalog,
-            imageTemplateState: state, imageTemplateVariables: variables)
-        let recreated = try SaveLegacyVariableArrays(state: recreatedState, at: 0)
-        XCTAssertEqual(recreated.globals.records.count, 5)
-        let recreatedImageRecord = try XCTUnwrap(recreated.globals.records.first {
-            (try? $0.name.cp932Text(in: recreatedState)) == "newscenebinding"
-        })
-        guard case .objects(let recreatedObjects) = recreatedImageRecord.values,
-              let recreatedObject = recreatedObjects.first,
-              case .scene(let recreatedScene)? = recreatedObject.payload else {
-            return XCTFail("expected a new image record to use the original donor scene template")
-        }
-        XCTAssertEqual(try recreatedObject.name.cp932Text(in: recreatedState), "NewBanner")
-        XCTAssertEqual(recreatedScene.placement.current, [40, 50, 60])
-
-        let createdTable = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "newtablebinding"
-        })
-        XCTAssertEqual(try createdTable.descriptor.cp932Text(in: rewrittenState), "table")
-        guard case .objects(let tableObjects) = createdTable.values,
-              let savedTableObject = tableObjects.first,
-              case .textItems(let tableItems)? = savedTableObject.payload else {
-            return XCTFail("expected a new V5 table payload")
-        }
-        XCTAssertEqual(try savedTableObject.name.cp932Text(in: rewrittenState), "Grid")
-        XCTAssertEqual(try tableItems.map { try $0.cp932Text(in: rewrittenState) }, ["answer=73"])
-
-        let createdArrayTable = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "arraygrid"
-        })
-        XCTAssertEqual(createdArrayTable.dimensions, [2, 1, 1, 1])
-        guard case .objects(let arrayObjects) = createdArrayTable.values,
-              arrayObjects.count == 2 else {
-            return XCTFail("expected a new two-element V5 table array")
-        }
-        XCTAssertEqual(try arrayObjects.map { try $0.name.cp932Text(in: rewrittenState) },
-                       ["0_ArrayGrid,0", "0_ArrayGrid,1"])
-        for (index, object) in arrayObjects.enumerated() {
-            guard case .textItems(let items)? = object.payload else {
-                return XCTFail("expected serialized table-array text items")
-            }
-            XCTAssertEqual(try items.map { try $0.cp932Text(in: rewrittenState) },
-                           ["answer=value\(index)"])
-        }
-
-        let createdAlias = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "newalias"
-        })
-        XCTAssertEqual(createdAlias.rawObjectFlag, 1)
-        XCTAssertEqual(try createdAlias.descriptor.cp932Text(in: rewrittenState), "obj")
-        guard case .objects(let aliasObjects) = createdAlias.values,
-              let savedAliasObject = aliasObjects.first else {
-            return XCTFail("expected a new V5 alias payload")
-        }
-        XCTAssertNil(savedAliasObject.payload)
-        XCTAssertEqual(try savedAliasObject.name.cp932Text(in: rewrittenState), "newtablebinding")
-    }
-
-    func testLegacyRootRestoresTextObjectsAndResolvesTheirSavedReferences() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func object(_ label: String, _ type: String, flag: UInt8 = 0, elements: [Data]) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            fixed[9] = flag
-            var record = try fixed + ansi(label) + ansi(type)
-            record += word(Int32(elements.count)) + word(1) + word(1) + word(1) + word(Int32(elements.count))
-            for element in elements { record += element }
-            return record
-        }
-        func scalar(_ name: String, type: String, kind: UInt8, value: Data) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = kind
-            return try fixed + ansi(name) + ansi(type) + word(1) + word(1) + word(1) + word(1) + word(1) + value
-        }
-
-        // ア and ヂ have distinct CP932 trail bytes 0x41 and 0x61.
-        let listName = "ア.list", tableName = "ヂ.list"
-        let empty = try ansi("")
-        var state = word(1) + word(0) + Data("ScrRout\0".utf8) + word(1)
-        state += try ansi(listName) + Data(repeating: 0, count: 30)
-        state += Data([3]) + word(23) + word(23) + empty + word(0) + empty + empty
-        state += word(Int32(bitPattern: 0xe8f68a15)) + word(0) + Data([1])
-        state += Data(repeating: 0, count: 16 * 4 + 16 * 2)
-        state += try ansi(listName) + Data(repeating: 0, count: 15 * 2) + empty
-        state += word(39) + Data(repeating: 0, count: 3 * 4 + 4 * 2 + 2 * 4 + 4 * 4 + 4 * 2)
-        let thread = try SaveLegacyThread(state: state)
-        let root = try XCTUnwrap(thread.routines.first)
-        let variablesOffset = state.count
-        state += Data("CalVal\0\0".utf8) + word(1) + word(0) + word(6)
-        state += try scalar("Progress", type: "int", kind: 0, value: word(4))
-        state += try scalar("Caption", type: "str", kind: 1, value: ansi("before"))
-        let alias = try object("ForwardLink", "obj", flag: 1, elements: [ansi(listName), empty])
-        let list = try object("SavedList", "list", elements: [ansi(listName) + word(2) + ansi("項目") + empty])
-        let table = try object("SavedTable", "table", elements: [ansi(tableName) + word(1) + ansi("answer=73")])
-        state += alias + list + table
-        state += try object("MusicLink", "obj", flag: 1, elements: [ansi("snd[0]"), empty])
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(1) + word(1)
-        state += try object("LocalLink", "obj", flag: 1, elements: [ansi(tableName)])
-        let variables = try SaveLegacyVariableArrays(state: state, at: variablesOffset)
-        var storage = try variables.stageStorage(in: state, routines: [root],
-            frames: [ScriptFrame(returnIndex: nil)], resolveImage: nil, legacyStreamCount: 2)
-        XCTAssertEqual(variables.nextDecodedOffset, state.count)
-        guard case .object(let tableHandle) = try storage.read("SavedTable") else {
-            return XCTFail("expected restored table handle")
-        }
-        guard case .object(let listHandle) = try storage.read("SavedList") else {
-            return XCTFail("expected restored list handle")
-        }
-        XCTAssertEqual(storage.legacyObjectInstanceNamesByHandle[tableHandle], tableName)
-        try storage.write("Progress", .integer(19))
-        try storage.write("Caption", .string("更新"))
-        var liveTable = try XCTUnwrap(storage.tables[tableHandle])
-        try liveTable.setValue("74", for: "answer")
-        storage.tables[tableHandle] = liveTable
-        let listSource = try ScriptSource(data: Data("更新\n".utf8), relativePath: "updated-list.s")
-        var liveList = try XCTUnwrap(storage.lists[listHandle])
-        try liveList.setLine("更新", at: 0, location: listSource.location(0..<6, line: 1))
-        storage.lists[listHandle] = liveList
-        let nextMusic = try storage.readIndexed("snd", 1)
-        guard case .object(let nextMusicHandle) = nextMusic else { return XCTFail("expected a stream handle") }
-        try storage.writeIndexed("MusicLink", 0, nextMusic)
-        try storage.recordSoundAliasReference(target: "MusicLink", index: 0, soundIndex: 1, handle: nextMusicHandle)
-        let scalarState = try variables.replacingExistingGlobalScalars(in: state, storage: storage)
-        let scalarVariables = try SaveLegacyVariableArrays(state: scalarState, at: variablesOffset)
-        let rewrittenState = try scalarVariables.replacingExistingGlobalTextObjects(in: scalarState, storage: storage)
-        let rewrittenVariables = try SaveLegacyVariableArrays(state: rewrittenState, at: variablesOffset)
-        let progress = try XCTUnwrap(rewrittenVariables.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "Progress"
-        })
-        let caption = try XCTUnwrap(rewrittenVariables.globals.records.first {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "Caption"
-        })
-        guard case .integers(let savedProgress) = progress.values,
-              case .strings(let savedCaption) = caption.values else {
-            return XCTFail("expected rewritten scalar records")
-        }
-        XCTAssertEqual(savedProgress, [19])
-        XCTAssertEqual(try savedCaption.map { try $0.cp932Text(in: rewrittenState) }, ["更新"])
-        XCTAssertEqual(rewrittenVariables.indexedGroups.count, 1)
-        let originalAliasIndex = try XCTUnwrap(variables.globals.records.firstIndex {
-            (try? $0.name.cp932Text(in: state)) == "ForwardLink"
-        })
-        let rewrittenAliasIndex = try XCTUnwrap(rewrittenVariables.globals.records.firstIndex {
-            (try? $0.name.cp932Text(in: rewrittenState)) == "ForwardLink"
-        })
-        let originalAliasStart = variables.globals.records[originalAliasIndex].fixedRecord.decodedOffset
-        let originalAliasEnd = variables.globals.records[originalAliasIndex + 1].fixedRecord.decodedOffset
-        let rewrittenAliasStart = rewrittenVariables.globals.records[rewrittenAliasIndex].fixedRecord.decodedOffset
-        let rewrittenAliasEnd = rewrittenVariables.globals.records[rewrittenAliasIndex + 1].fixedRecord.decodedOffset
-        let originalGlobalEnd = try XCTUnwrap(variables.indexedSectionOffset)
-        let rewrittenGlobalEnd = try XCTUnwrap(rewrittenVariables.indexedSectionOffset)
-        XCTAssertEqual(Data(state[originalAliasStart..<originalAliasEnd]),
-                       Data(rewrittenState[rewrittenAliasStart..<rewrittenAliasEnd]))
-        XCTAssertEqual(Data(state[originalGlobalEnd..<state.count]),
-                       Data(rewrittenState[rewrittenGlobalEnd..<rewrittenState.count]))
-        let rewrittenStorage = try rewrittenVariables.stageStorage(in: rewrittenState, routines: [root],
-            frames: [ScriptFrame(returnIndex: nil)], resolveImage: nil, legacyStreamCount: 2)
-        XCTAssertEqual(try rewrittenStorage.readIndexed("MusicLink", 0), nextMusic)
-        XCTAssertEqual(try rewrittenStorage.readIndexed("MusicLink", 1), .object(ScriptStorage.nullHandle))
-        XCTAssertEqual(try rewrittenStorage.readIndexed("LocalLink", 0), try rewrittenStorage.read("SavedTable"))
-        guard case .object(let rewrittenListHandle) = try rewrittenStorage.read("SavedList"),
-              case .object(let rewrittenTableHandle) = try rewrittenStorage.read("SavedTable") else {
-            return XCTFail("expected rewritten text object handles")
-        }
-        XCTAssertEqual(try rewrittenStorage.lists[rewrittenListHandle]?.line(at: 0), "更新")
-        XCTAssertEqual(try rewrittenStorage.tables[rewrittenTableHandle]?.value(for: "answer"), "74")
-        XCTAssertEqual(try storage.readIndexed("ForwardLink", 0), try storage.readIndexed("ResultObj", 0))
-        XCTAssertEqual(try storage.readIndexed("ForwardLink", 1), .object(ScriptStorage.nullHandle))
-        XCTAssertEqual(try storage.readIndexed("ResultBtnInt", 0), .integer(39))
-        try storage.declare("FirstLine", category: "gvar", type: "str")
-        try storage.declare("LastLine", category: "gvar", type: "str")
-        try storage.declare("Answer", category: "gvar", type: "int")
-        let source = Data(#"""
-        \?s,0
-        \cal,FirstLine=ResultStr[0]
-        \?s,1
-        \cal,LastLine=ResultStr[0]
-        \scp,LocalLink
-        \?v,"answer"
-        \cal,Answer=ResultInt[0]
-        \wait,7
-        """#.utf8)
-        let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "saved-objects.s"))
-        let index = try XCTUnwrap(program.document.records.indices.first { program.document.records[$0].kind == .command })
-        var machine = try XCTUnwrap(ScriptMachine.makeSavedExecutionMachine(program: program, index: index, storage: storage,
-            repository: nil, wait: 23, maximumSteps: 64, retainFullTrace: false, imageLoader: nil,
-            imageMemberLookup: nil, imageExtendedValues: nil, imageMotionNames: nil))
-        try machine.advanceClickWait(ticks: 23)
-        try machine.run()
-        XCTAssertEqual(machine.phase, .waiting, machine.stopReason ?? "unexpected interruption")
-        XCTAssertEqual(machine.clickWaitRemaining, 7)
-        XCTAssertEqual(try machine.value(named: "FirstLine"), .string("更新"))
-        XCTAssertEqual(try machine.value(named: "LastLine"), .string(""))
-        XCTAssertEqual(try machine.value(named: "Answer"), .integer(74))
-
-        var unresolved = state
-        let missing = try object("ForwardLink", "obj", flag: 1, elements: [ansi("lost.instance"), empty])
-        let start = try XCTUnwrap(variables.globals.records.first {
-            (try? $0.name.cp932Text(in: state)) == "ForwardLink"
-        }).fixedRecord.decodedOffset
-        unresolved.replaceSubrange(start..<(start + alias.count), with: missing)
-        let damaged = try SaveLegacyVariableArrays(state: unresolved, at: variablesOffset)
-        XCTAssertThrowsError(try damaged.stageRootStorage(in: unresolved, routine: root)) { error in
-            XCTAssertEqual(String(describing: error), "legacy_saved_object_reference_unresolved")
-        }
-    }
-
-    func testLegacyV5GlobalWritersRemoveExplicitlyDeletedBindings() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func scalar(_ name: String, _ value: Int32) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 0
-            return try fixed + ansi(name) + ansi("int") + word(1) + word(1) + word(1) + word(1) + word(1) + word(value)
-        }
-        func emptySystemObject(_ name: String) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            var record = try fixed + ansi(name) + ansi("sys")
-            record += word(1) + word(1) + word(1) + word(1) + word(1)
-            record += try ansi("DeletedOwner")
-            return record
-        }
-
-        var state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(3)
-        state += try scalar("DeletedInt", 4)
-        state += try scalar("KeptInt", 5)
-        state += try emptySystemObject("DeletedSys")
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(0)
-        state += Data([0xde, 0xad])
-        let variables = try SaveLegacyVariableArrays(state: state, at: 0)
-
-        var storage = ScriptStorage()
-        storage.global[Data("keptint".utf8)] = .init(elements: [.integer(19)])
-        storage.deletedGlobalBindings = [Data("deletedint".utf8), Data("deletedsys".utf8),
-                                         Data("never_saved".utf8)]
-        let scalarState = try variables.replacingExistingGlobalScalars(in: state, storage: storage)
-        let scalarVariables = try SaveLegacyVariableArrays(state: scalarState, at: 0)
-        XCTAssertEqual(scalarVariables.globals.records.count, 1)
-        let rewrittenState = try scalarVariables.replacingExistingGlobalTextObjects(
-            in: scalarState, storage: storage)
-        let rewritten = try SaveLegacyVariableArrays(state: rewrittenState, at: 0)
-        XCTAssertEqual(rewritten.globals.records.count, 1)
-        XCTAssertEqual(try rewritten.globals.records[0].name.cp932Text(in: rewrittenState), "KeptInt")
-        guard case .integers(let values) = rewritten.globals.records[0].values else {
-            return XCTFail("expected the retained scalar global")
-        }
-        XCTAssertEqual(values, [19])
-        XCTAssertEqual(Data(rewrittenState[rewritten.nextDecodedOffset...]), Data([0xde, 0xad]))
-    }
-
-    func testLegacyV5GlobalScalarWriterCreatesMissingIntAndStringBindings() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func scalar(_ name: String, type: String, kind: UInt8, value: Data) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = kind
-            return try fixed + ansi(name) + ansi(type) + word(1) + word(1) + word(1) + word(1) + word(1) + value
-        }
-
-        var state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(2)
-        state += try scalar("SeedInt", type: "int", kind: 0, value: word(3))
-        state += try scalar("SeedString", type: "str", kind: 1, value: ansi("before"))
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(0) + Data([0xfa, 0xce])
-        let variables = try SaveLegacyVariableArrays(state: state, at: 0)
-        var storage = ScriptStorage()
-        storage.global[Data("seedint".utf8)] = .init(elements: [.integer(9)])
-        storage.global[Data("seedstring".utf8)] = .init(elements: [.string("after")])
-        let newIntegers = (0..<16).map { Int32($0 - 8) }
-        let newStrings = (0..<8).map { "value\($0)" }
-        storage.global[Data("newint".utf8)] = .init(elements: newIntegers.map(ScriptValue.integer))
-        storage.global[Data("newstring".utf8)] = .init(elements: newStrings.map(ScriptValue.string))
-
-        let rewrittenState = try variables.replacingExistingGlobalScalars(in: state, storage: storage)
-        let rewritten = try SaveLegacyVariableArrays(state: rewrittenState, at: 0)
-        XCTAssertEqual(rewritten.globals.records.count, 4)
-        XCTAssertEqual(Data(rewrittenState[rewritten.nextDecodedOffset...]), Data([0xfa, 0xce]))
-        let records = Dictionary(uniqueKeysWithValues: try rewritten.globals.records.map { record in
-            (try record.name.cp932Text(in: rewrittenState), record)
-        })
-        guard case .integers(let seedInt)? = records["SeedInt"]?.values,
-              case .strings(let seedString)? = records["SeedString"]?.values,
-              case .integers(let newInt)? = records["newint"]?.values,
-              case .strings(let newString)? = records["newstring"]?.values else {
-            return XCTFail("expected retained and generated scalar bindings")
-        }
-        XCTAssertEqual(seedInt, [9])
-        XCTAssertEqual(try seedString.map { try $0.cp932Text(in: rewrittenState) }, ["after"])
-        XCTAssertEqual(newInt, newIntegers)
-        XCTAssertEqual(try newString.map { try $0.cp932Text(in: rewrittenState) }, newStrings)
-    }
-
-    func testLegacyNoPayloadGlobalObjectsAreRetainedOnlyForMatchingIdentity() throws {
-        func word(_ value: Int32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func objectRecord(name: String, type: String, payload: Data? = nil) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            var record = try fixed + ansi(name) + ansi(type)
-            record += word(1) + word(1) + word(1) + word(1) + word(1)
-            if let payload { record += payload }
-            else { record += try ansi("DataSnapshot") }
-            return record
-        }
-
-        let record = try objectRecord(name: "SavedData", type: "dat")
-        let state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(1) + record
-        let arrays = try SaveLegacyVariableArrays(state: state, at: 0)
-        let handle: UInt64 = 0x12345
-        var storage = ScriptStorage()
-        storage.global[Data("saveddata".utf8)] = ScriptBinding(elements: [.object(handle)])
-        storage.legacyObjectInstanceNamesByHandle[handle] = "DataSnapshot"
-
-        let rewritten = try arrays.replacingExistingGlobalTextObjects(in: state, storage: storage)
-        XCTAssertEqual(rewritten, state)
-        let checked = try SaveLegacyVariableArrays(state: rewritten, at: 0)
-        guard case .objects(let objects) = try XCTUnwrap(checked.globals.records.first).values else {
-            return XCTFail("expected retained object record")
-        }
-        XCTAssertEqual(try objects[0].name.cp932Text(in: rewritten), "DataSnapshot")
-        XCTAssertNil(objects[0].payload)
-
-        storage.legacyObjectInstanceNamesByHandle[handle] = "DifferentData"
-        XCTAssertThrowsError(try arrays.replacingExistingGlobalTextObjects(in: state, storage: storage)) { error in
-            XCTAssertEqual(String(describing: error), "legacy_calval_owned_object_identity_changed")
-        }
-    }
-
-    func testLegacyV5ButtonWriterRoundTripsMappedUserSlotsAndSystemClickCountdown() throws {
-        func word(_ value: Int32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func scene() throws -> Data {
-            var fixed = Data(repeating: 0, count: 0x12a8)
-            fixed[0xdf2] = 1
-            fixed[0xdf3] = 6
-            for offset in [0xc4e, 0xc52, 0xc56, 0xc5a, 0xc5e, 0xc62, 0xee6, 0xeea, 0xeee] {
-                fixed.replaceSubrange(offset..<(offset + 4), with: word(100))
-            }
-            for offset in [0xe8a, 0xe8e, 0xe92] {
-                fixed.replaceSubrange(offset..<(offset + 4), with: word(0x00ff_ffff))
-            }
-            var bytes = fixed
-            for _ in 0..<16 { bytes += try ansi("") }
-            for _ in 0..<32 { bytes += try ansi("") + word(0) }
-            for _ in 0..<64 { bytes += try ansi("") }
-            bytes += Data(repeating: 0, count: 256)
-            for _ in 0..<4 { bytes += word(3) + Data(repeating: 0, count: 44) }
-            bytes += try ansi("")
-            return bytes
-        }
-        func imageTemplate() throws -> Data {
-            var recordHeader = Data(repeating: 0, count: 14)
-            recordHeader[8] = 2
-            var record = try recordHeader + ansi("Donor") + ansi("img")
-            for dimension in [Int32(1), 1, 1, 1, 1] { record += word(dimension) }
-            record += try ansi("DonorImage")
-            record += try scene()
-            return Data("CalVal\0\0".utf8) + word(1) + word(0) + word(1) + record
-        }
-
-        let donorState = try imageTemplate()
-        let donorVariables = try SaveLegacyVariableArrays(state: donorState, at: 0)
-        let state = Data("CalVal\0\0".utf8) + word(1) + word(0) + word(0)
-        let variables = try SaveLegacyVariableArrays(state: state, at: 0)
-        let sourceData = Data("source".utf8)
-        let buttonData = Data("abmp12".utf8) + Data(repeating: 0, count: 128)
-        let soundData = Data("RIFF\0\0\0\0WAVE".utf8)
-        let sourceReference = ScriptModuleReference(logicalPath: "avg/main.s",
-            sourceFile: "data7.pack/avg/main.s", sourceSHA256: sourceData.sha256Hex)
-        let buttonReference = ScriptModuleReference(logicalPath: "avg/button.b",
-            sourceFile: "data7.pack/avg/button.b", sourceSHA256: buttonData.sha256Hex)
-        let soundReference = ScriptModuleReference(logicalPath: "avg/click.wav",
-            sourceFile: "data7.pack/avg/click.wav", sourceSHA256: soundData.sha256Hex)
-        let catalog = try ScriptModuleCatalog(entries: [sourceReference, buttonReference, soundReference])
-        var storage = ScriptStorage()
-        XCTAssertTrue(try storage.declare("FreshButtons", category: "gvar", type: "btn",
-            title03ButtonDefaults: true))
-        let handle = try XCTUnwrap(storage.buttons.first)
-        storage.enabledButtons.remove(handle) // Model the script's explicit `d` before save.
-        storage.buttonResources[handle] = buttonReference.wholeFileLocation(byteLength: buttonData.count)
-        storage.buttonResourceNames[handle] = "button.b"
-        storage.buttonResourceNameSources[handle] = sourceReference.sourceFile
-        storage.buttonResourceMemberCounts[handle] = 3
-        storage.buttonHasExtendedContainerMetadata.insert(handle)
-        storage.buttonSelectedMembers[handle] = 0
-        storage.buttonMotionStartTicks[handle] = 0
-        storage.buttonMotion[handle] = .init(mode: 3, strength: 140)
-        storage.buttonLayerAuxiliaryFlags[handle] = Array(repeating: 1, count: 256)
-        storage.buttonSavedLayerTimeSnapshots[handle] = .init(times: Array(repeating: 0, count: 256),
-            auxiliary: Array(repeating: 0, count: 256), visualTick: 0)
-        storage.buttonSounds[handle] = [0: soundReference.wholeFileLocation(byteLength: soundData.count)]
-        storage.buttonSoundNames[handle] = [0: "click.wav"]
-        storage.buttonSoundNameSources[handle] = [0: sourceReference.sourceFile]
-        storage.buttonUserIntegers[handle] = [0: 0x12345678, 3: -7]
-        storage.buttonUserStrings[handle] = [0: "action", 3: "button"]
-        storage.buttonExtendedScalarValues[handle] = [1: 1, 17: -7]
-        storage.buttonVolumeType[handle] = 7
-        storage.buttonInputMasks[handle] = 0x10203040
-        storage.buttonOutputMasks[handle] = 0x50607080
-        XCTAssertTrue(try storage.declare("FreshSystemButtons", category: "gvar", type: "sbtn",
-            title03ButtonDefaults: true))
-        let systemButton = try XCTUnwrap(storage.buttons.first(where: { $0 != handle }))
-        storage.buttonUserIntegers[systemButton] = [1: 5]
-        storage.buttonUserStrings[systemButton] = [2: "system"]
-        storage.buttonVolumeType[systemButton] = 9
-        storage.recordTitle03SystemButtonClick(systemButton)
-        let layerPNG = try XCTUnwrap(Data(base64Encoded:
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg=="))
-        let layerLocation = ScriptLocation(sourceFile: "data7.pack/avg/system-icon.png",
-            sourceSHA256: layerPNG.sha256Hex, byteOffset: 0, byteLength: layerPNG.count,
-            rangeSHA256: layerPNG.sha256Hex, lineNumber: 1)
-        storage.buttonImages[systemButton] = [1: layerLocation]
-        storage.buttonImageNames[systemButton] = [1: "system-icon.png"]
-        storage.savedTextureData[layerLocation] = layerPNG
-
-        let rewrittenState = try variables.replacingExistingGlobalTextObjects(in: state, storage: storage,
-            catalog: catalog, imageTemplateState: donorState, imageTemplateVariables: donorVariables)
-        let rewritten = try SaveLegacyVariableArrays(state: rewrittenState, at: 0)
-        let record = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.descriptor.cp932Text(in: rewrittenState)) == "btn"
-        })
-        XCTAssertEqual(try record.name.cp932Text(in: rewrittenState), "freshbuttons")
-        XCTAssertEqual(try record.descriptor.cp932Text(in: rewrittenState), "btn")
-        guard case .objects(let objects) = record.values,
-              case .button(let payload, let tail)? = objects.first?.payload else {
-            return XCTFail("expected one V5 button payload")
-        }
-        XCTAssertEqual(try payload.strings.map { try $0.cp932Text(in: rewrittenState) }, ["", "", "", ""])
-        XCTAssertEqual(try tail.verifiedBytes(in: rewrittenState), Data(repeating: 0, count: 0x84))
-        XCTAssertEqual(try payload.scene.inlineInputs[0].cp932Text(in: rewrittenState), "avg/button.b")
-        XCTAssertEqual(try payload.scene.layerNameGroups[0][0].cp932Text(in: rewrittenState), "avg/click.wav@")
-        XCTAssertEqual(try payload.scene.layerNameGroups[0][1].cp932Text(in: rewrittenState), "")
-        let buttonFixed = try payload.scene.fixedRecord.verifiedBytes(in: rewrittenState)
-        XCTAssertEqual(Int32(littleEndian: buttonFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x006, as: Int32.self)
-        }), 0)
-        XCTAssertEqual(Int32(littleEndian: buttonFixed.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xee2, as: Int32.self)
-        }), 0)
-        XCTAssertEqual(try payload.scene.layerFlags.verifiedBytes(in: rewrittenState),
-                       Data(repeating: 1, count: 256))
-        let sceneStart = payload.scene.fixedRecord.decodedOffset
-        let savedScene = Data(rewrittenState[sceneStart..<payload.scene.nextDecodedOffset])
-        XCTAssertEqual(savedScene[0], 1)
-        XCTAssertEqual(savedScene[1], 0)
-        XCTAssertEqual(Int32(littleEndian: savedScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x97b, as: Int32.self)
-        }), 0x12345678)
-        XCTAssertEqual(Int32(littleEndian: savedScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x987, as: Int32.self)
-        }), -7)
-        XCTAssertEqual(Int32(littleEndian: savedScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa93, as: Int32.self)
-        }), 0x10203040)
-        XCTAssertEqual(Int32(littleEndian: savedScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0xa97, as: Int32.self)
-        }), 0x50607080)
-        XCTAssertEqual(Int32(littleEndian: savedScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x8b0, as: Int32.self)
-        }), 7)
-        XCTAssertEqual(Array(savedScene[0x98b..<0x98b + 0x40]),
-                       Array(Data("action".utf8)) + Array(repeating: UInt8(0), count: 0x40 - 6))
-        XCTAssertEqual(Array(savedScene[0xa4b..<0xa4b + 0x40]),
-                       Array(Data("button".utf8)) + Array(repeating: UInt8(0), count: 0x40 - 6))
-
-        let systemRecord = try XCTUnwrap(rewritten.globals.records.first {
-            (try? $0.descriptor.cp932Text(in: rewrittenState)) == "sbtn"
-        })
-        XCTAssertEqual(try systemRecord.name.cp932Text(in: rewrittenState), "freshsystembuttons")
-        guard case .objects(let systemObjects) = systemRecord.values,
-              case .button(let systemPayload, let systemTail)? = systemObjects.first?.payload else {
-            return XCTFail("expected one sbtn payload")
-        }
-        var expectedSystemTail = Data(repeating: 0, count: 0x84)
-        expectedSystemTail.replaceSubrange(2..<6, with: word(3))
-        XCTAssertEqual(try systemTail.verifiedBytes(in: rewrittenState), expectedSystemTail)
-        let systemStart = systemPayload.scene.fixedRecord.decodedOffset
-        let systemScene = Data(rewrittenState[systemStart..<systemPayload.scene.nextDecodedOffset])
-        XCTAssertEqual(systemPayload.scene.layerImages.count, 32)
-        XCTAssertEqual(try systemPayload.scene.layerImages[1].name.cp932Text(in: rewrittenState), "system-icon.jpg")
-        let layerJPEG = try systemPayload.scene.layerImages[1].payload.verifiedBytes(in: rewrittenState)
-        XCTAssertEqual(Array(layerJPEG.prefix(2)), [0xff, 0xd8])
-        XCTAssertEqual(systemScene[0], 1)
-        XCTAssertEqual(systemScene[1], 1)
-        XCTAssertEqual(Int32(littleEndian: systemScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x97f, as: Int32.self)
-        }), 5)
-        XCTAssertEqual(Int32(littleEndian: systemScene.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 0x8b0, as: Int32.self)
-        }), 9)
-        XCTAssertEqual(Array(systemScene[0xa0b..<0xa0b + 0x40]),
-                       Array(Data("system".utf8)) + Array(repeating: UInt8(0), count: 0x40 - 6))
-
-        let root = try SaveLegacyThread.Routine.encode(controlBlocks: [],
-            scope: Array(repeating: "", count: 16), rawState: 0,
-            integerFields: [0, 0, 0, 0], textFields: ["", "", ""], resultSnapshot: nil)
-        let thread = try SaveLegacyThread(state: SaveLegacyThread.encode(routineRecords: [root]))
-        var reopened = try rewritten.stageStorage(in: rewrittenState, routines: thread.routines,
-            frames: [ScriptFrame(returnIndex: nil)], resolveImage: { name in
-                XCTAssertEqual(name, "avg/button.b")
-                var image = ScriptStorage.ImageObject()
-                image.resource = buttonReference.wholeFileLocation(byteLength: buttonData.count)
-                image.resourceName = name
-                image.hasExtendedContainerMetadata = true
-                image.memberCount = 3
-                return image
-            }, resolveButtonSound: { name in
-                XCTAssertEqual(name, "avg/click.wav")
-                return (soundReference.wholeFileLocation(byteLength: soundData.count), name)
-            })
-        guard case .object(let reopenedButton)? = reopened.global[Data("freshbuttons".utf8)]?.first else {
-            return XCTFail("expected restored V5 button handle")
-        }
-        XCTAssertFalse(reopened.enabledButtons.contains(reopenedButton))
-        XCTAssertEqual(reopened.buttonDrawGates[reopenedButton], true)
-        XCTAssertEqual(reopened.buttonUserIntegers[reopenedButton]?[3], -7)
-        XCTAssertEqual(reopened.buttonUserStrings[reopenedButton]?[3], "button")
-        XCTAssertEqual(reopened.buttonSoundNames[reopenedButton]?[0], "avg/click.wav@")
-        XCTAssertEqual(reopened.buttonExtendedScalarValues[reopenedButton], [1: 1, 17: -7])
-        XCTAssertEqual(savedScene.subdata(in: 0xea6..<0xeaa), word(1))
-        XCTAssertEqual(savedScene.subdata(in: 0xf0e..<0xf12), word(-7))
-        guard case .object(let reopenedSystemButton)? = reopened.global[Data("freshsystembuttons".utf8)]?.first else {
-            return XCTFail("expected restored V5 system button handle")
-        }
-        XCTAssertEqual(reopened.buttonLegacyClickCountdowns[reopenedSystemButton], 3)
-        reopened.advanceTitle03ButtonClickCountdowns()
-        XCTAssertEqual(reopened.buttonLegacyClickCountdowns[reopenedSystemButton], 2)
-
-        var clickedStorage = storage
-        clickedStorage.markTitle03ButtonTailUnknown(systemButton)
-        XCTAssertThrowsError(try variables.replacingExistingGlobalTextObjects(in: state,
-            storage: clickedStorage, catalog: catalog,
-            imageTemplateState: donorState, imageTemplateVariables: donorVariables))
-    }
-
-    func testRestoredButtonSoundNameResolvesThroughUniqueSuppliedResourceIdentity() throws {
-        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-            .appendingPathComponent("private", isDirectory: true)
-            .appendingPathComponent("title-03", isDirectory: true)
-            .appendingPathComponent("research", isDirectory: true)
-            .appendingPathComponent("button-sound-context-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let moduleData = try encodeScriptCP932("@@Start\n\\ret\n")
-        let soundData = Data("RIFF\0\0\0\0WAVE".utf8)
-        let dataPack = directory.appendingPathComponent("data7.pack", isDirectory: true)
-        let modulePath = dataPack.appendingPathComponent("avg", isDirectory: true)
-            .appendingPathComponent("window", isDirectory: true)
-            .appendingPathComponent("layout_window.s")
-        let soundPath = dataPack.appendingPathComponent("misc", isDirectory: true)
-            .appendingPathComponent("sys_onclick.wav")
-        try FileManager.default.createDirectory(at: modulePath.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: soundPath.deletingLastPathComponent(),
-                                                withIntermediateDirectories: true)
-        try moduleData.write(to: modulePath)
-        try soundData.write(to: soundPath)
-
-        let module = ScriptModuleReference(logicalPath: "avg/window/layout_window.s",
-            sourceFile: "data7.pack/avg/window/layout_window.s", sourceSHA256: moduleData.sha256Hex)
-        let sound = ScriptModuleReference(logicalPath: "Misc/Sys_OnClick.wav",
-            sourceFile: "data7.pack/misc/sys_onclick.wav", sourceSHA256: soundData.sha256Hex)
-        let catalog = try ScriptModuleCatalog(entries: [module], indexedResourceNames: [sound.logicalPath])
-        var repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog,
-            supplyResource: { logical in
-                guard try ScriptModuleCatalog.key(logical) == ScriptModuleCatalog.key(sound.logicalPath) else {
-                    throw ResourceError.rejected("unexpected_button_sound_resource")
-                }
-                return sound
-            })
-        _ = try repository.load(module.logicalPath)
-        let (supplied, bytes) = try repository.readResource(sound.logicalPath)
-        XCTAssertEqual(supplied, sound)
-        XCTAssertEqual(bytes, soundData)
-
-        var storage = ScriptStorage()
-        let handle: UInt64 = 0x1234
-        storage.buttonSounds[handle] = [0: supplied.wholeFileLocation(byteLength: bytes.count)]
-        storage.buttonSoundNames[handle] = [0: "..\\..\\Misc\\Sys_OnClick.wav"]
-        let names = try storage.title03ButtonSoundNamesCandidate(handle: handle,
-            catalog: repository.catalog, repository: repository)
-        XCTAssertEqual(names[0], "Misc/Sys_OnClick.wav@")
-    }
-
-    func testLegacyRootRestoresSystemObjectScopeIdentity() throws {
-        func word(_ value: Int32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
-        func ansi(_ text: String) throws -> Data {
-            let bytes = try encodeScriptCP932(text)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func object() throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            fixed[9] = 1
-            return try fixed + ansi("SystemAlias") + ansi("obj") + word(1) + word(1) + word(1) +
-                word(1) + word(1) + ansi("0_sys,0") + ansi("")
-        }
-        func ownedSystemObject() throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            return try fixed + ansi("SavedSystem") + ansi("sys") + word(1) + word(1) + word(1) +
-                word(1) + word(1) + ansi("0_sys,0")
-        }
-        let empty = try ansi("")
-        var state = word(1) + word(0) + Data("ScrRout\0".utf8) + word(1)
-        state += try ansi("0_sys,0") + Data(repeating: 0, count: 30)
-        state += Data([3]) + word(23) + word(23) + empty + word(0) + empty + empty
-        state += word(Int32(bitPattern: 0xe8f68a15)) + word(0) + Data([0])
-        let variablesOffset = state.count
-        state += Data("CalVal\0\0".utf8) + word(1) + word(0) + word(2) + (try ownedSystemObject()) + (try object())
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(0)
-        let thread = try SaveLegacyThread(state: state)
-        let variables = try SaveLegacyVariableArrays(state: state, at: variablesOffset)
-        let storage = try variables.stageRootStorage(in: state, routine: try XCTUnwrap(thread.routines.first))
-        XCTAssertEqual(storage.frames[0].tableScope, [ScriptStorage.systemHandle])
-        XCTAssertEqual(try storage.readIndexed("SystemAlias", 0), .object(ScriptStorage.systemHandle))
-        XCTAssertEqual(try storage.read("SavedSystem"), .object(ScriptStorage.systemHandle))
-        XCTAssertEqual(try variables.replacingExistingGlobalTextObjects(in: state, storage: storage), state)
-    }
-
-    func testLegacyThreadReadsControlBlocksBeforeRoutineHeader() throws {
-        func integer(_ value: UInt32) -> Data {
-            withUnsafeBytes(of: value.littleEndian) { Data($0) }
-        }
-        func routine(hasExtraFields: Bool) -> Data {
-            var result = Data("ScrRout\0".utf8) + integer(1)
-            result.append(Data(repeating: 0, count: 15 * 2))
-            result.append(contentsOf: [2, 0, 0x8f, 0xcd])
-            result.append(Data(repeating: 0, count: 9 + 2 + 4 + 4))
-            result.append(integer(0xe8f68a15))
-            result.append(integer(0))
-            result.append(hasExtraFields ? 1 : 0)
-            if hasExtraFields {
-                result.append(Data(repeating: 0, count: 16 * 4 + 33 * 2 + 4 * 4 + 4 * 2 + 6 * 4 + 4 * 2))
-            }
-            return result
-        }
-        var data = integer(1) + integer(1)
-        data.append(contentsOf: [1, 0, 65, 3, 0, 0])
-        data.append(integer(17) + integer(UInt32.max))
-        data.append(Data(repeating: 0, count: 16))
-        data.append(routine(hasExtraFields: true))
-        let thread = try SaveLegacyThread(state: data + Data([0xff]))
-        XCTAssertEqual(thread.rootRoutines, 1)
-        XCTAssertEqual(thread.totalRoutines, 1)
-        XCTAssertEqual(thread.controlBlockCount, 1)
-        let block = try XCTUnwrap(thread.routines.first?.controlBlocks.first)
-        XCTAssertEqual(block.rawState, 3)
-        XCTAssertEqual(block.runtimeState, 6)
-        let encoded = try SaveLegacyThread.ControlBlock.encode(firstText: "A", runtimeState: 6,
-            secondText: "", firstValue: 17, secondValue: -1, strings: Array(repeating: "", count: 8))
-        XCTAssertEqual(encoded, data[8..<thread.routines[0].headerOffset])
-        let parsedRoutine = thread.routines[0]
-        let snapshot = try XCTUnwrap(parsedRoutine.resultSnapshot)
-        let encodedRoutine = try SaveLegacyThread.Routine.encode(controlBlocks: [encoded],
-            scope: parsedRoutine.scope.map { try $0.cp932Text(in: data) }, rawState: parsedRoutine.rawState,
-            integerFields: parsedRoutine.integerFields, textFields: parsedRoutine.textFields.map { try $0.cp932Text(in: data) },
-            resultSnapshot: Data(data[snapshot.offset...]))
-        XCTAssertEqual(integer(1) + encodedRoutine, data)
-        let rootRecord = integer(0) + routine(hasExtraFields: false)
-        let twoRoutines = try SaveLegacyThread.encode(routineRecords: [rootRecord, encodedRoutine])
-        let roundTrip = try SaveLegacyThread(state: twoRoutines + Data([0xff]))
-        XCTAssertEqual(roundTrip.routines.map { $0.controlBlocks.count }, [0, 1])
-        XCTAssertEqual(roundTrip.nextDecodedOffset, twoRoutines.count)
-        XCTAssertThrowsError(try SaveLegacyThread.encode(routineRecords: [rootRecord + Data([0xff])]))
-        XCTAssertThrowsError(try SaveLegacyThread.encode(routineRecords: [
-            Data(rootRecord.dropLast()), Data(rootRecord.suffix(1)) + encodedRoutine]))
-
-        let consumed = try encodeScriptCP932("\u{7ae0}\u{524d}")
-        let returnBlock = try SaveLegacyThread.ControlBlock.encodeReturn(scriptPath: "story.s", label: "Main",
-            relativeLine: 35, consumedLineBytes: consumed)
-        let savedCall = integer(1) + integer(1) + returnBlock + routine(hasExtraFields: false)
-        let call = try XCTUnwrap(SaveLegacyThread(state: savedCall).routines.first?.controlBlocks.first)
-        XCTAssertEqual(call.rawState, 11)
-        XCTAssertEqual(call.firstValue, 35)
-        XCTAssertEqual(call.secondValue, 4)
-        XCTAssertEqual(try call.firstText.cp932Text(in: savedCall), "story.s")
-        XCTAssertEqual(try call.secondText.cp932Text(in: savedCall), "Main")
-        XCTAssertTrue(call.strings.allSatisfy { $0.length == 0 })
-        let storedStates: [UInt8] = [0, 11, 2, 5, 9, 1, 3, 4, 6, 7, 8, 10]
-        for (value, stored) in storedStates.enumerated() {
-            let record = try SaveLegacyThread.ControlBlock.encode(firstText: "章", runtimeState: UInt8(value),
-                secondText: "前", firstValue: -1, secondValue: 17, strings: Array(repeating: "語", count: 8))
-            let packet = integer(1) + integer(1) + record + routine(hasExtraFields: false)
-            let parsed = try SaveLegacyThread(state: packet)
-            let item = try XCTUnwrap(parsed.routines.first?.controlBlocks.first)
-            XCTAssertEqual(item.rawState, stored)
-            XCTAssertEqual(item.runtimeState, UInt8(value))
-            XCTAssertEqual(try item.strings.last?.cp932Text(in: packet), "語")
-            XCTAssertEqual(parsed.nextDecodedOffset, packet.count)
-        }
-        XCTAssertEqual(block.firstValue, 17)
-        XCTAssertEqual(block.secondValue, -1)
-        XCTAssertEqual(try block.firstText.cp932Text(in: data), "A")
-        XCTAssertEqual(thread.nextDecodedOffset, data.count)
-        XCTAssertThrowsError(try SaveLegacyThread(state: Data(data.dropLast())))
-    }
-
-    func testLegacyScopeResolvesCaseFoldedBuiltinSystemIdentity() throws {
-        func word(_ value: Int32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
-        func ansi(_ text: String) throws -> Data {
-            let bytes = try encodeScriptCP932(text)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func alias(_ variable: String, target: String) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            fixed[9] = 1
-            return try fixed + ansi(variable) + ansi("obj") + word(1) + word(1) + word(1) +
-                word(1) + word(1) + ansi(target) + ansi("")
-        }
-        var state = word(1) + word(0) + Data("ScrRout\0".utf8) + word(1)
-        state += try ansi("0_sys,0") + Data(repeating: 0, count: 30)
-        let empty = try ansi("")
-        state += Data([3]) + word(23) + word(23) + empty + word(0) + empty + empty
-        state += word(Int32(bitPattern: 0xe8f68a15)) + word(0) + Data([0])
-        let variablesOffset = state.count
-        state += Data("CalVal\0\0".utf8) + word(1) + word(0) + word(1) + (try alias("SysAlias", target: "0_SYS,0"))
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(0)
-        let thread = try SaveLegacyThread(state: state)
-        let variables = try SaveLegacyVariableArrays(state: state, at: variablesOffset)
-        let storage = try variables.stageRootStorage(in: state, routine: try XCTUnwrap(thread.routines.first))
-        XCTAssertEqual(storage.frames[0].tableScope, [ScriptStorage.systemHandle])
-        XCTAssertEqual(try storage.readIndexed("SysAlias", 0), .object(ScriptStorage.systemHandle))
-    }
-
-    func testLegacySavedObjectIdentityCollisionWithBuiltinSystemIsRejected() throws {
-        func word(_ value: Int32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
-        func ansi(_ text: String) throws -> Data {
-            let bytes = try encodeScriptCP932(text)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        func record(_ name: String, type: String, flag: UInt8, payload: Data) throws -> Data {
-            var fixed = Data(repeating: 0, count: 14)
-            fixed[8] = 2
-            fixed[9] = flag
-            return try fixed + ansi(name) + ansi(type) + word(1) + word(1) + word(1) + word(1) + word(1) + payload
-        }
-
-        let empty = try ansi("")
-        var state = word(1) + word(0) + Data("ScrRout\0".utf8) + word(1)
-        state += empty + Data(repeating: 0, count: 30)
-        state += Data([3]) + word(23) + word(23) + empty + word(0) + empty + empty
-        state += word(Int32(bitPattern: 0xe8f68a15)) + word(0) + Data([0])
-        let variablesOffset = state.count
-        state += Data("CalVal\0\0".utf8) + word(1) + word(0) + word(2)
-        // A normal list object is given the built-in system registry name.
-        state += try record("Collision", type: "list", flag: 0, payload: ansi("0_SYS,0") + word(0))
-        state += try record("SystemAlias", type: "obj", flag: 1, payload: ansi("0_sys,0") + empty)
-        state += Data("ValIdx\0\0".utf8) + word(0) + word(0)
-
-        let thread = try SaveLegacyThread(state: state)
-        let variables = try SaveLegacyVariableArrays(state: state, at: variablesOffset)
-        XCTAssertThrowsError(try variables.stageRootStorage(in: state, routine: XCTUnwrap(thread.routines.first))) { error in
-            XCTAssertEqual(String(describing: error), "legacy_saved_object_identity_collision")
-        }
-    }
-
-    func testLegacyScopeFieldsPreserveOrderAndBuiltinSystemIdentity() throws {
-        var frame = ScriptFrame(returnIndex: nil)
-        frame.tableScope = [23, 17, 23]
-        let names: [UInt64: String] = [17: "0_画像,0", 23: "0_画像,1"]
-        let fields = try frame.legacyScopeFields(instanceNames: names)
-        XCTAssertEqual(fields, ["0_画像,1", "0_画像,0", "0_画像,1"] + Array(repeating: "", count: 13))
-        XCTAssertThrowsError(try frame.legacyScopeFields(instanceNames: [17: "0_画像,0"]))
-        frame.tableScope = [ScriptStorage.systemHandle, 17]
-        XCTAssertEqual(try frame.legacyScopeFields(instanceNames: names),
-                       ["0_sys,0", "0_画像,0"] + Array(repeating: "", count: 14))
-        XCTAssertThrowsError(try frame.legacyScopeFields(instanceNames: [17: "0_SYS,0"]))
-        frame.tableScope = Array(repeating: 17, count: 17)
-        XCTAssertThrowsError(try frame.legacyScopeFields(instanceNames: names))
-    }
-
-    func testLegacyStatePrefixRebuildsPathsAndChronologicalDialogueLog() throws {
-        func word(_ value: Int32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
-        let readerBytes = try SaveLegacyReader.encodeRecord(scriptPath: "story.s", label: "Main",
-            relativeLine: 1, lineBuffer: Data(), bytePosition: 0, opaqueFields: Data(repeating: 0, count: 257),
-            replacements: [])
-        func ansi(_ value: String) throws -> Data {
-            let bytes = try encodeScriptCP932(value)
-            return withUnsafeBytes(of: UInt16(bytes.count).littleEndian) { Data($0) } + bytes
-        }
-        var state = readerBytes + word(1) + (try ansi("old/path")) + Data([0])
-        state += word(1) + word(1)
-        for slot in 0..<256 {
-            let strings = slot == 0 ? ["旧話者", "旧本文", "old.ogg"] : ["", "", ""]
-            for string in strings { state += try ansi(string) }
-            if slot == 0 {
-                state += word(1) + word(2) + word(3) + word(4)
-            } else {
-                state += Data(repeating: 0, count: 16)
-            }
-        }
-        state += Data([0xa1, 0xb2, 0xc3])
-        let reader = try SaveLegacyReader(state: state, decodedOffset: 0)
-        let prefix = try SaveLegacyStatePrefix(state: state, after: reader)
-        let entries = [
-            SaveStatePrefix.DialogueLogEntry(speaker: "甲", text: "先", voice: "a.ogg", extra: "", integerFields: [5, 6, 7, 8]),
-            SaveStatePrefix.DialogueLogEntry(speaker: "乙", text: "後", voice: "b.ogg", extra: "", integerFields: [-1, 0, 1, 2])
-        ]
-        let updated = try prefix.replacingPathsAndDialogueLog(in: state,
-            paths: ["images", "scenario"], rawPathFlag: 1, entries: entries)
-        let updatedReader = try SaveLegacyReader(state: updated, decodedOffset: 0)
-        let restored = try SaveLegacyStatePrefix(state: updated, after: updatedReader)
-        XCTAssertEqual(try restored.decodedPathReferences(in: updated), ["images", "scenario"])
-        XCTAssertEqual(restored.rawPathFlag, 1)
-        let restoredLog = try restored.decodedDialogueLog(in: updated)
-        let expectedLog = Array(entries.reversed())
-        XCTAssertEqual(restoredLog.map { [$0.speaker, $0.text, $0.voice, $0.extra] },
-                       expectedLog.map { [$0.speaker, $0.text, $0.voice, ""] })
-        XCTAssertEqual(restoredLog.map(\.integerFields), expectedLog.map(\.integerFields))
-        XCTAssertEqual(Data(updated.suffix(3)), Data([0xa1, 0xb2, 0xc3]))
-        XCTAssertThrowsError(try prefix.replacingPathsAndDialogueLog(in: state, paths: [], rawPathFlag: 2, entries: []))
-        XCTAssertThrowsError(try prefix.replacingPathsAndDialogueLog(in: state, paths: [], rawPathFlag: 0,
-            entries: [.init(speaker: "", text: "", voice: "", extra: "未対応", integerFields: [0, 0, 0, 0])]))
-    }
-
-    func testLegacyIncludedCallReturnKeepsOwningModulePath() throws {
-        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/owned-save-tests/" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let root = Data("@@Root\r\n@@@child.s\r\n".utf8)
-        let child = try encodeScriptCP932("@@Local\r\n\t\t\\sub,@@日本\r\n@@日本\r\n\\sub,@@Wait\r\n\\ret\r\n@@Wait\r\n\\wait,50\r\n\\ret\r\n")
-        try root.write(to: directory.appendingPathComponent("root.s"))
-        try child.write(to: directory.appendingPathComponent("child.s"))
-        let catalog = try ScriptModuleCatalog(entries: [
-            .init(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: root.sha256Hex),
-            .init(logicalPath: "child.s", sourceFile: "child.s", sourceSHA256: child.sha256Hex)])
-        var repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
-        let program = try repository.load("root.s")
-        let index = try XCTUnwrap(program.document.records.firstIndex { $0.command == "sub" })
-        let encoded = try program.encodeLegacyCallReturn(at: index, catalog: catalog)
-        let expected = try SaveLegacyThread.ControlBlock.encodeReturn(scriptPath: "root.s", label: "Local",
-            relativeLine: 1, consumedLineBytes: encodeScriptCP932("\\sub,@@日本"))
-        XCTAssertEqual(encoded, expected)
-        var machine = try ScriptMachine(program: program, allowExperimental: true,
-                                        entryLabel: "@@Local", repository: repository)
-        try machine.run()
-        XCTAssertEqual(machine.phase, .waiting)
-        let inner = try SaveLegacyThread.ControlBlock.encodeReturn(scriptPath: "root.s", label: "日本",
-            relativeLine: 1, consumedLineBytes: Data("\\sub,@@Wait".utf8))
-        XCTAssertEqual(try machine.encodeLegacyCallReturns(), [expected, inner])
-    }
-
-    func testLegacyCallReturnMapsSiblingIncludeBeforeBlankLinePrefix() throws {
-        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/owned-save-tests/" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let root = Data("@@Root\r\n@@@plain.s\r\n\r\n\\ret\r\n@@Resume\r\n\\wait,50\r\n\\ret\r\n".utf8)
-        let included = Data("\\cal,Value=1\r\n\\cal,Value=2\r\n".utf8)
-        try root.write(to: directory.appendingPathComponent("root.s"))
-        try included.write(to: directory.appendingPathComponent("plain.s"))
-        let catalog = try ScriptModuleCatalog(entries: [
-            .init(logicalPath: "root.s", sourceFile: "root.s", sourceSHA256: root.sha256Hex),
-            .init(logicalPath: "plain.s", sourceFile: "plain.s", sourceSHA256: included.sha256Hex)
-        ])
-        var repository = try ScriptRepository(directory: SafeDirectory(directory), catalog: catalog)
-        let program = try repository.load("root.s")
-        let anchor = try program.label("@@Root")
-        let blankLine = try XCTUnwrap(program.document.records.indices.first {
-            let record = program.document.records[$0]
-            return record.location.sourceFile == "root.s" && record.kind == .empty
-        })
-        XCTAssertEqual(program.labelProgressAnchors[blankLine], anchor)
-        XCTAssertFalse(program.labelHistorySimpleSpans[blankLine])
-        XCTAssertEqual(program.candidateLabelRelativeLine(anchor: anchor, position: blankLine), 3)
-
-        let encoded = try program.encodeLegacyCallReturn(at: blankLine, catalog: catalog,
-                                                        blankLineTarget: "@@Resume")
-        let expected = try SaveLegacyThread.ControlBlock.encodeReturn(scriptPath: "root.s", label: "Root",
-            relativeLine: 3, consumedLineBytes: encodeScriptCP932("\\subp,@@Resume"))
-        XCTAssertEqual(encoded, expected)
-    }
-
-    func testLegacyReturnCursorUsesCookedCP932Bytes() throws {
-        let data = try encodeScriptCP932("/*start\r\nend*/\t\t\\sub,章//ignored\r\n")
-        let source = try ScriptSource(data: data, relativePath: "script.s")
-        let end = try XCTUnwrap(data.range(of: Data("//".utf8))).lowerBound
-        let cursor = source.location(end..<end, line: 2)
-        let prefix = try SaveLegacyReader.consumedLineBytes(at: cursor, in: source)
-        XCTAssertEqual(prefix, try encodeScriptCP932("\\sub,章"))
-        XCTAssertThrowsError(try SaveLegacyReader.consumedLineBytes(
-            at: source.location((end - 1)..<(end - 1), line: 2), in: source))
-    }
-
-    func testLegacyReaderMapsCP932BytePositionsAgainstTheSavedLine() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/owned-save-tests/" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let line = try encodeScriptCP932("章前")
-        let script = Data("@@Start\r\n".utf8) + line + Data("\r\n".utf8)
-        try script.write(to: root.appendingPathComponent("story.s"))
-        let reference = ScriptModuleReference(logicalPath: "story.s", sourceFile: "story.s", sourceSHA256: script.sha256Hex)
-        var repository = try ScriptRepository(directory: SafeDirectory(root), catalog: ScriptModuleCatalog(entries: [reference]))
-
-        var state = Data(repeating: 0, count: 521)
-        state[0] = 7
-        state.replaceSubrange(1..<8, with: "story.s".utf8)
-        state[128] = 5
-        state.replaceSubrange(129..<134, with: "Start".utf8)
-        state[256] = 1
-        state[260] = 2
-        state.append(contentsOf: [UInt8(line.count), 0])
-        state.append(line)
-        state.append(Data(repeating: 0, count: 4))
-        let opaque = Data(repeating: 0, count: 257)
-        let encoded = try SaveLegacyReader.encodeRecord(scriptPath: "story.s", label: "Start",
-            relativeLine: 1, lineBuffer: line, bytePosition: 2, opaqueFields: opaque, replacements: [])
-        XCTAssertEqual(encoded, state)
-        XCTAssertThrowsError(try SaveLegacyReader.encodeRecord(scriptPath: "story.s", label: "Start",
-            relativeLine: 1, lineBuffer: line, bytePosition: 1, opaqueFields: opaque, replacements: []))
-        let withRule = try SaveLegacyReader.encodeRecord(scriptPath: "story.s", label: "Start",
-            relativeLine: 1, lineBuffer: line, bytePosition: 2, opaqueFields: opaque,
-            replacements: [("章", "前", -3)])
-        let ruleReader = try SaveLegacyReader(state: withRule, decodedOffset: 0)
-        let rule = try XCTUnwrap(ruleReader.replacements.first)
-        XCTAssertEqual(try rule.firstText.cp932Text(in: withRule), "章")
-        XCTAssertEqual(try rule.secondText.cp932Text(in: withRule), "前")
-        XCTAssertEqual(rule.rawField, -3)
-        let readerConfiguration = try SaveLegacyReader.encodeRuntimeConfiguration(
-            textPrefix: "前", emptyLinePrefix: "\\subp,@@!Blank", replacementsEnabled: true)
-        let configured = try SaveLegacyReader.encodeRecord(scriptPath: "story.s", label: "Start",
-            relativeLine: 1, lineBuffer: line, bytePosition: 2, opaqueFields: readerConfiguration,
-            replacements: [("^sample", "章", 0)])
-        let configuredReader = try SaveLegacyReader(state: configured, decodedOffset: 0)
-        var storage = ScriptStorage()
-        try configuredReader.restoreRuntimeConfiguration(in: configured, storage: &storage)
-        XCTAssertEqual(storage.exceptTextPrefix, "前")
-        XCTAssertEqual(storage.noWordLineText, "\\subp,@@!Blank")
-        XCTAssertEqual(storage.replacementRules[Data("^sample".utf8)]?.value, "章")
-        let reader = try SaveLegacyReader(state: state, decodedOffset: 0)
-        XCTAssertEqual(reader.nextDecodedOffset, state.count)
-        let resolved = try reader.resolveSourcePosition(in: state, repository: &repository)
-        XCTAssertEqual(resolved.position.byteOffset, Data("@@Start\r\n".utf8).count + 2)
-        XCTAssertEqual(resolved.position.lineNumber, 2)
-
-        state[260] = 1
-        let middleOfCharacter = try SaveLegacyReader(state: state, decodedOffset: 0)
-        XCTAssertThrowsError(try middleOfCharacter.resolveSourcePosition(in: state, repository: &repository))
-        state[260] = 2
-        state[523] = 0x41
-        let alteredBuffer = try SaveLegacyReader(state: state, decodedOffset: 0)
-        XCTAssertThrowsError(try alteredBuffer.resolveSourcePosition(in: state, repository: &repository))
     }
 
     func testLiveSavePairAbortPreservesExternalFilesAndAllowsNextSave() throws {
@@ -4495,6 +2015,22 @@ final class SaveEnvelopeTests: XCTestCase {
             .streamChannel?.rawVolumeControlArgumentAt08, 0)
         let typedPrefix = try SaveStatePrefix(state: typedBank, after: reader)
         XCTAssertEqual(typedPrefix.ssndReferences[0].streamChannel?.rawVolumeType, 7)
+        var preciseAudio = liveAudio
+        preciseAudio.soundChannels[liveChannel]?.playbackStartStep = 7
+        let preciseSource = sound.wholeFileLocation(byteLength: 1)
+        let preciseSample = try XCTUnwrap(ScriptMachine.SavedStreamSeekSample(source: preciseSource,
+            playbackStep: 7, observedSeconds: 0.8538,
+            extent: .init(frames: 37_657, sampleRate: 44_100)))
+        let preciseBank = try prefix.replacingLiveStreams(in: streamState, storage: preciseAudio, catalog: catalog,
+            positions: [0: 854], streamSeeks: [0: preciseSample], channelCount: 32)
+        XCTAssertEqual(try SaveStatePrefix(state: preciseBank, after: reader).ssndReferences[0]
+            .streamChannel?.rawSeekBits, preciseSample.seconds.bitPattern)
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: preciseAudio, catalog: catalog,
+            positions: [0: 855], streamSeeks: [0: preciseSample], channelCount: 32))
+        var staleAudio = preciseAudio
+        staleAudio.soundChannels[liveChannel]?.playbackStartStep = 8
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: staleAudio, catalog: catalog,
+            positions: [0: 854], streamSeeks: [0: preciseSample], channelCount: 32))
         var idleAudio = liveAudio
         idleAudio.soundChannels[liveChannel]?.playing = false
         idleAudio.soundChannels[liveChannel]?.volume = 128
@@ -4509,6 +2045,27 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(savedIdle.rawMode, 1)
         XCTAssertEqual(savedIdle.resumeVolume, 128)
         XCTAssertEqual(savedIdle.resumePan, -32)
+        var finishedPan = idleAudio
+        finishedPan.soundChannels[liveChannel]?.playbackStartStep = 42
+        finishedPan.soundChannels[liveChannel]?.naturalCompletionStep = 42
+        finishedPan.soundChannels[liveChannel]?.loopRequest = 0
+        finishedPan.requestStreamPan(liveChannel, position: -32, duration: 1200, delay: 0)
+        let finishedBank = try prefix.replacingLiveStreams(in: streamState, storage: finishedPan,
+            catalog: catalog, positions: [:], channelCount: 32)
+        let stationary = try XCTUnwrap(SaveStatePrefix(state: finishedBank, after: reader)
+            .ssndReferences[0].streamChannel)
+        XCTAssertEqual(stationary.rawMode, 1)
+        XCTAssertEqual(stationary.resumePan, -32)
+        XCTAssertEqual(stationary.rawPanControlArgumentAt21, 1200)
+        XCTAssertNil(stationary.savedPanDelay)
+        XCTAssertNil(stationary.resumeRepeatCount)
+        var movingPan = finishedPan
+        movingPan.requestStreamPan(liveChannel, position: 32, duration: 1200, delay: 0)
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: movingPan,
+            catalog: catalog, positions: [:], channelCount: 32))
+        finishedPan.soundChannels[liveChannel]?.naturalCompletionStep = 41
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: finishedPan,
+            catalog: catalog, positions: [:], channelCount: 32))
         var stoppedAudio = liveAudio
         stoppedAudio.soundChannels[liveChannel]?.playing = false
         stoppedAudio.soundChannels[liveChannel]?.stoppedStreamVolumeBaseline = 192
@@ -4558,6 +2115,31 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(startVolume.delay, 500)
         XCTAssertEqual(startPan.target, 32)
         XCTAssertEqual(startPan.delay, 500)
+
+        // A timed setter issued before play starts from the preceding
+        // stationary values, and the host still receives both ramps.
+        let rampSource = Data(("""
+        \\scp,snd[0]
+        \\v,0,0
+        \\pan,-48,0
+        \\v,192,1000
+        \\pan,-32,1000
+        \\p2,0
+        """ + "\n").utf8)
+        let rampProgram = try ScriptProgram(ScriptDocument(data: rampSource, relativePath: "preplay-ramp.s"))
+        var rampStorage = liveAudio
+        rampStorage.soundChannels[liveChannel]?.playing = false
+        rampStorage.soundChannels[liveChannel]?.playbackStartStep = nil
+        var rampMachine = try XCTUnwrap(ScriptMachine.makeSavedExecutionMachine(program: rampProgram,
+            index: XCTUnwrap(rampProgram.document.records.firstIndex { $0.kind == .command }), storage: rampStorage,
+            repository: nil, wait: nil, maximumSteps: 100, retainFullTrace: false, imageLoader: nil,
+            imageMemberLookup: nil, imageExtendedValues: nil, imageMotionNames: nil))
+        try rampMachine.run()
+        XCTAssertEqual(rampMachine.phase, .waitingForMedia)
+        XCTAssertEqual(rampMachine.soundPlaybackInitialVolume, 0)
+        XCTAssertEqual(rampMachine.immediateSoundPans[liveChannel], -48)
+        XCTAssertEqual(rampMachine.takeSoundVolumeChanges()[liveChannel]?.duration, 1000)
+        XCTAssertEqual(rampMachine.takeSoundPanChanges()[liveChannel]?.duration, 1000)
         stoppedAudio.soundChannels[liveChannel]?.savedPanBaseline = nil
         XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: stoppedAudio,
             catalog: catalog, positions: [:], channelCount: 32)) { error in
@@ -4648,6 +2230,47 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertEqual(activeVolume.resumeVolume, 192)
         XCTAssertEqual(activeVolume.rawVolumeControlArgumentAt08, 500)
         XCTAssertEqual(activeVolume.rawPlayerStateWords510To524[2], 0)
+        // Above-unity zero-delay ramps require the exact observed control.
+        var nativeFade = dispatchedFade
+        nativeFade.soundChannels[liveChannel]?.volume = 307
+        nativeFade.soundChannels[liveChannel]?.volumeDuration = 2_000
+        nativeFade.soundChannels[liveChannel]?.volumeLastDuration = 2_000
+        let nativeChange = ScriptMachine.SoundControlChange(target: 307, duration: 2_000, delay: 0, token: volumeToken)
+        let nativeSample = try XCTUnwrap(ScriptMachine.SavedDelayedVolumeSample(playbackStep: 42,
+            change: nativeChange, elapsedMilliseconds: 1_000, initialGain: 0, currentGain: Float(307) / 512))
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: nativeFade,
+            catalog: catalog, positions: [0: 1250], channelCount: 32))
+        nativeFade.soundChannels[liveChannel]?.volumeControlToken = UUID()
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: nativeFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: nativeSample], channelCount: 32))
+        nativeFade.soundChannels[liveChannel]?.volumeControlToken = volumeToken
+        nativeFade.soundChannels[liveChannel]?.volumeControlPlaybackStep = 41
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: nativeFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: nativeSample], channelCount: 32))
+        nativeFade.soundChannels[liveChannel]?.volumeControlPlaybackStep = 42
+        let nativeBank = try prefix.replacingLiveStreams(in: streamState, storage: nativeFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: nativeSample], channelCount: 32)
+        let nativeRecord = try XCTUnwrap(SaveStatePrefix(state: nativeBank, after: reader).ssndReferences[0].streamChannel)
+        XCTAssertEqual(nativeRecord.resumeVolume, 307)
+        XCTAssertEqual(nativeRecord.rawVolumeControlArgumentAt08, 2_000)
+        XCTAssertEqual(nativeRecord.rawPlayerStateWords510To524[2], 0)
+        // A measured 1 s rise to 150% writes its target and original control
+        // duration. The V11 reader applies its own 2 s restart on load.
+        var shortFade = nativeFade
+        shortFade.soundChannels[liveChannel]?.volume = 384
+        shortFade.soundChannels[liveChannel]?.volumeDuration = 1_000
+        shortFade.soundChannels[liveChannel]?.volumeLastDuration = 1_000
+        let shortChange = ScriptMachine.SoundControlChange(target: 384, duration: 1_000, delay: 0, token: volumeToken)
+        let shortSample = try XCTUnwrap(ScriptMachine.SavedDelayedVolumeSample(playbackStep: 42,
+            change: shortChange, elapsedMilliseconds: 250, initialGain: 0, currentGain: 0.375))
+        XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: shortFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: nativeSample], channelCount: 32))
+        let shortBank = try prefix.replacingLiveStreams(in: streamState, storage: shortFade,
+            catalog: catalog, positions: [0: 1250], streamVolumes: [0: shortSample], channelCount: 32)
+        let shortRecord = try XCTUnwrap(SaveStatePrefix(state: shortBank, after: reader).ssndReferences[0].streamChannel)
+        XCTAssertEqual(shortRecord.resumeVolume, 384)
+        XCTAssertEqual(shortRecord.rawVolumeControlArgumentAt08, 1_000)
+        XCTAssertNil(try shortRecord.savedVolumeDelay())
         dispatchedFade.soundChannels[liveChannel]?.volumeControlPlaybackStep = 41
         XCTAssertThrowsError(try prefix.replacingLiveStreams(in: streamState, storage: dispatchedFade,
             catalog: catalog, positions: [0: 1250], channelCount: 32))
@@ -4759,6 +2382,18 @@ final class SaveEnvelopeTests: XCTestCase {
             catalog: catalog, positions: [0: 1250], channelCount: 32)
         XCTAssertEqual(try SaveStatePrefix(state: repeatedBank, after: reader).ssndReferences[0]
             .streamChannel?.rawPanControlArgumentAt21, 400)
+        var stationaryImmediatePan = ScriptStorage()
+        guard case .object(let stationaryChannel) = try stationaryImmediatePan.readIndexed("snd", 0) else {
+            return XCTFail("Expected stationary stream channel")
+        }
+        stationaryImmediatePan.soundChannels[stationaryChannel] = .init(playing: true, playbackStartStep: 42,
+            loopRequest: -1,
+            panRequest: (0, 0, 0), volume: 256, resource: sound.wholeFileLocation(byteLength: 1),
+            requestedSourceName: "a.ogg")
+        stationaryImmediatePan.requestStreamPan(stationaryChannel, position: 0, duration: 0, delay: 0)
+        XCTAssertEqual(stationaryImmediatePan.soundChannels[stationaryChannel]?.panControlIsInvariant, true)
+        stationaryImmediatePan.requestStreamPan(stationaryChannel, position: 32, duration: 0, delay: 0)
+        XCTAssertEqual(stationaryImmediatePan.soundChannels[stationaryChannel]?.panControlIsInvariant, false)
         var replacedPlayback = invariantPanAudio
         replacedPlayback.soundChannels[liveChannel]?.playbackStartStep = 43
         replacedPlayback.requestStreamPan(liveChannel, position: -48, duration: 400, delay: 0)
@@ -6158,6 +3793,18 @@ final class SaveEnvelopeTests: XCTestCase {
         liveMessage.asEnabled = true
         liveMessage.textBounds = [-8, 3, 392, 203]
         liveMessage.textMargins = [5, 7]
+        let handle: UInt64 = 1
+        var liveStorage = ScriptStorage()
+        liveStorage.messages[handle] = liveMessage
+        liveStorage.savedObjectBaseWords[handle] = 0
+        let objectRecordOffset = libraryOffset - 12
+        let messageWrite = Data(messageObject.prefix(objectRecordOffset)) + (try SaveVisualObjectEncoder
+            .encodeMessageObjectPayload(handle: handle, storage: liveStorage, repository: nil))
+        let messageWriteArrays = try SaveVariableArrays(state: messageWrite, decodedOffset: 0)
+        let messageWritePayload = try XCTUnwrap(messageWriteArrays.summary(in: messageWrite, at: 0).messagePayloads.first)
+        let messageWriteText = try messageWritePayload.primaryText(in: messageWrite)
+        XCTAssertEqual(messageWriteText.displayed, "你好[s,24,24]字")
+        XCTAssertEqual(messageWriteText.pending, pendingText)
         let layoutWritten = try SaveVariableArrays.replacingMessageLayoutCandidate(in: liveWritten,
             decodedOffset: 0, recordIndex: 0, elementIndex: 0, message: liveMessage)
         let layoutPayload = try XCTUnwrap(SaveVariableArrays(state: layoutWritten, decodedOffset: 0)
@@ -6849,6 +4496,156 @@ final class SaveEnvelopeTests: XCTestCase {
         XCTAssertTrue(continuation.steps.contains { $0.action == "local_jump" })
         XCTAssertEqual(continuation.steps.last { $0.command == "cal" }?.action, "calculate")
         XCTAssertEqual(continuation.stopReason, "waiting_for_input_or_timer")
-
     }
+
+    func testMessagePendingTextSaveRoundtrip() throws {
+        var storage = ScriptStorage()
+        XCTAssertTrue(try storage.declare("m", category: "gvar", type: "msg", count: 1))
+        guard case .object(let handle) = try storage.read("m") else {
+            return XCTFail("Expected declared message handle")
+        }
+        storage.messages[handle]?.textBounds = [0, 0, 400, 200]
+        storage.messages[handle]?.placement = [10, 20, 30]
+        storage.messages[handle]?.committedRawOutput = ""
+        storage.messages[handle]?.pendingRawOutput = "次の行"
+        storage.messages[handle]?.committedOutput = []
+        storage.messages[handle]?.pendingOutput = try ScriptStorage.MessageObject.parseOutput("次の行")
+        let key = Data("m".utf8)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0]) + Data(repeating: 0, count: 8)
+        let payload = try SaveVisualObjectEncoder.encodeMessageObjectPayload(handle: handle,
+            storage: storage, repository: nil)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: payload])
+        let decoded = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        var restored = ScriptStorage()
+        XCTAssertEqual(try restored.stageSavedGlobalMessageIdentities(decoded, state: encoded, resources: [:]), 1)
+        guard case .object(let restoredHandle) = try restored.read("m"),
+              let restoredMessage = restored.messages[restoredHandle] else {
+            return XCTFail("Expected restored message object")
+        }
+        XCTAssertEqual(restoredMessage.committedRawOutput, "")
+        XCTAssertEqual(restoredMessage.pendingRawOutput, "次の行")
+        XCTAssertTrue(restoredMessage.committedOutput.isEmpty)
+        XCTAssertEqual(restoredMessage.pendingOutput, storage.messages[handle]?.pendingOutput)
+
+        storage.messages[handle]?.committedRawOutput = "前半"
+        storage.messages[handle]?.committedOutput = try ScriptStorage.MessageObject.parseOutput("前半")
+        storage.messages[handle]?.pendingRawOutput = "後半"
+        storage.messages[handle]?.pendingOutput = try ScriptStorage.MessageObject.parseOutput("後半")
+        let splitPayload = try SaveVisualObjectEncoder.encodeMessageObjectPayload(handle: handle,
+            storage: storage, repository: nil)
+        let splitEncoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: splitPayload])
+        let splitDecoded = try SaveVariableArrays.readCalVal(state: splitEncoded, at: 0)
+        var splitRestored = ScriptStorage()
+        XCTAssertEqual(try splitRestored.stageSavedGlobalMessageIdentities(splitDecoded, state: splitEncoded, resources: [:]), 1)
+        guard case .object(let splitHandle) = try splitRestored.read("m"),
+              let splitMessage = splitRestored.messages[splitHandle] else {
+            return XCTFail("Expected split restored message object")
+        }
+        XCTAssertEqual(splitMessage.committedRawOutput, "前半")
+        XCTAssertEqual(splitMessage.pendingRawOutput, "後半")
+    }
+
+    func testTheoraObjectSaveRoundtrip() throws {
+        var storage = ScriptStorage()
+        XCTAssertTrue(try storage.declare("th", category: "gvar", type: "theora", count: 1))
+        guard case .object(let handle) = try storage.read("th") else {
+            return XCTFail("Expected declared theora handle")
+        }
+        let location = ScriptLocation(sourceFile: "mov/ndou15_2_01精液無し早め.ogv",
+            sourceSHA256: String(repeating: "a", count: 64), byteOffset: 0, byteLength: 512,
+            rangeSHA256: String(repeating: "a", count: 64), lineNumber: 1)
+        storage.movies[handle] = .init(initialized: true, durationTicks: 666, remainingTicks: 0,
+            volumeTarget: 2, volume: 192, textureFilter: 1, size: (1280, 720), naturalSize: (1280, 720),
+            resource: location, resourceName: "ndou15_2_01精液無し早め.ogv", placement: [12, 34, 15],
+            enabled: true, currentTimeTicks: 250, playing: true, loop: true, pendingLoop: true,
+            videoOnly: false, field125: true, inputMask: 0xfe, outputMask: 0xfd, blendMode: 0)
+
+        let key = Data("th".utf8)
+        let empty = Data("CalVal\0\0".utf8) + Data([1, 0, 0, 0]) + Data(repeating: 0, count: 8)
+        let payload = try SaveVisualObjectEncoder.encodeTheoraObjectPayload(handle: handle, storage: storage)
+        XCTAssertEqual(payload.count, 12 + 0x141)
+        let encoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: payload])
+        let decoded = try SaveVariableArrays.readCalVal(state: encoded, at: 0)
+        let summary = try decoded.summary(in: encoded, at: 0)
+        XCTAssertEqual(summary.theoraPayloads.count, 1)
+        let decodedOffset = try XCTUnwrap(summary.theoraPayloads.first?.decodedOffset)
+        var restored = ScriptStorage()
+        let staged = try restored.stageSavedGlobalTheoraObjects(decoded, state: encoded, resources: [
+            decodedOffset: .init(location: location, resourceName: "ndou15_2_01精液無し早め.ogv",
+                naturalSize: (1280, 720), durationTicks: 666)
+        ])
+        XCTAssertEqual(staged, 1)
+        guard case .object(let restoredHandle) = try restored.read("th"),
+              let restoredMovie = restored.movies[restoredHandle] else {
+            return XCTFail("Expected restored theora object")
+        }
+        XCTAssertEqual(restoredMovie.placement, [12, 34, 15])
+        XCTAssertEqual(restoredMovie.size?.0, 1280)
+        XCTAssertEqual(restoredMovie.size?.1, 720)
+        XCTAssertEqual(restoredMovie.currentTimeTicks, 250)
+        XCTAssertTrue(restoredMovie.playing)
+        XCTAssertTrue(restoredMovie.enabled)
+        XCTAssertTrue(restoredMovie.loop)
+        XCTAssertEqual(restoredMovie.remainingTicks, 0)
+        XCTAssertEqual(restoredMovie.volume, 192)
+        XCTAssertEqual(restoredMovie.volumeTarget, 2)
+        XCTAssertFalse(restoredMovie.videoOnly)
+        XCTAssertTrue(restoredMovie.field125)
+        XCTAssertEqual(restoredMovie.inputMask, 0xfe)
+        XCTAssertEqual(restoredMovie.outputMask, 0xfd)
+        XCTAssertEqual(restoredMovie.textureFilter, 1)
+        XCTAssertEqual(restoredMovie.resourceName, "ndou15_2_01精液無し早め.ogv")
+
+        storage.movies[handle]?.loop = false
+        storage.movies[handle]?.durationTicks = 4000
+        storage.movies[handle]?.remainingTicks = 3750
+        let nonLoopPayload = try SaveVisualObjectEncoder.encodeTheoraObjectPayload(handle: handle, storage: storage)
+        let nonLoopEncoded = try SaveVariableArrays.encodeCalValValues(template: empty, storage: storage,
+            newBindingKeys: [key], objectPayloads: [handle: nonLoopPayload])
+        let nonLoopDecoded = try SaveVariableArrays.readCalVal(state: nonLoopEncoded, at: 0)
+        let nonLoopOffset = try XCTUnwrap(try nonLoopDecoded.summary(in: nonLoopEncoded, at: 0).theoraPayloads.first?.decodedOffset)
+        var nonLoopRestored = ScriptStorage()
+        _ = try nonLoopRestored.stageSavedGlobalTheoraObjects(nonLoopDecoded, state: nonLoopEncoded, resources: [
+            nonLoopOffset: .init(location: location, resourceName: "ndou15_2_01精液無し早め.ogv",
+                naturalSize: (1280, 720), durationTicks: 4000)
+        ])
+        guard case .object(let nonLoopHandle) = try nonLoopRestored.read("th"),
+              let nonLoopMovie = nonLoopRestored.movies[nonLoopHandle] else {
+            return XCTFail("Expected restored non-looping theora object")
+        }
+        XCTAssertEqual(nonLoopMovie.remainingTicks, 3750)
+        XCTAssertFalse(nonLoopMovie.loop)
+    }
+    func testSavedStreamSeekPreservesSubMillisecondCursorBeforeVorbisEnd() throws {
+        let digest = String(repeating: "a", count: 64)
+        let source = ScriptLocation(sourceFile: "voice.ogg", sourceSHA256: digest, byteOffset: 0,
+                                    byteLength: 10, rangeSHA256: digest, lineNumber: 1)
+        let extent = ScriptMovieHeader.VorbisFrameExtent(frames: 37_657, sampleRate: 44_100)
+        let sample = try XCTUnwrap(ScriptMachine.SavedStreamSeekSample(source: source, playbackStep: 7,
+            observedSeconds: 0.8538, extent: extent))
+        XCTAssertEqual(sample.milliseconds, 854)
+        XCTAssertNil(ScriptMachine.SavedStreamSeekSample(source: source, playbackStep: 7,
+            observedSeconds: 0.854, extent: extent))
+        XCTAssertNil(ScriptMachine.SavedStreamSeekSample(source: source, playbackStep: 7,
+            observedSeconds: extent.seconds, extent: extent))
+        // This endpoint rounds down in binary32, so the observed clock must
+        // also be checked before its encoded value.
+        let longExtent = ScriptMovieHeader.VorbisFrameExtent(frames: 4_276_224, sampleRate: 44_100)
+        XCTAssertLessThan(Double(Float(longExtent.seconds)), longExtent.seconds)
+        XCTAssertNil(ScriptMachine.SavedStreamSeekSample(source: source, playbackStep: 7,
+            observedSeconds: longExtent.seconds, extent: longExtent))
+        XCTAssertNil(ScriptMachine.SavedStreamSeekSample(source: source, playbackStep: 7,
+            observedSeconds: longExtent.seconds + 0.000_000_001, extent: longExtent))
+        var template = Data(repeating: 0, count: 131)
+        template[0x10] = 2
+        let record = try SaveStatePrefix.StreamChannel.replacingPlayback(in: template,
+            milliseconds: sample.milliseconds, seekSeconds: sample.seconds, repeats: 0, volume: 256, pan: 0)
+        let decoded = record.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x15, as: UInt32.self)) }
+        XCTAssertEqual(decoded, sample.seconds.bitPattern)
+        XCTAssertLessThan(Double(Float(bitPattern: decoded)) * 44_100, 37_657)
+    }
+
 }

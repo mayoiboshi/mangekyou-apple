@@ -326,34 +326,19 @@ public struct SaveReaderCursor: Encodable {
 }
 
 extension SaveReaderCursor.Reference {
-    func cp932Text(in state: Data) throws -> String {
-        let raw = try verifiedBytes(in: state)
-        guard let value = String(data: raw, encoding: scriptCP932Encoding) else {
-            throw ResourceError.rejected("legacy_reader_reference_encoding")
-        }
-        return value
-    }
-
     /// Decode a saved UTF-16 field without including its contents in encoded reports.
     public func utf16Text(in state: Data) throws -> String {
-        let raw = try verifiedBytes(in: state)
-        guard length.isMultiple(of: 2), let value = String(data: raw, encoding: .utf16LittleEndian) else {
-            throw ResourceError.rejected("invalid_save_reader_reference")
-        }
-        return value
-    }
-
-    func verifiedBytes(in state: Data) throws -> Data {
         guard decodedOffset >= 0, decodedOffset <= state.count,
               length >= 0, length <= state.count - decodedOffset else {
             throw ResourceError.rejected("save_reader_reference_bounds")
         }
         let start = state.startIndex + decodedOffset
         let raw = Data(state[start..<(start + length)])
-        guard raw.sha256Hex == sha256 else {
+        guard raw.sha256Hex == sha256, length.isMultiple(of: 2),
+              let value = String(data: raw, encoding: .utf16LittleEndian) else {
             throw ResourceError.rejected("invalid_save_reader_reference")
         }
-        return raw
+        return value
     }
 }
 

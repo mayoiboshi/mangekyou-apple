@@ -17,8 +17,13 @@ extension ScriptMachine {
     mutating func savedResumePoint(_ input: ResumeInput, positions: ResumePositions,
                                    readiness: ResumeReadiness, step: ScriptStep) throws -> ResumePoint {
         let cursor = input.cursor
+        let slot = input.slot
         let state = input.state
         let resumeInstruction = positions.active
+        let savedReturns = positions.callers
+        let readerPrefixesSupported = readiness.prefixes
+        let readerRulesSupported = readiness.rules
+        let storageReadyForCandidate = readiness.storageReady
         var drawPreview: (() throws -> SavedDisplayDraw)?
         if let preview = savedDisplayPreview, let handler = savedDisplayDrawHandler {
             drawPreview = { try handler(preview) }
@@ -33,17 +38,25 @@ extension ScriptMachine {
             }
             return nil
         }
+        var savedStopLabelIssue: String?
         let savedStopLabel: String? = {
             guard let routine = activeRoutine, routine.rawState == 2,
                   routine.waitTime == -1, routine.skipTime == -1, routine.channel == 0,
                   routine.jumpLabel.length == 0, routine.eventName.length == 0,
-                  let target = resumeInstruction else { return nil }
+                  let target = resumeInstruction else {
+                savedStopLabelIssue = "saved_stop_label_fields_outside_profile"
+                return nil
+            }
             do {
                 let label = try routine.eventLabel.utf16Text(in: state)
-                let position = try target.program.sourcePosition(for: cursor, anchor: target.anchor)
+                let position = try target.program.sourcePosition(for: cursor, anchor: target.anchor,
+                                                                 slotHeaderVersion: slot.headerVersion)
                 try target.program.validateSavedStop(position, label: label)
                 return label
-            } catch { return nil }
+            } catch {
+                savedStopLabelIssue = String(describing: error)
+                return nil
+            }
         }()
         let activeRoutineCanResume = activeRoutine?.rawState == 0 || savedWait != nil || savedStopLabel != nil
         let restoredScopeNames = try? cursor.routines.map { routine -> String? in
@@ -54,6 +67,53 @@ extension ScriptMachine {
             }
             return try first.utf16Text(in: state)
         }
+        if slot.headerVersion == 11, cursor.routines.count > 1 {
+            let savedStopLabelFieldsMatch: Bool = {
+                guard let routine = activeRoutine else { return false }
+                return routine.rawState == 2 && routine.waitTime == -1 &&
+                    routine.skipTime == -1 && routine.channel == 0 &&
+                    routine.jumpLabel.length == 0 && routine.eventName.length == 0 &&
+                    resumeInstruction != nil
+            }()
+            let checks: [(String, Bool)] = [
+                ("routine_count_outside_profile", canResumeNestedFrames(cursor.routines.count)),
+                ("resume_instruction_unresolved", resumeInstruction != nil),
+                ("root_result_snapshot_present", !cursor.routines[0].hasResultSnapshot),
+                ("active_routine_state_unsupported", activeRoutineCanResume),
+                ("outer_routine_not_idle", cursor.routines.dropLast().allSatisfy { $0.rawState == 0 }),
+                ("result_object_references_present", cursor.routines.allSatisfy {
+                    $0.nonEmptyResultObjectReferenceCount == 0
+                }),
+                ("result_button_references_present", cursor.routines.allSatisfy {
+                    ($0.resultButtonReference?.length ?? 0) == 0
+                }),
+                ("routine_scope_unresolved", restoredScopeNames != nil),
+                ("nested_control_block_state_unsupported", cursor.routines.dropFirst().allSatisfy {
+                    $0.controlBlocks.first?.rawState == 1
+                }),
+                ("storage_not_ready", storageReadyForCandidate),
+                ("saved_reader_prefix_unsupported", readerPrefixesSupported),
+                ("saved_reader_rules_unsupported", readerRulesSupported),
+                ("global_text_objects_unstaged", saveResumeBoundary?.globalTextObjectIssue == nil),
+            ]
+            let blockers = checks.filter { !$0.1 }.map(\.0)
+            saveResumeBoundary?.candidateReadiness = .init(
+                eligible: blockers.isEmpty, blockers: blockers,
+                activeRoutineState: activeRoutine?.rawState,
+                activeRoutineWaitTime: activeRoutine?.waitTime,
+                activeRoutineSkipTime: activeRoutine?.skipTime,
+                activeRoutineChannel: activeRoutine?.channel,
+                activeRoutineJumpLabelLength: activeRoutine?.jumpLabel.length,
+                activeRoutineEventNameLength: activeRoutine?.eventName.length,
+                activeRoutineEventLabelLength: activeRoutine?.eventLabel.length,
+                activeRoutineEventLabelSHA256: activeRoutine?.eventLabel.sha256,
+                savedWaitAvailable: savedWait != nil,
+                savedStopLabelFieldsMatch: savedStopLabelFieldsMatch,
+                savedStopLabelAvailable: savedStopLabel != nil,
+                savedStopLabelIssue: savedStopLabelIssue,
+                savedReturnCount: savedReturns.count,
+                expectedReturnCount: max(0, cursor.routines.count - 1))
+        }
         return ResumePoint(drawPreview: drawPreview, savedWait: savedWait, savedStopLabel: savedStopLabel,
                            activeRoutineCanResume: activeRoutineCanResume, restoredScopeNames: restoredScopeNames)
     }
@@ -62,6 +122,7 @@ extension ScriptMachine {
                                   frames: ResumeFrames, readiness: ResumeReadiness,
                                   point: ResumePoint, staged: ScriptStorage?, step: inout ScriptStep) throws {
         let cursor = input.cursor
+        let slot = input.slot
         let state = input.state
         let retainCandidate = input.retainCandidate
         let record = step.record
@@ -102,7 +163,8 @@ extension ScriptMachine {
                     let blocks = cursor.routines[index].controlBlocks
                     try Self.stageSavedFrameControls(program: caller.program, index: caller.index,
                         anchor: caller.anchor, blocks: index == 0 ? blocks : Array(blocks.dropFirst()),
-                        state: state, repository: &step.repository, storage: &staged, frameIndex: index)
+                        state: state, repository: &step.repository, storage: &staged, frameIndex: index,
+                        slotHeaderVersion: slot.headerVersion)
                     try Self.stageSavedCall(callee: callee.program, anchor: callee.anchor,
                         caller: caller.program, returnIndex: caller.index,
                         catalog: step.repository?.catalog, locals: frameLocals[index + 1] ?? [:],
@@ -119,13 +181,14 @@ extension ScriptMachine {
                 try Self.stageSavedFrameControls(program: restoredTarget.program, index: restoredTarget.index,
                     anchor: restoredTarget.anchor, blocks: Array(lastRoutine.controlBlocks.dropFirst()),
                     state: state, repository: &step.repository, storage: &staged,
-                    frameIndex: cursor.routines.count - 1)
+                    frameIndex: cursor.routines.count - 1, slotHeaderVersion: slot.headerVersion)
                 for (index, name) in restoredScopeNames.enumerated() {
                     let isActive = index == cursor.routines.count - 1 && activeRoutine?.rawState == 0
                     let resume = restoredTarget.program.document.records[restoredTarget.index]
                     staged.frames[index].tableScope = try Self.restoredScope(name, storage: staged,
                         frame: staged.frames[index],
-                        checkpointScope: isActive ? Self.checkpointScope(at: resume) : nil)
+                        checkpointScope: isActive ? Self.checkpointScope(at: resume) : nil,
+                        slotHeaderVersion: slot.headerVersion)
                 }
                 try Self.stageSavedDialogueLog(saveResumeBoundary?.statePrefix, state: state,
                                                location: record.location, storage: &staged)
@@ -139,7 +202,6 @@ extension ScriptMachine {
                         storage: staged, repository: step.repository, wait: savedWait,
                         clickInitial: activeRoutine?.rawState == 4 ? activeRoutine?.skipTime : nil,
                         stopLabel: savedStopLabel,
-                        legacyV5SourceName: nil,
                         streamNames: saveResumeBoundary?.statePrefix?.savedStreamNameCandidates(in: state) ?? [:],
                         directNames: saveResumeBoundary?.statePrefix?.savedDirectNameCandidates(in: state) ?? [:],
                         streamFilters: saveResumeBoundary?.statePrefix?.savedStreamFilterCandidates(in: state) ?? [:])
@@ -150,7 +212,8 @@ extension ScriptMachine {
                     decodeMovie: savedMovieDecodeHandler, decodeSound: savedSoundDecodeHandler, clickAfterMovie: clickAfterSavedMovie, dialogueClicks: savedDialogueClicks, autoWaitClicks: savedAutoWaitClicks, limit: savedReplayStepLimit, compact: compactSavedReplay,
                     imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
                     imageExtendedValues: imageExtendedValues,
-                    imageMotionNames: imageMotionNames)
+                    imageMotionNames: imageMotionNames,
+                    imageMemoLines: imageMemoLines)
                 if compactSavedReplay { continuation?.retainRecentSteps() }
                 saveResumeBoundary?.isolatedContinuation = continuation
             } catch {
@@ -164,6 +227,7 @@ extension ScriptMachine {
                                   frames: ResumeFrames, readiness: ResumeReadiness,
                                   point: ResumePoint, staged: ScriptStorage?, step: inout ScriptStep) throws {
         let cursor = input.cursor
+        let slot = input.slot
         let state = input.state
         let root = cursor.routines.count == 1 ? cursor.routines.first : nil
         let retainCandidate = input.retainCandidate
@@ -195,7 +259,8 @@ extension ScriptMachine {
             try staged.resolveSavedFrameObjectAliases(0)
             staged.frames[0].tableScope = try Self.restoredScope(restoredScopeNames[0], storage: staged,
                 frame: staged.frames[0], checkpointScope: root.rawState == 0
-                    ? Self.checkpointScope(at: target.program.document.records[target.index]) : nil)
+                    ? Self.checkpointScope(at: target.program.document.records[target.index]) : nil,
+                slotHeaderVersion: slot.headerVersion)
             try Self.stageSavedDialogueLog(saveResumeBoundary?.statePrefix, state: state,
                                            location: record.location, storage: &staged)
             try staged.validate()
@@ -233,7 +298,6 @@ extension ScriptMachine {
                         storage: staged, repository: step.repository, wait: savedWait,
                         clickInitial: activeRoutine?.rawState == 4 ? activeRoutine?.skipTime : nil,
                         stopLabel: savedStopLabel,
-                        legacyV5SourceName: nil,
                         streamNames: saveResumeBoundary?.statePrefix?.savedStreamNameCandidates(in: state) ?? [:],
                         directNames: saveResumeBoundary?.statePrefix?.savedDirectNameCandidates(in: state) ?? [:],
                         streamFilters: saveResumeBoundary?.statePrefix?.savedStreamFilterCandidates(in: state) ?? [:])
@@ -244,7 +308,8 @@ extension ScriptMachine {
                     decodeMovie: savedMovieDecodeHandler, decodeSound: savedSoundDecodeHandler, clickAfterMovie: clickAfterSavedMovie, dialogueClicks: savedDialogueClicks, autoWaitClicks: savedAutoWaitClicks, limit: savedReplayStepLimit, compact: compactSavedReplay,
                     imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
                     imageExtendedValues: imageExtendedValues,
-                    imageMotionNames: imageMotionNames)
+                    imageMotionNames: imageMotionNames,
+                    imageMemoLines: imageMemoLines)
                 saveResumeBoundary?.isolatedCalculation = continuation?.steps.first.flatMap {
                     $0.command.map(asciiLower) == "cal" ? $0 : nil
                 }

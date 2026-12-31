@@ -29,43 +29,6 @@ extension ScriptMachine {
         step.action = "image_skip_clock_candidate"
     }
 
-    mutating func setImageSpeed(_ step: inout ScriptStep) throws {
-        let entryScope = try step.storage.requireTableScope()
-        let record = step.record
-        guard nativeCommandProfile == .title03 else {
-            throw ResourceError.rejected("wim_outside_title03_profile")
-        }
-        try record.arity(1)
-        guard entryScope.count == 1,
-              let handle = entryScope.first,
-              var image = step.storage.images[handle] else {
-            throw ResourceError.rejected("wim_requires_single_image_scope")
-        }
-        let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_image_speed_operand")
-        guard let integer = value.integer else {
-            throw ResourceError.rejected("wim_speed_requires_integer")
-        }
-        // FUN_00515358 clamps negative inputs to zero and applies
-        // nonzero inputs as percent/100. The runtime profile keeps
-        // its existing bounded speed range; the native upper bound
-        // itself has not been verified.
-        let operand = max(0, integer)
-        guard operand <= 3_000 else {
-            throw ResourceError.rejected("wim_speed_outside_candidate_range")
-        }
-        let effectiveSpeed = operand == 0 ? 100 : operand
-        if effectiveSpeed != (image.animationSpeed ?? 100),
-           let elapsed = image.motionElapsedHundredths(at: step.storage.visualTicks) {
-            image.motionElapsedBeforeSpeedChange = elapsed
-            image.motionStartTick = step.storage.visualTicks
-        }
-        image.nativeRuntimeActionSpeed = operand
-        image.animationSpeed = effectiveSpeed
-        image.hasIndependentActionClock = true
-        step.storage.images[handle] = image
-        step.action = "image_wim_speed_candidate"
-    }
-
     mutating func placeExtended(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
@@ -121,12 +84,10 @@ extension ScriptMachine {
                     step.action = "image_extended_placement_unchanged_candidate"
                     return
                 }
-                let thirdTitle = step.storage.configuration?.summary?.source.sourceSHA256
-                    == ScriptTable.thirdTitleConfigurationSHA256
-                guard thirdTitle, let origin = image.placement,
-                      let destination = previous.destinationTransform,
-                      let settings = sampledImageTransitionSettings(handle, previous, retargetThirdTitle: true) else {
-                    if allowResearchSkipFrameCandidate, let origin = image.placement {
+                guard let origin = image.placement, let source = image.transform,
+                      let target = previous.destinationTransform,
+                      let settings = sampledImageTransitionSettings(handle, previous) else {
+                    if let origin = image.placement {
                         let oldTransform = previous.destinationTransform.map { [$0.depth] + $0.scale + $0.rotation + [$0.loop] }
                         researchPlacementConflict = .init(location: record.location, elapsed: previous.elapsed,
                             duration: previous.duration, requestedDuration: duration, origin: origin,
@@ -138,18 +99,18 @@ extension ScriptMachine {
                     }
                     throw ResourceError.rejected("timed_placement_active_transition_unsupported")
                 }
-                // Title 3's 0x512ec5 copies the sampled values into the new
-                // origin, then resets both timing fields. 0x4a399c rounds ties away from zero.
-                func sample(_ from: Int32, _ to: Int32) -> Int32 {
-                    Int32(previous.sampleAxis(from: from, to: to, mode: settings.mode,
-                        strength: settings.strength).rounded(.toNearestOrAwayFromZero))
+                // Fifth-title 0x5d0034 copies the current placement to
+                // the new origin before resetting both timing fields.
+                image.placement = zip(origin, previous.destination).map {
+                    previous.sampleSavedAxis(from: $0, to: $1, mode: settings.mode, strength: settings.strength,
+                                           fifthTitle: useFifthTitlePlacementSampling)
                 }
-                let source = image.transform ?? .identity
-                image.placement = zip(origin, previous.destination).map { sample($0, $1) }
-                let scale = zip(source.scale, destination.scale).map { sample($0, $1) }
-                let rotation = zip(source.rotation, destination.rotation).map { sample($0, $1) }
-                image.transform = .init(depth: sample(source.depth, destination.depth), scale: scale,
-                                        rotation: rotation, loop: source.loop)
+                let scale = zip(source.scale, target.scale).map {
+                    previous.sampleSavedAxis(from: $0, to: $1, mode: settings.mode, strength: settings.strength,
+                                           fifthTitle: useFifthTitlePlacementSampling)
+                }
+                image.transform = .init(depth: source.depth, scale: scale,
+                                        rotation: source.rotation, loop: source.loop)
             }
             step.storage.placementTransitions[handle] = .init(destination: placement, duration: duration, destinationTransform: transform)
         }
@@ -163,7 +124,7 @@ extension ScriptMachine {
         if entryScope.count == 1,
            let handle = entryScope.first,
            var image = step.storage.images[handle] {
-            guard (6...7).contains(record.fields.count) else {
+            guard (5...7).contains(record.fields.count) else {
                 throw ResourceError.rejected("unsupported_command_arity")
             }
             let values = try record.fields.indices.map { slot -> Int32 in
@@ -171,7 +132,7 @@ extension ScriptMachine {
                 guard let integer = value.integer else { throw ResourceError.rejected("image_operand_requires_integer") }
                 return integer
             }
-            let duration = values[5], loop: Int32 = values.count == 7 ? values[6] : 0
+            let duration: Int32 = values.count >= 6 ? values[5] : 0, loop: Int32 = values.count == 7 ? values[6] : 0
             guard duration >= 0, loop == 0 else {
                 throw ResourceError.rejected("extended_placement_timing_outside_profile")
             }
@@ -234,70 +195,17 @@ extension ScriptMachine {
         let record = step.record
         if command == "p", entryScope.count == 1,
            let handle = entryScope.first, ScriptStorage.isDirectSoundHandle(handle) {
-            let direct: ScriptStorage.DirectSoundChannel?
-            let resource: ScriptLocation?
-            let now: UInt32
-            if researchDirectSoundLockRangeCandidateEnabled {
-                guard record.fields.isEmpty else {
-                    throw ResourceError.rejected("direct_sound_playback_mode_unsupported")
-                }
-                let channelIndex = ScriptStorage.directSoundIndex(handle)
-                guard let donorName = activeLegacyV5DonorSourceName,
-                      let donor = saveSources[Data(asciiLower(donorName).utf8)],
-                      donor.legacyV5, donor.legacyStateValidated,
-                      donor.legacyDirectChannelCount == Int(step.storage.directSoundChannelCount),
-                      let channelIndex, channelIndex >= 0,
-                      channelIndex < step.storage.directSoundChannelCount else {
-                    throw ResourceError.rejected("direct_sound_lock_range_requires_validated_v5_donor")
-                }
-                direct = step.storage.directSoundChannels[handle]
-                resource = direct?.resource
-                now = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
-                let previous = direct?.lastStartTick ?? 0
-                let elapsed = Int32(bitPattern: now &- previous)
-                let permitsMinimum = DirectSoundTiming.permitsPlayback(
-                    now: now, previous: previous, lockMilliseconds: 0)
-                let permitsMaximum = DirectSoundTiming.permitsPlayback(
-                    now: now, previous: previous, lockMilliseconds: 60_000)
-                let decision = permitsMinimum == permitsMaximum
-                    ? (permitsMinimum ? "range_invariant_play" : "range_invariant_cooldown")
-                    : "lock_dependent"
-                directSoundLockRangeObservations.append(.init(location: record.location,
-                    channelIndex: channelIndex, resourcePresent: resource != nil,
-                    previousStartTick: previous, currentTick: now, signedElapsedMilliseconds: elapsed,
-                    permitsMinimumLock: permitsMinimum, permitsMaximumLock: permitsMaximum,
-                    repeatRequest: 0, decision: decision))
-                FileHandle.standardError.write(Data(
-                    "direct_sound_lock_range_observation source=\(record.location.sourceFile):\(record.location.lineNumber) channel=\(channelIndex) resource_present=\(resource == nil ? 0 : 1) repeat=0 previous_tick=\(previous) now_tick=\(now) signed_elapsed_ms=\(elapsed) permits_min=\(permitsMinimum ? 1 : 0) permits_max=\(permitsMaximum ? 1 : 0) decision=\(decision)\n".utf8))
-                guard permitsMinimum == permitsMaximum else {
-                    throw ResourceError.rejected("direct_sound_lock_result_depends_on_unknown_value")
-                }
-                guard permitsMinimum else {
-                    step.action = "direct_sound_cooldown_candidate"
-                    return
-                }
-            } else {
-                guard let lock = directSoundLockMilliseconds else {
-                    throw ResourceError.rejected("direct_sound_playback_unsupported")
-                }
-                guard record.fields.isEmpty else {
-                    throw ResourceError.rejected("direct_sound_playback_mode_unsupported")
-                }
-                guard let current = step.storage.directSoundChannels[handle], let currentResource = current.resource else {
-                    step.action = "direct_sound_empty_playback_ignored_candidate"
-                    return
-                }
-                direct = current
-                resource = currentResource
-                now = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
-                guard DirectSoundTiming.permitsPlayback(
-                    now: now, previous: current.lastStartTick, lockMilliseconds: lock) else {
-                    step.action = "direct_sound_cooldown_candidate"
-                    return
-                }
+            guard let lock = directSoundLockMilliseconds else {
+                throw ResourceError.rejected("direct_sound_playback_unsupported")
             }
-            guard let direct, let resource else {
+            guard record.fields.isEmpty else { throw ResourceError.rejected("direct_sound_playback_mode_unsupported") }
+            guard let direct = step.storage.directSoundChannels[handle], let resource = direct.resource else {
                 step.action = "direct_sound_empty_playback_ignored_candidate"
+                return
+            }
+            let now = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1_000_000)
+            guard DirectSoundTiming.permitsPlayback(now: now, previous: direct.lastStartTick, lockMilliseconds: lock) else {
+                step.action = "direct_sound_cooldown_candidate"
                 return
             }
             let gain = try step.storage.configAudioSlot(direct.volumeType, volume: true)
@@ -379,31 +287,22 @@ extension ScriptMachine {
             guard (10...11).contains(record.fields.count) else {
                 throw ResourceError.rejected("unsupported_command_arity")
             }
-            // Third EXE FUN_0054933c reads native p operands 1...10. Operand 10 feeds
-            // the nested easing duration (+0x08); the dispatcher does not read slot 11.
-            // FUN_0051e92c converts operands 1...9 into ordered float targets; semantic
-            // axis names and per-tick matrix interpolation remain unassigned.
-            let values = try (0..<10).map { slot in
+            let values = try record.fields.indices.map { slot in
                 let value = try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_camera_operand")
                 guard let integer = value.integer else {
                     throw ResourceError.rejected("camera_placement_requires_integer")
                 }
                 return integer
             }
-            let motion = step.storage.cameraMotion ?? (mode: 1, strength: 100)
-            let nativeOperands = Array(values[0..<9])
-            let targetComponents = try ScriptStorage.title03CameraTargetComponents(operands: nativeOperands)
-            let easingMode = ScriptStorage.title03CameraEasingMode(rawMode: motion.mode)
-            let easingStrength = ScriptStorage.title03CameraEasingStrength(rawStrength: motion.strength)
-            step.storage.cameraPlacementRequest = .init(location: record.location,
-                nativeOperands: nativeOperands,
-                duration: values[9],
-                easingMode: easingMode,
-                easingStrengthPercent: motion.strength,
-                easingStrength: easingStrength,
-                targetComponents: targetComponents)
-            try step.storage.cameraEasingState.setRequest(duration: values[9],
-                selector: easingMode, strength: easingStrength, target: targetComponents)
+            // 0x6b9622 evaluates slot eleven. An omitted slot evaluates to zero.
+            let request = ScriptStorage.CameraPlacementRequest(position: Array(values[0..<3]),
+                scale: Array(values[3..<6]),rotation: Array(values[6..<9]),
+                duration: values[9],loop: values.count == 11 ? values[10] : 0)
+            step.storage.v11Camera.place(request, mode: step.storage.cameraMotion?.mode ?? 1,
+                                      strength: step.storage.cameraMotion?.strength ?? 100,
+                                      at: step.storage.visualTicks)
+            step.storage.recordResearchCameraRequest("p", location: record.location,
+                step: executedSteps + 1, evaluatedOperands: values)
             step.action = "camera_placement_request_candidate"
             return
         }
@@ -425,14 +324,21 @@ extension ScriptMachine {
                 step.action = "sound_empty_playback_ignored_candidate"
                 return
             }
+            let previous = step.storage.soundChannels[stream]
+            replacedStreamStartStep = step.storage.isTitle02 && previous?.playing == true
+                ? previous?.playbackStartStep : nil
             // 0x6b51aa tests for exactly one, and 0x573648
             // translates that flag to the indefinite loop count.
             step.storage.soundChannels[stream]?.loopRequest = loop == 1 ? -1 : 0
-            soundPlaybackPreservesPosition = false
+            let returningToMusic = record.location.sourceSHA256 == Self.firstMusicPage &&
+                record.location.lineNumber == 108 && Self.streamSaveChannelIndex(stream) == 0 &&
+                step.storage.soundChannels[stream]?.playing == true &&
+                step.storage.soundChannels[stream]?.playbackStartStep != nil
+            soundPlaybackPreservesPosition = returningToMusic
             let appliedType = step.storage.soundChannels[stream]?.volumeType ?? 0
             step.storage.soundChannels[stream]?.appliedVolumeType = appliedType
             step.storage.soundChannels[stream]?.playing = true
-            step.storage.soundChannels[stream]?.playbackStartStep = executedSteps + 1
+            if !returningToMusic { step.storage.soundChannels[stream]?.playbackStartStep = executedSteps + 1 }
             step.storage.soundChannels[stream]?.naturalCompletionStep = nil
             step.storage.soundChannels[stream]?.volumeControlToken = nil
             step.storage.soundChannels[stream]?.panControlToken = nil
@@ -443,11 +349,25 @@ extension ScriptMachine {
             return
         }
         if command == "p", let handle = entryScope.first,
-           entryScope.count == 1, let movie = step.storage.movies[handle] {
-            try record.arity(0)
-            guard movie.enabled, let resource = movie.resource, let placement = movie.placement, let size = movie.size else {
+           entryScope.count == 1, var movie = step.storage.movies[handle] {
+            guard record.fields.count <= 1 else {
+                throw ResourceError.rejected("theora_play_shape_outside_profile")
+            }
+            var loop = false
+            if record.fields.count == 1 {
+                let flag = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_movie_operand_outside_profile").integer
+                guard flag == 0 || flag == 1 else {
+                    throw ResourceError.rejected("theora_play_shape_outside_profile")
+                }
+                loop = flag == 1
+            }
+            // Title 01 0x534952 -> 0x513824 sets playing (+0x100) and loop (+0x117)
+            // without requiring the draw gate (+0x101, toggled by \d/\e).
+            guard let resource = movie.resource, let placement = movie.placement, let size = movie.size else {
                 throw ResourceError.rejected("movie_playback_requires_prepared_movie")
             }
+            movie.pendingLoop = loop
+            step.storage.movies[handle] = movie
             // The movie audio callback multiplies by the selected
             // configuration volume, unless that slot is muted.
             let effectiveVolume = try step.storage.effectiveMovieVolume(movie)
@@ -500,23 +420,10 @@ extension ScriptMachine {
                 if let motionNames {
                     return motionIndex(name, in: motionNames)
                 }
-                guard let resource = step.storage.images[handle]?.resource else { return 0 }
-                if step.storage.configuration?.summary?.source.sourceSHA256 == ScriptTable.thirdTitleConfigurationSHA256,
-                   resource.sourceFile.lowercased().hasSuffix(".png"),
-                   resource.byteOffset == 0, resource.rangeSHA256 == resource.sourceSHA256,
-                   let directory = step.repository?.directory {
-                    let data = try directory.read(resource.sourceFile, limit: 16 * 1024 * 1024)
-                    // 0x4d8f59 treats both PNG and DPNG as raster input. The name
-                    // lookup (0x4f2670) returns -1 without a matching motion, and
-                    // the selector (0x4f1684) leaves the image unchanged.
-                    if data.count == resource.byteLength, data.sha256Hex == resource.sourceSHA256,
-                       ["PNG", "DPNG"].contains(InventoryScanner.signature(data)) {
-                        return -1
-                    }
+                guard step.storage.images[handle]?.resource == nil else {
+                    throw ResourceError.rejected("named_image_member_metadata_required")
                 }
-                step.resourceLocation = resource
-                step.resourceRequestPath = step.storage.images[handle]?.resourceName
-                throw ResourceError.rejected("named_image_member_metadata_required")
+                return 0
             }
             guard let integer = value.integer else { throw ResourceError.rejected("image_operand_requires_integer") }
             return integer
@@ -605,33 +512,28 @@ extension ScriptMachine {
            handle == ScriptStorage.cameraHandle || step.storage.images[handle] != nil {
             try record.arity(10)
             let camera = handle == ScriptStorage.cameraHandle
-            // The image dispatcher reads fields 1...9 and reuses field 9
-            // for active. FUN_0054933c's camera g branch reads fields 1...10
-            // and takes the exact-equals-one active flag from field 10.
-            let fieldCount = camera ? 10 : 9
-            let values = try (0..<fieldCount).map { slot in
+            let values = try record.fields.indices.map { slot in
                 let value = try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_camera_operand")
                 guard let integer = value.integer else {
                     throw ResourceError.rejected("camera_generator_requires_integer")
                 }
                 return integer
             }
-            let arguments = Array(values[1..<9])
-            var request = try ScriptStorage.GeneratorRequest.title03Candidate(
-                index: values[0], arguments: arguments,
-                activeOperand: camera ? values[9] : nil)
-            if request.arguments.first == 0 {
-                request.nativeOutputValues = [0, 0, 0]
-            } else if request.arguments.first == 1 {
-                let table = step.storage.tGeneratorRandomTable()
-                if let updated = LegacyV5GeneratorStateCandidate.updatingTGeneratorOutputValues(
-                    request, randomTable: table) {
-                    request = updated
-                }
+            let index = values[0]
+            guard (0...1).contains(index) else {
+                throw ResourceError.rejected("camera_generator_index_outside_profile")
             }
-            let index = request.index
+            // 0x6b9bc9 converts the final operand using exact equality to one.
+            let arguments = Array(values[1..<9])
+            let persistent = values[9] == 1
+            let previousTime = camera ? nil : step.storage.images[handle]?.generatorRequests[index]?.currentTime
+            let currentTime = persistent ? (previousTime ?? 1) : (arguments[1] <= 0 ? 1 : 0)
+            let request = ScriptStorage.GeneratorRequest(index: index,
+                arguments: arguments, persistent: persistent, currentTime: currentTime)
             if camera {
-                step.storage.cameraGeneratorRequests[index] = request
+                step.storage.v11Camera.setGenerator(request, at: step.storage.visualTicks)
+                step.storage.recordResearchCameraRequest("g", location: record.location,
+                    step: executedSteps + 1, evaluatedOperands: values)
                 step.action = "camera_generator_request_candidate"
             } else {
                 step.storage.images[handle]?.generatorRequests[index] = request

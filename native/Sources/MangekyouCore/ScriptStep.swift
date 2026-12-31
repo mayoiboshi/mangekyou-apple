@@ -10,15 +10,16 @@ struct ScriptStep {
     var next: Int
     var action = "advance"
     var target: ScriptLocation?
+    var skip: ScriptSkippedSpan?
     var result: ScriptValue?
-    var skip: [ScriptSkippedSpan] = []
     var resourceLocation: ScriptLocation?
-    var resourceRequestPath: String?
+    var researchResourceLogicalPath: String?
     var labelProgressReturnedLine: (program: ScriptProgram, index: Int)?
     var imageFileLogOutcome: ScriptStorage.ImageFileLogOutcome?
     var audioFileLogOutcome: ScriptStorage.ImageFileLogOutcome?
     var swappedStreamHandles: [UInt64]?
     var labelHistoryReadOutcome: Int32?
+    var researchLineLogLineageEvents: [ResearchLineLogLineageEvent] = []
     var unreadLabelProbe: LabelHistoryProbe?
     var imageFileLogSnapshot: FileLogPatternSnapshot?
     var pendingSaveWrite: (name: String, metadata: [String])?

@@ -4,6 +4,59 @@ import CoreGraphics
 import MangekyouCore
 
 extension ScriptImageRecipe {
+    package static let k07LinesSHA256 = "bec439059b878c98dba37969b30e1cd87e689a385ada55d908d9aa5ed74ca786"
+
+    /// The two full-size PNGs occupy identical rectangles. Project once,
+    /// sample both on the same grid and combine their straight color lanes.
+    package func drawK07Lines(_ key: MotionKey, container: Data, layer: ScriptMachine.StaticImageLayer,
+                              projection: CGAffineTransform, sampling: UInt8?,
+                              canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+        let location = layer.resource
+        let hostBlend = layer.imageBlendMode ?? 0
+        guard location.sourceSHA256 == Self.k07LinesSHA256, location.rangeSHA256 == Self.k07LinesSHA256,
+              location.byteOffset == 0, location.byteLength == 726_997, container.count == location.byteLength,
+              ImageMemberRecipe.digest(container) == location.sourceSHA256,
+              layer.selectedMember == 0, layer.boundTextureLocations.isEmpty, layer.filterOverrides.isEmpty,
+              !layer.unappliedTransform, layer.fractionalScalePercent == nil,
+              (layer.generatorPositionOffset ?? .zero) == .zero,
+              let color = layer.imageColor, color.add == 0, color.multiply == 0xffffff, color.duration == 0,
+              [0, 1, 7].contains(hostBlend), [0, 2].contains(layer.textureFilter ?? 0),
+              key.type == 9, [203, 365].contains(key.offset), key.texture_numbers == [0, 1],
+              key.blend == 0, key.sampling == 0, key.sampledOpacity == 255, key.opacity_mode_input == 1,
+              key.source_areas == [[0,0,0,0],[0,0,0,0]], let ratio = key.literalAnchorRatio,
+              ratio.x == 0.5, ratio.y == 0.5,
+              let raw = key.dual_texture_raw_inputs, raw.layout == "ablayer18", raw.key_cc == 0,
+              let transfer = key.sampledDualTransferValue.flatMap(UInt8.init(exactly:)),
+              let members = texturesByContainer[location.sourceSHA256], members.count == 2,
+              let first = members[0], let second = members[1],
+              first.sha256 == "c69daad97132bc7ea28fe4b4cc078c59f62f95f716c3a198be21bf2b761b844d",
+              second.sha256 == "e7f84290c2e433cad3c73eea9b5db5753cb0e0a2a3470df972920ae88ee8824f",
+              first.image_anchor_words == [0,0,0], second.image_anchor_words == [0,0,0] else {
+            throw ResourceError.rejected("k07_lines_binding_or_motion_unverified")
+        }
+        let width = 1280, height = 720
+        let a = try ResourceImage.straightPNGPixels(first.payload(container))
+        let b = try ResourceImage.straightPNGPixels(second.payload(container))
+        let host = CGAffineTransform(translationX: CGFloat(layer.x), y: CGFloat(layer.y))
+            .scaledBy(x: CGFloat(layer.scaleXPercent) / 100, y: CGFloat(layer.scaleYPercent) / 100)
+        guard a.count == height, b.count == height, a.allSatisfy({ $0.count == width }),
+              b.allSatisfy({ $0.count == width }), layer.scaleXPercent > 0, layer.scaleYPercent > 0,
+              let rect = fullTextureRectangle(key, size: CGSize(width: width, height: height),
+                  host: host, anchorOverride: nil), rect.width > 0, rect.height > 0 else {
+            throw ResourceError.rejected("k07_lines_geometry_unverified")
+        }
+        let corners = [CGPoint(x: rect.minX,y: rect.minY), CGPoint(x: rect.maxX,y: rect.minY),
+                       CGPoint(x: rect.maxX,y: rect.maxY), CGPoint(x: rect.minX,y: rect.maxY)]
+        let vertices = corners.map { $0.applying(projection) }.map { SIMD2(Float($0.x), Float($0.y)) }
+        guard vertices.allSatisfy({ abs($0.x) <= 65_536 && abs($0.y) <= 65_536 }) else {
+            throw ResourceError.rejected("k07_lines_projection_bounds")
+        }
+        return TextureQuadRaster(pixels: a, vertices: vertices, opacity: layer.opacity,
+            blend: hostBlend == 7 ? .additive : .normal, multiplierRGB: 0xffffff,
+            sampling: sampling == 2 || layer.textureFilter == 2 ? 2 : 0,
+            crossfade: (b, transfer)).draw(canvas: &canvas)
+    }
+
     func drawDirectNestedMask(_ key: MotionKey, data: Data, state: DirectNestedDrawState,
                                       textureCache: TexturePixelsCache?,
                                       canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
@@ -303,22 +356,22 @@ extension ScriptImageRecipe {
             key.sampledFirstSourceArea == [0, 0, 0, 0]
     }
 
-    package func canCaptureBeforeSceneTextureBinding(_ layer: ScriptMachine.StaticImageLayer,
-                                                     slot: Int32, data: Data, keys: [MotionKey]) -> Bool {
-        let source = layer.resource
-        // Title 3's type 4 submits nothing when the resolved texture pointer is nil (0x4e14a0).
-        // Type 5 sets a latch (0x4e06e8). The renderer reads it before dispatching keys
-        // and updates history for later passes (0x4df801, 0x4dfb69). This fresh capture
-        // has no prior frame history and must precede the slot-zero binding.
-        return slot == 0 && source.byteOffset == 0 && source.byteLength == 1295 &&
-            source.sourceSHA256 == "dc5e2eabcc43b02d418d77a9ec72cbeba59ce966a926269fddb05396a9a87221" &&
-            source.rangeSHA256 == source.sourceSHA256 && data.count == source.byteLength &&
-            data[1248..<1253].allSatisfy { $0 == 0 } &&
-            layer.selectedMember == 0 && layer.motionElapsedTicks == 0 &&
-            layer.boundRasterPreview == nil && layer.boundTextureLocations[slot] == nil &&
-            embeddedTexture(source, slot: 0) == nil &&
-            keys.map(\.type) == [0, 4, 5] && keys.map(\.offset) == [87, 762, 16401] &&
-            keys[1].texture_numbers?.first == slot
+    /// Bounded candidate for the two observed keys of the K07 whiteout action.
+    package func k07WhiteoutPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8)? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
+              container.sourceSHA256 == "19c2c0c204442a0dc9abd2fc98741ed7a9394f6b171b6a703c5338328c569a99",
+              extendedValues(container)?.isEmpty == true,
+              let canvas = motionCanvasInputs(container), canvas.width == 1280, canvas.height == 720,
+              key.type == 1, key.blend == 1, key.sampling == 0,
+              (key.offset == 87 && key.opacity_mode_input == 1 ||
+               key.offset == 249 && key.opacity_mode_input == 0),
+              key.type1_color_inputs == [0xffffff, 0xffffff], let alpha = key.sampledOpacity,
+              let anchor = key.literalAnchorRatio, anchor.x == 0, anchor.y == 0,
+              let f = key.transform_fields, f["0x84"] == 0, f["0x88"] == 0, f["0x8c"] == 0,
+              f["0x90"] == 0x10000107, f["0x94"] == 0x10000108, f["0x98"] == 100,
+              f["0x9c"] == 0, f["0xa0"] == 0, f["0xa4"] == 0, f["0xa8"] == 0 else { return nil }
+        // The native reference banks default to multiplier 1 and constant 1.
+        return (SIMD2(Int(canvas.width) + 1, Int(canvas.height) + 1), alpha)
     }
 
     package func whiteFlashPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8, additive: Bool)? {
@@ -349,5 +402,29 @@ extension ScriptImageRecipe {
             return nil
         }
         return (SIMD2(size.width, size.height), alpha, additive)
+    }
+
+    package func topLeftWhiteFlashPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8, additive: Bool)? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
+              container.rangeSHA256 == "10841de559b1b3288f24798c4743302a898bfc49eb2aa08806e82715416d244a",
+              key.type == 1, key.offset == 804, key.blend == 7, key.sampling == 0,
+              key.opacity_mode_input == 4, key.type1_color_inputs == [0, 0xffffff],
+              key.transform_fields?["0x84"] == 0, key.transform_fields?["0x88"] == 0,
+              key.transform_fields?["0x90"] == 1280, key.transform_fields?["0x94"] == 720,
+              key.literalAnchorRatio?.x == 0, key.literalAnchorRatio?.y == 0,
+              let alpha = key.sampledOpacity else { return nil }
+        return (SIMD2(1280, 720), alpha, true)
+    }
+
+    package func galleryDarkFillPreview(_ key: MotionKey, container: ScriptLocation) -> (size: SIMD2<Int>, alpha: UInt8, color: SIMD4<UInt8>)? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
+              container.rangeSHA256 == "1c77971ab0c6952b111e0109919b93d4461fe8d9e623edf646845c3c82bc0606",
+              key.type == 1, key.offset == 88, key.blend == 0, key.sampling == 0,
+              key.type1_color_inputs == [0, 4896],
+              key.transform_fields?["0x84"] == 0, key.transform_fields?["0x88"] == 0,
+              key.transform_fields?["0x90"] == 1280, key.transform_fields?["0x94"] == 720,
+              let alpha = key.sampledOpacity else { return nil }
+        // 0x001320 (4896) mapped in canvas (B, G, R, A) order matching TwoTexturePixel.scannerColors.
+        return (SIMD2(1280, 720), alpha, SIMD4(0x20, 0x13, 0x00, 255))
     }
 }

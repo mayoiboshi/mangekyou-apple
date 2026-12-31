@@ -1,93 +1,50 @@
 import Foundation
 
 extension ScriptRecord {
-    func setColor(to candidate: inout ScriptStorage, nativeCommandProfile: ScriptMachine.NativeCommandProfile) throws -> String {
+    func setColor(to candidate: inout ScriptStorage) throws -> String {
         let action: String
         let scope = try candidate.requireTableScope()
         guard scope.count == 1, let handle = scope.first else {
             throw ResourceError.rejected("color_requires_single_scope")
         }
         let camera = handle == ScriptStorage.cameraHandle
-        let title03ImageColor = !camera && nativeCommandProfile == .title03
         guard camera ? (3...4).contains(self.fields.count) :
-            candidate.images[handle] != nil &&
-                (title03ImageColor ? self.fields.count == 4 : (4...5).contains(self.fields.count)) else {
+            candidate.images[handle] != nil && (4...5).contains(self.fields.count) else {
             throw ResourceError.rejected("color_scope_or_arity_outside_profile")
         }
-        let evaluatedCount = camera ? 3 : self.fields.count
-        let values = try (0..<evaluatedCount).map { slot in
-            if title03ImageColor, slot < 3, self.fields[slot].raw.isEmpty { return Int32(-1) }
+        let values = try self.fields.indices.map { slot in
             let value = try readOperand(slot, in: candidate, rejectingMutation: "mutating_camera_operand")
             guard let integer = value.integer else { throw ResourceError.rejected("camera_color_requires_integer") }
             return integer
         }
         if camera {
-            // FUN_0054933c reads alpha, RGB and duration, then calls FUN_0051ea60.
-            // The setter clamps those fields and persists the auxiliary transition record.
-            candidate.cameraColorState.setRequest(alpha: values[0], rgb: values[1], duration: values[2])
-            action = "camera_color_transition_candidate"
+            // 0x6b9975 forwards four integers to the camera color component.
+            candidate.v11Camera.color(alpha: values[0], rgb: values[1], duration: values[2],
+                                      loop: values.count == 4 ? values[3] : 0, at: candidate.visualTicks)
+            action = "camera_color_request_candidate"
         } else {
+            // 0x6c6d98 forwards the five image operands to 0x5acb8c.
+            // 0x5acb8c maps operands 3/4/5 to repeat count, duration,
+            // and the second 24-bit color channel respectively.
+            let add: Int32 = values.count == 5 ? values[4] : 0
             if var image = candidate.images[handle] {
-                if title03ImageColor {
-                    // Third-title FUN_00513098 receives alpha, multiply RGB, duration,
-                    // and add RGB. Its setters clamp alpha to 8 bits and both colors
-                    // to 24 bits; there is no repeat operand in this dispatcher.
-                    let duration = values[3]
-                    if duration >= 0 {
-                        let previous = image.colorRequest
-                        let previousAlpha = previous?.alpha ?? Int32(image.opacityEndpoint?.value ?? image.immediateOpacity)
-                        let previousMultiply = previous?.multiply ?? (image.colorMultiply ?? 0x00ff_ffff)
-                        let previousAdd = previous?.add ?? (image.colorAdd ?? 0)
-                        let previousDuration = previous?.duration ?? (image.opacityEndpoint?.duration ?? 0)
-                        let alpha = values[0] == -1 ? previousAlpha : Int32(UInt8(clamping: values[0]))
-                        let multiply = values[1] == -1 ? previousMultiply : min(0x00ff_ffff, max(0, values[1]))
-                        let add = values[2] == -1 ? previousAdd : min(0x00ff_ffff, max(0, values[2]))
-                        let changed = duration != previousDuration || alpha != previousAlpha ||
-                            multiply != previousMultiply || add != previousAdd
-                        image.title03ColorSceneState = true
-                        if changed {
-                            let rgbWasChanging = image.colorTransitionActive && image.colorTransitionChangesRGB != false
-                            let rgbChanged = multiply != previousMultiply || add != previousAdd
-                            image.colorRequest = (alpha, multiply, 0, duration, add)
-                            image.colorMultiply = multiply
-                            image.colorAdd = add
-                            image.colorTransitionActive = duration > 0 && (rgbWasChanging || rgbChanged)
-                            image.colorTransitionChangesRGB = image.colorTransitionActive
-                            if duration == 0 {
-                                image.immediateOpacity = UInt8(clamping: alpha)
-                                image.opacityEndpoint = nil
-                            } else {
-                                let origin = image.presentedOpacity
-                                image.immediateOpacity = origin
-                                let target = UInt8(clamping: alpha)
-                                image.opacityEndpoint = origin == target ? nil : (target, duration, duration, 0)
-                            }
-                        } else if image.colorRequest == nil {
-                            image.colorRequest = (alpha, multiply, 0, duration, add)
-                        }
-                    }
-                } else {
-                    // Shared-series path: four or five image operands include repeat count.
-                    let add: Int32 = values.count == 5 ? values[4] : 0
-                    image.colorRequest = (values[0], values[1], values[2], values[3], add)
-                    if values[3] >= 0 {
-                        let previousMultiply = image.colorMultiply ?? 0x00ff_ffff
-                        let previousAdd = image.colorAdd ?? 0
-                        let rgbWasChanging = image.colorTransitionActive && image.colorTransitionChangesRGB != false
-                        if values[1] != -1 { image.colorMultiply = min(0x00ff_ffff, max(0, values[1])) }
-                        if add != -1 { image.colorAdd = min(0x00ff_ffff, max(0, add)) }
-                        if values[2] > -2 { image.colorRepeatCount = values[2] }
-                        image.colorTransitionActive = values[3] > 0
-                        image.colorTransitionChangesRGB = image.colorTransitionActive &&
-                            (rgbWasChanging || previousMultiply != (image.colorMultiply ?? 0x00ff_ffff) ||
-                             previousAdd != (image.colorAdd ?? 0))
-                    }
+                image.colorRequest = (values[0], values[1], values[2], values[3], add)
+                if values[3] >= 0 {
+                    let previousMultiply = image.colorMultiply ?? 0x00ff_ffff
+                    let previousAdd = image.colorAdd ?? 0
+                    let rgbWasChanging = image.colorTransitionActive && image.colorTransitionChangesRGB != false
+                    if values[1] != -1 { image.colorMultiply = min(0x00ff_ffff, max(0, values[1])) }
+                    if add != -1 { image.colorAdd = min(0x00ff_ffff, max(0, add)) }
+                    if values[2] > -2 { image.colorRepeatCount = values[2] }
+                    image.colorTransitionActive = values[3] > 0
+                    image.colorTransitionChangesRGB = image.colorTransitionActive &&
+                        (rgbWasChanging || previousMultiply != (image.colorMultiply ?? 0x00ff_ffff) ||
+                         previousAdd != (image.colorAdd ?? 0))
                 }
                 candidate.images[handle] = image
             }
-            if !title03ImageColor, values[0] != -1, values[3] >= 0,
-               var image = candidate.images[handle] {
-                // Shared-series image `col` alpha behavior remains unchanged.
+            // 0x5acb64 clamps explicit alpha; 0x5acc5c copies the zero-duration endpoint.
+            if values[0] != -1, values[3] >= 0, var image = candidate.images[handle] {
                 let alpha = UInt8(clamping: values[0])
                 let origin = image.presentedOpacity
                 if values[3] == 0 || origin == alpha {
@@ -127,8 +84,7 @@ extension ScriptRecord {
             guard let integer = value.integer else { throw ResourceError.rejected("camera_priority_requires_integer") }
             return integer
         }
-        // Third EXE FUN_0054933c calls FUN_0051ebf4 (object +0x20/+0x24); the fourth baseline
-        // 0x68243c confirms the lower/upper ordering. Reversed ranges preserve prior values.
+        // 0x68243c keeps the previous values if the range is reversed.
         if priorities[0] <= priorities[1] {
             candidate.cameraPriorities = (priorities[0],priorities[1])
         }
@@ -237,7 +193,7 @@ extension ScriptRecord {
             }
             return integer
         }
-        if candidate.unknownSavedButtonText.contains(handle) {
+        if candidate.savedButtonTextOpaque[handle] != nil {
             candidate.dirtySavedButtonText.insert(handle)
         }
         return "drawable_rectangle_candidate"
@@ -289,8 +245,7 @@ extension ScriptRecord {
             }
             for handle in scope {
                 if candidate.buttons.contains(handle) {
-                    // FUN_0055be38 writes mask dwords at object+0xd97/+0xd9b;
-                    // the copied scene begins at object+0x304 (fixed +0xa93/+0xa97).
+                    // The shared drawable handler writes +0xbf5 / +0xbf9.
                     if command == "in" { candidate.buttonInputMasks[handle] = mask }
                     else { candidate.buttonOutputMasks[handle] = mask }
                 } else if candidate.messages[handle] != nil {
@@ -311,8 +266,8 @@ extension ScriptRecord {
             guard let integer = value.integer else {
                 throw ResourceError.rejected("message_setting_requires_integer")
             }
-            // Message-scoped channel validation and component propagation remain inferred for title 3.
-            guard (0...3).contains(integer) else {
+            // 0x6cba9d validates the channel; 0x67ea0c forwards it to all three image components.
+            guard (0..<candidate.directSoundChannelCount).contains(integer) else {
                 throw ResourceError.rejected("message_draw_channel_outside_profile")
             }
             message.drawChannel = integer
@@ -326,8 +281,8 @@ extension ScriptRecord {
             }
             switch command {
             case "dc":
-                // FUN_005134a4 writes image+0xb22. Mapping this command and the scene offset remain inferred.
-                guard (0...3).contains(integer) else { throw ResourceError.rejected("image_draw_channel_outside_profile") }
+                // 0x5acf1c stores the channel in the image and its component.
+                guard (0..<candidate.directSoundChannelCount).contains(integer) else { throw ResourceError.rejected("image_draw_channel_outside_profile") }
                 image.drawChannel = integer
             case "ps":
                 if let elapsed = image.motionElapsedHundredths(at: candidate.visualTicks) {
@@ -357,8 +312,10 @@ extension ScriptRecord {
             return action
         }
         // 0x6b62dd calls the byte setter at 0x693c3c.
-        guard value.integer == 3 else { throw ResourceError.rejected("effect_dc_index_outside_profile") }
-        candidate.effectField5F = 3
+        guard let channel = value.integer, (0..<candidate.directSoundChannelCount).contains(channel) else {
+            throw ResourceError.rejected("effect_dc_index_outside_profile")
+        }
+        candidate.effectField5F = UInt8(channel)
         action = "effect_dc_field_write_candidate"
         return action
     }
@@ -381,7 +338,7 @@ extension ScriptRecord {
               entryScope.count == 1,
               handle == ScriptStorage.cameraHandle ||
                 candidate.images[handle] != nil ||
-                (command == "alg2" && candidate.messages[handle] != nil) ||
+                ((command == "alg2" || (candidate.isTitle02 && command == "alg")) && candidate.messages[handle] != nil) ||
                 (command == "mm" && candidate.buttonResources[handle] != nil) else {
             throw ResourceError.rejected("motion_mode_requires_loaded_scope")
         }
@@ -398,37 +355,31 @@ extension ScriptRecord {
         }
         if handle == ScriptStorage.cameraHandle {
             if command == "bm" {
-                // Third EXE FUN_0054933c calls FUN_0051e91c (object +0x2c); fourth 0x68215c
-                // confirms that only blend indices 0...14 are stored.
+                // 0x68215c only stores blend indices 0...14.
                 if (0..<15).contains(operands[0]) {
                     candidate.cameraBlendMode = operands[0]
                 }
                 action = "camera_blend_mode_candidate"
             } else if command == "tf" {
-                // Third EXE FUN_0054933c calls FUN_0051ec48 (object +0x28); fourth 0x682490
-                // accepts filters 1 and 2 and maps other values to zero.
+                // 0x682490 accepts filters 1 and 2 and maps other values to zero.
                 candidate.cameraTextureFilter = (1...2).contains(operands[0]) ? UInt8(operands[0]) : 0
-                candidate.cameraTextureFilterKnown = true
                 action = "camera_texture_filter_candidate"
             } else {
-                // Third EXE FUN_0054933c calls FUN_0051ec00 (mode +0x18, strength +0x1c);
-                // fourth 0x682448 confirms the strength clamp.
+                // 0x682448 stores a full-width mode and clamps strength.
                 candidate.cameraMotion = (operands[0],min(200,max(0,operands[1])))
                 action = "camera_motion_mode_candidate"
             }
             return action
         }
         if command == "bm" {
-            // FUN_00555e1c opcode 0x6d62 calls FUN_00513068, storing
-            // a full word at image+0x10f8 (scene candidate +0xdf4).
-            candidate.images[handle]?.setNativeBlendMode(operands[0])
+            // Unlike the camera setter, 0x5acb5c stores the complete integer.
+            candidate.images[handle]?.blendMode = operands[0]
             action = "image_blend_mode_candidate"
             return action
         }
         if command == "alg2" || command == "alg" {
-            // Third EXE FUN_0051467c stores words at image+0xd8f/+0xd93.
-            // Its dispatcher has a ×50 path at 0x556c68 and a raw path at 0x556d58;
-            // command spellings and scene offsets +0xa8b/+0xa8f remain inferred.
+            // 0x5adb2c stores both alignment operands as integers.
+            // 0x6c6762–0x6c676d multiplies alg operands by 50.
             let x = command == "alg" ? operands[0] &* 50 : operands[0]
             let y = command == "alg" ? operands[1] &* 50 : operands[1]
             if candidate.messages[handle] != nil {
@@ -441,14 +392,12 @@ extension ScriptRecord {
             return action
         }
         if command == "tf" {
-            // FUN_00555e1c opcode 0x6674 writes the low byte at
-            // image+0x10fc (scene candidate +0xdf8), without a resource gate.
-            candidate.images[handle]?.setNativeTextureFilter(operands[0])
+            // 0x6c73da writes the image filter field without a loaded-resource gate.
+            candidate.images[handle]?.textureFilter = operands[0]
             action = "image_texture_filter_candidate"
             return action
         }
-        // Third EXE dispatches opcode 0x6d6d through FUN_0055be38 to FUN_0051c91c,
-        // storing mode/strength at image+0x2bd/+0x2cf before the V5 scene copy window.
+        // Original setter at 0x5ac770 stores a byte and clamps the second integer.
         let motion = ScriptStorage.MotionSettings(mode: UInt8(truncatingIfNeeded: operands[0]),
             strength: operands.count == 2 ? min(200,max(0,operands[1])) : 100)
         if candidate.buttons.contains(handle) {
@@ -478,7 +427,7 @@ extension ScriptRecord {
            let handle = entryScope.first, let movie = candidate.movies[handle] {
             // 0x6b871b exposes the playback byte as ResultInt[0].
             candidate.clearResultBindings()
-            try candidate.resultInteger((movie.remainingTicks ?? 0) > 0 ? 1 : 0)
+            try candidate.resultInteger(movie.playing ? 1 : 0)
             action = "theora_play_status_query_candidate"
             return action
         }
@@ -487,7 +436,13 @@ extension ScriptRecord {
             // Dispatch 0x6b5226 maps the stream state to stopped,
             // finite playback, or indefinite playback in ResultInt[0].
             let channel = candidate.soundChannels[stream]
-            let status: Int32 = channel?.playing == true ? (channel?.loopRequest == -1 ? 2 : 1) : 0
+            // Only the first music room implements its Pause button by
+            // fading this player to zero. Keep its logical cursor available
+            // for ?sk while reporting the paused state to the transport.
+            let paused = location.sourceSHA256 == ScriptMachine.firstMusicPage &&
+                [102, 191, 247].contains(location.lineNumber) && channel?.volume == 0 &&
+                ScriptMachine.streamSaveChannelIndex(stream) == 0
+            let status: Int32 = channel?.playing == true && !paused ? (channel?.loopRequest == -1 ? 2 : 1) : 0
             candidate.clearResultBindings()
             try candidate.resultInteger(status)
             action = "sound_play_status_query_candidate"
@@ -533,45 +488,19 @@ extension ScriptRecord {
             : candidate.images[handle]?.generatorFilterRequests ?? candidate.messages[handle]?.generatorFilterRequests else {
             throw ResourceError.rejected("generator_requires_initialized_scope")
         }
-        if reset == 1 {
-            filters.removeAll()
-            if camera { candidate.cameraGeneratorFilterStates.removeAll() }
-        }
-        if filter.isEmpty {
-            guard reset == 1 else {
-                throw ResourceError.rejected("empty_generator_filter_without_reset_unverified")
-            }
-            if camera {
-                candidate.cameraGeneratorFilterRequests = filters
-                candidate.cameraGeneratorFilterStates.removeAll()
-                action = "camera_generator_filter_empty_reset_candidate"
-            } else if candidate.messages[handle] != nil {
-                candidate.messages[handle]?.generatorFilterRequests = filters
-                action = "message_generator_filter_empty_reset_candidate"
-            } else {
-                candidate.images[handle]?.generatorFilterRequests = filters
-                candidate.images[handle]?.generatorFilterModeClock = nil
-                action = "image_generator_filter_empty_reset_candidate"
-            }
-            return action
+        if reset == 1 { filters.removeAll() }
+        // An empty reset removes the image generator group. It has no V11
+        // group record and must not remain as a synthetic empty descriptor.
+        if reset == 1, filter.isEmpty, candidate.images[handle] != nil {
+            candidate.images[handle]?.generatorFilterRequests = []
+            candidate.images[handle]?.generatorFilterModeClock = nil
+            return "image_generator_filter_reset"
         }
         guard filters.count < 64 else { throw ResourceError.rejected("generator_filter_request_limit") }
         filters.append(filter)
         if camera {
             candidate.cameraGeneratorFilterRequests = filters
-            var request = LegacyV5GeneratorStateCandidate.cameraFilterGeneratorRequest(
-                filter, index: Int32(filters.count - 1))
-            if var value = request {
-                if value.arguments.first == 0 {
-                    value.nativeOutputValues = [0, 0, 0]
-                    request = value
-                } else if value.arguments.first == 1 {
-                    let table = candidate.tGeneratorRandomTable()
-                    request = LegacyV5GeneratorStateCandidate.updatingTGeneratorOutputValues(
-                        value, randomTable: table)
-                }
-            }
-            candidate.cameraGeneratorFilterStates.append(request)
+            candidate.v11Camera.setFilter(filter, reset: reset == 1, at: candidate.visualTicks)
             action = "camera_generator_filter_request_candidate"
         } else if candidate.messages[handle] != nil {
             // 0x6b9394 selects the message receiver before the shared g2 dispatch.
@@ -579,9 +508,13 @@ extension ScriptRecord {
             action = "message_generator_filter_request_candidate"
         } else {
             let previous = candidate.images[handle]?.generatorFilterRequests.last
-            if filter == "mode" {
+            let randomBindingOK = !K04RandomBezierProfile.supports(filter) ||
+                K04RandomBezierProfile.matches(source: candidate.images[handle]?.resource,
+                    member: candidate.images[handle]?.selectedMember,
+                    bindings: candidate.images[handle]?.boundImages ?? [:], descriptors: [filter])
+            if randomBindingOK, let initialClock = V11CameraSaveState.imageFilterInitialClock(filter) {
                 if reset == 1 || previous != filter {
-                    candidate.images[handle]?.generatorFilterModeClock = 1
+                    candidate.images[handle]?.generatorFilterModeClock = initialClock
                 }
             } else {
                 candidate.images[handle]?.generatorFilterModeClock = nil
@@ -614,7 +547,7 @@ extension ScriptRecord {
         return "session_save_display_metadata_candidate"
     }
 
-    func setDrawOrder(to candidate: inout ScriptStorage, nativeCommandProfile: ScriptMachine.NativeCommandProfile) throws -> String {
+    func setDrawOrder(to candidate: inout ScriptStorage) throws -> String {
         let entryScope = try candidate.requireTableScope()
         let action: String
         try arity(1)
@@ -626,11 +559,6 @@ extension ScriptRecord {
         let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_button_tab_operand")
         guard let order = value.integer else { throw ResourceError.rejected("button_tab_requires_integer") }
         if candidate.images[handle] != nil {
-            if nativeCommandProfile == .title03 {
-                candidate.images[handle]?.nativeTabParameter = order
-                action = "image_tab_scene_parameter_candidate"
-                return action
-            }
             // 0x6c74e1 writes the image field without publishing a result.
             candidate.images[handle]?.tabOrder = order
             action = "image_tab_order_candidate"

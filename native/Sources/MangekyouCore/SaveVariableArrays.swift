@@ -25,6 +25,13 @@ enum SaveLayerClockWords {
 /// Scalar array records at a caller-verified CalVal or ValIdx array offset.
 /// Header bytes and the two serialized text fields retain their original order.
 package struct SaveVariableArrays {
+    // The fifth game's VMTs for these built-in objects share the objd v1
+    // read/write callbacks at 0x6b20a8 and 0x6b2118.
+    private static let version11BuiltinObjectTypes: Set<String> = [
+        "sys", "dat", "sdat", "snd", "dsnd", "eff", "csr", "scsr", "log",
+        "cam", "camex", "rep", "path", "mdat", "tdat", "slog", "flog", "math", "cfg",
+        "misc", "inp", "skey", "clip", "dlgs", "reg", "ext", "twitter"
+    ]
     package struct Summary: Encodable, Sendable {
         let status: EvidenceStatus = .verified
         let decodedOffset: Int
@@ -36,6 +43,7 @@ package struct SaveVariableArrays {
         let imagePayloads: [ImagePayload]
         let messagePayloads: [MessagePayload]
         let timerPayloads: [TimerPayload]
+        let theoraPayloads: [TheoraPayload]
         package let nextDecodedOffset: Int
         package let indexed: IndexedSummary
     }
@@ -55,7 +63,11 @@ package struct SaveVariableArrays {
         var issue: String?
     }
 
-    static func inspectValIdx(state: Data, at offset: Int, visit: ((Int, Int, Self) -> Void)?) throws -> IndexedSummary {
+    static func inspectValIdx(state: Data, at offset: Int, inspectVersion11: Bool = false,
+                                      visit: ((Int, Int, Self) -> Void)?) throws -> IndexedSummary {
+        guard (0...state.count).contains(offset) else {
+            throw ResourceError.rejected("invalid_validx_offset")
+        }
         let start = state.startIndex + offset
         let tag = state[start..<min(start + 8, state.endIndex)]
         guard tag.prefix(while: { $0 != 0 }).elementsEqual("ValIdx".utf8) else {
@@ -77,7 +89,7 @@ package struct SaveVariableArrays {
         var objects = 0
         var spans: [IndexedSummary.GroupSpan] = []
         for slot in 0..<count {
-            let group = try Self(state: state, decodedOffset: cursor)
+            let group = try Self(state: state, decodedOffset: cursor, inspectVersion11: inspectVersion11)
             visit?(slot, cursor, group)
             spans.append(.init(decodedOffset: cursor, byteLength: group.nextDecodedOffset - cursor))
             cursor = group.nextDecodedOffset
@@ -92,7 +104,7 @@ package struct SaveVariableArrays {
                               groupSpans: spans, nextDecodedOffset: cursor)
     }
 
-    static func readCalVal(state: Data, at offset: Int) throws -> Self {
+    private static func readCalVal(state: Data, at offset: Int, inspectVersion11: Bool) throws -> Self {
         guard offset >= 0, offset <= state.count, state.count - offset >= 16 else {
             throw ResourceError.rejected("calval_prefix_missing")
         }
@@ -104,11 +116,16 @@ package struct SaveVariableArrays {
             Int32(littleEndian: $0.loadUnaligned(fromByteOffset: offset + 8, as: Int32.self))
         }
         guard version == 1 else { throw ResourceError.rejected("unsupported_calval_version") }
-        return try Self(state: state, decodedOffset: offset + 16)
+        return try Self(state: state, decodedOffset: offset + 16, inspectVersion11: inspectVersion11)
     }
 
-    package static func inspectCalVal(state: Data, at offset: Int) throws -> Summary {
-        try readCalVal(state: state, at: offset).summary(in: state, at: offset)
+    static func readCalVal(state: Data, at offset: Int, slotHeaderVersion: Int32 = 10) throws -> Self {
+        try readCalVal(state: state, at: offset, inspectVersion11: slotHeaderVersion == 11)
+    }
+
+    package static func inspectCalVal(state: Data, at offset: Int, slotHeaderVersion: Int32 = 10) throws -> Summary {
+        try readCalVal(state: state, at: offset, inspectVersion11: slotHeaderVersion == 11)
+            .summary(in: state, at: offset)
     }
 
     func summary(in state: Data, at offset: Int, visitIndexedGroup: ((Int, Int, Self) -> Void)? = nil) throws -> Summary {
@@ -120,6 +137,7 @@ package struct SaveVariableArrays {
         var imagePayloads: [ImagePayload] = []
         var messagePayloads: [MessagePayload] = []
         var timerPayloads: [TimerPayload] = []
+        var theoraPayloads: [TheoraPayload] = []
         for record in records {
             switch record.values {
             case .integers: integerCount += 1
@@ -130,22 +148,45 @@ package struct SaveVariableArrays {
                 imagePayloads += elements.compactMap(\.imagePayload)
                 messagePayloads += elements.compactMap(\.messagePayload)
                 timerPayloads += elements.compactMap(\.timerPayload)
+                theoraPayloads += elements.compactMap(\.theoraPayload)
             case .absent: absentCount += 1
             }
         }
         return Summary(decodedOffset: offset, integerArrayCount: integerCount,
-                       stringArrayCount: stringCount, objectArrayCount: objectCount, absentValueCount: absentCount, buttonPayloads: buttonPayloads, imagePayloads: imagePayloads, messagePayloads: messagePayloads, timerPayloads: timerPayloads,
+                       stringArrayCount: stringCount, objectArrayCount: objectCount, absentValueCount: absentCount, buttonPayloads: buttonPayloads, imagePayloads: imagePayloads, messagePayloads: messagePayloads, timerPayloads: timerPayloads, theoraPayloads: theoraPayloads,
                        nextDecodedOffset: nextDecodedOffset,
-                       indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset, visit: visitIndexedGroup))
+                       indexed: try Self.inspectValIdx(state: state, at: nextDecodedOffset,
+                                                       inspectVersion11: inspectVersion11, visit: visitIndexedGroup))
     }
 
     let records: [Record]
     let nextDecodedOffset: Int
+    private let inspectVersion11: Bool
 
-    init(state: Data, decodedOffset: Int, legacySystem: Bool = false) throws {
+    func hasOwnedObjectReferences(_ record: Record) -> Bool {
+        guard case .objectText(let elements) = record.values else { return false }
+        if elements.allSatisfy({ $0.reference.isEmpty }) { return true }
+        guard inspectVersion11, record.header[record.header.startIndex + 13] == 0 else { return false }
+        let name = record.textFields[0]
+        return elements.enumerated().allSatisfy { index, element in
+            element.reference.utf8.elementsEqual("0_\(name),\(index)".utf8)
+        }
+    }
+
+    func isRedundantMessageBaseTexture(_ texture: ImagePayload.TextureSlot,
+                                       base: SaveReaderCursor.Reference?) -> Bool {
+        // The fifth-game reader reloads the base source separately and
+        // visits ordinary texture slots 0–31 at 0x5cf4e7–0x5cf50e.
+        guard inspectVersion11, texture.index == 32, texture.embeddedLength == 0,
+              let name = texture.name, let base else { return false }
+        return name.length == base.length && name.sha256 == base.sha256
+    }
+
+    init(state: Data, decodedOffset: Int, inspectVersion11: Bool = false) throws {
         guard (0...state.count).contains(decodedOffset) else {
             throw ResourceError.rejected("invalid_variable_array_bounds")
         }
+        self.inspectVersion11 = inspectVersion11
         var offset = decodedOffset
 
         func take(_ count: Int) throws -> Data.SubSequence {
@@ -162,13 +203,6 @@ package struct SaveVariableArrays {
         }
 
         func string() throws -> String {
-            if legacySystem {
-                let count = try take(2).withUnsafeBytes { Int(UInt16(littleEndian: $0.loadUnaligned(as: UInt16.self))) }
-                guard let text = String(data: try take(count), encoding: scriptCP932Encoding), !text.contains("\0") else {
-                    throw ResourceError.rejected("invalid_legacy_system_array_cp932")
-                }
-                return text
-            }
             let units = try take(2).withUnsafeBytes { Int16(littleEndian: $0.loadUnaligned(as: Int16.self)) }
             guard let text = String(data: try take(Int(units) * 2), encoding: .utf16LittleEndian) else {
                 throw ResourceError.rejected("invalid_variable_array_utf16")
@@ -177,17 +211,18 @@ package struct SaveVariableArrays {
         }
 
         let count = Int(try integer())
-        let headerLength = legacySystem ? 14 : 18
-        let kindOffset = legacySystem ? 8 : 12
-        guard (0...min(65536, (state.count - offset) / (headerLength + 4))).contains(count) else {
+        guard (0...min(65536, (state.count - offset) / 22)).contains(count) else {
             throw ResourceError.rejected("invalid_variable_array_count")
         }
         var remainingValues = 1_000_000
         records = try (0..<count).map { _ in
             let start = offset
-            let header = try take(headerLength)
-            let kind = header[header.startIndex + kindOffset]
-            guard kind <= 3, !legacySystem || kind != 2 else {
+            let header = try take(18)
+            let kind = header[header.startIndex + 12]
+            guard kind <= 3 else {
+                if inspectVersion11 {
+                    throw ResourceError.rejected("unsupported_save_variable_array_type:offset=\(start):kind=\(kind)")
+                }
                 throw ResourceError.rejected("unsupported_save_variable_array_type")
             }
             let textFields = [try string(), try string()]
@@ -219,7 +254,12 @@ package struct SaveVariableArrays {
                 let isButton = objectType == "btn" || objectType == "sbtn"
                 let isImage = objectType == "img" || objectType == "simg"
                 let isMessage = objectType == "msg"
-                guard length == 0 || !hasObjectPayload || objectType == "list" || objectType == "table" || isButton || isImage || isMessage || objectType == "timer" else {
+                let isVersion11Builtin = inspectVersion11 && Self.version11BuiltinObjectTypes.contains(objectType)
+                let isVersion11Pool = inspectVersion11 && objectType == "ppngpool"
+                guard length == 0 || !hasObjectPayload || objectType == "list" || objectType == "table" || isButton || isImage || isMessage || objectType == "timer" || objectType == "theora" || isVersion11Builtin || isVersion11Pool else {
+                    if inspectVersion11 {
+                        throw ResourceError.rejected("object_callback_payload_unparsed:offset=\(start)")
+                    }
                     throw ResourceError.rejected("object_callback_payload_unparsed")
                 }
                 values = .objectText(try (0..<length).map { _ in
@@ -227,6 +267,16 @@ package struct SaveVariableArrays {
                     let payload: TextObjectPayload?
                     if hasObjectPayload {
                         let objectOffset = offset
+                        if isVersion11Builtin {
+                            // Fifth-game VMT callbacks 0x6b20a8 / 0x6b2118 read and
+                            // write the objd header and one opaque 32-bit field.
+                            guard try take(4).elementsEqual("objd".utf8), try integer() == 1 else {
+                                throw ResourceError.rejected("unsupported_saved_system_object_header")
+                            }
+                            let baseWord = try integer()
+                            return ObjectElement(reference: reference, payload: nil, buttonPayload: nil,
+                                                 imagePayload: nil, builtinBaseWord: baseWord)
+                        }
                         if objectType == "timer" {
                             // TImoObjectDataTimer.LoadFromStream (0x68f164) reads
                             // the objd wrapper, then TImoTimer.LoadFromStream (0x684948).
@@ -258,6 +308,54 @@ package struct SaveVariableArrays {
                                     secondaryUpdateMask: UInt32(bitPattern: timerWord(17)), rawUpdateMode: timerWord(21),
                                     callbackStrings: callbackStrings, nextDecodedOffset: offset))
                         }
+                        if objectType == "theora" {
+                            guard try take(4).elementsEqual("objd".utf8), try integer() == 1 else {
+                                throw ResourceError.rejected("unsupported_saved_theora_object_header")
+                            }
+                            let baseRecordWord = try integer()
+                            let fixedOffset = offset
+                            let fixed = try take(0x141)
+                            func theoraWord(_ rel: Int) -> Int32 {
+                                fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: rel, as: Int32.self)) }
+                            }
+                            func theoraByte(_ rel: Int) -> UInt8 {
+                                fixed[fixed.startIndex + rel]
+                            }
+                            let version = theoraWord(0x00)
+                            let filenameLength = theoraByte(0x18)
+                            let playingByte = theoraByte(0x9c)
+                            let enabledByte = theoraByte(0x9d)
+                            let videoOnlyByte = theoraByte(0xa6)
+                            let blendMode = theoraWord(0xaf)
+                            let loopByte = theoraByte(0xb3)
+                            let syncSoundChannel = theoraWord(0xb4)
+                            let syncToSound = theoraByte(0xb8)
+                            let syncOffset = theoraWord(0xb9)
+                            let syncLoopLength = theoraWord(0xbd)
+                            let field125Byte = theoraByte(0xc1)
+                            let textureFilter = theoraByte(0xc2)
+                            let trailingZeros = fixed[(fixed.startIndex + 0xc3)..<fixed.endIndex].allSatisfy { $0 == 0 }
+                            guard version == 0, filenameLength <= 127, playingByte <= 1, enabledByte <= 1,
+                                  videoOnlyByte <= 1, blendMode == 0, loopByte <= 1,
+                                  syncSoundChannel == 0, syncToSound == 0, syncOffset == 0, syncLoopLength == 0,
+                                  field125Byte <= 1, trailingZeros else {
+                                throw ResourceError.rejected("unsupported_saved_theora_payload")
+                            }
+                            return ObjectElement(reference: reference, payload: nil, buttonPayload: nil, imagePayload: nil,
+                                theoraPayload: .init(decodedOffset: objectOffset,
+                                    baseRecordWord: baseRecordWord,
+                                    fixedRecord: .init(decodedOffset: fixedOffset, length: fixed.count, sha256: Data(fixed).sha256Hex),
+                                    x: theoraWord(0x04), y: theoraWord(0x08), z: theoraWord(0x0c),
+                                    width: theoraWord(0x10), height: theoraWord(0x14),
+                                    filenameOffset: fixedOffset + 0x19, filenameLength: Int(filenameLength),
+                                    currentTimeTicks: theoraWord(0x98),
+                                    playing: playingByte != 0, enabled: enabledByte != 0,
+                                    volume: theoraWord(0x9e), volumeType: theoraWord(0xa2),
+                                    videoOnly: videoOnlyByte != 0,
+                                    inputMask: theoraWord(0xa7), outputMask: theoraWord(0xab), blendMode: blendMode,
+                                    loop: loopByte != 0, field125: field125Byte != 0,
+                                    textureFilter: textureFilter, nextDecodedOffset: offset))
+                        }
                         if isButton || isImage || isMessage {
                             guard try take(4).elementsEqual("objd".utf8), try integer() == 1 else {
                                 throw ResourceError.rejected("unsupported_saved_visual_object_header")
@@ -274,7 +372,9 @@ package struct SaveVariableArrays {
                             var rawAnimationSpeed: Int32 = 100
                             var nativeActionIndex: Int32 = 0
                             var nativeActionElapsed: Int32 = 0
+                            var nativeV11AnimationSpeedBits: UInt32?
                             var rawButtonSP: [Int32] = [0, 0]
+                            var rawButtonVolumeType: Int32?
                             var buttonSPReference: SaveReaderCursor.Reference?
                             var rawPlacementMode: UInt8 = 0
                             var rawPlacementStrength: Int32 = 0
@@ -365,10 +465,12 @@ package struct SaveVariableArrays {
                                     }
                                     if isImage {
                                         imageAlignment = SIMD2(field(0x8f1), field(0x8f5))
-                                        imageDrawSettings = .init(channel: field(0x8a0), inputMask: field(0x8bd),
-                                            outputMask: field(0x8c1), tabOrder: field(0x8cd), textureFilter: field(0x9b9))
+                                        imageDrawSettings = .init(recordVersion: field(0), channel: field(0x8a0), inputMask: field(0x8bd),
+                                            outputMask: field(0x8c1), tabOrder: field(0x8cd), textureFilter: field(0x9b9),
+                                            blendMode: field(0x9b5))
                                     }
                                     if isButton {
+                                        rawButtonVolumeType = field(0x8b0)
                                         rawButtonSP = [field(0x8c5), field(0x8c9)]
                                         let range = (start + 0x8c5)..<(start + 0x8cd)
                                         buttonSPReference = .init(decodedOffset: range.lowerBound, length: range.count,
@@ -403,6 +505,11 @@ package struct SaveVariableArrays {
                                         rawAnimationSpeed = field(0x814)
                                         // 0x5abe21–0x5abe27 restores +0x898 to the manager's action clock.
                                         nativeActionElapsed = field(0x898)
+                                        if isImage, inspectVersion11, field(0) == 11 {
+                                            // Fifth-title reader 0x5cf689 uses the float at
+                                            // +0xa46 in image record version 11.
+                                            nativeV11AnimationSpeedBits = UInt32(bitPattern: field(0xa46))
+                                        }
                                     }
                                     if isImage {
                                         // 0x5ab74e multiplies the stored alpha into the draw command.
@@ -476,7 +583,9 @@ package struct SaveVariableArrays {
                                     throw ResourceError.rejected("missing_saved_image_fixed_record")
                                 }
                                 return ObjectElement(reference: reference, payload: nil, buttonPayload: nil,
-                                    imagePayload: .init(baseRecordWord: baseRecordWord, fixedRecord: imageFixedRecord, userIntegerReferences: buttonUserIntegerReferences, userIntegerWords: buttonUserIntegerWords, userStrings: buttonUserStrings, layerTiming: imageLayerTiming, staticPlacement: imageStaticPlacement, staticScale: imageStaticScale, alignment: imageAlignment, drawSettings: imageDrawSettings, activePlacement: activePlacement, generatorGroup: imageGeneratorGroup, generatorGroupRecords: imageGeneratorGroupRecords, filterNames: imageFilterNames, opacityTransition: imageOpacityTransition, staticOpacity: imageStaticOpacity, textureSlots: imageTextureSlots, rawActionIndex: rawActionIndex, rawActionElapsed: rawActionElapsed, rawActionClockRemainder: rawActionClockRemainder, rawActionSpeed: rawActionSpeed, rawAnimationSpeed: rawAnimationSpeed, nativeActionElapsed: nativeActionElapsed, layerAuxiliaryFlags: imageLayerAuxiliaryFlagsReference, drawGate: imageDrawGate, enableFlag: imageEnableFlag, miFlag: imageMIFlag, decodedOffset: objectOffset, byteLength: offset - objectOffset,
+                                    imagePayload: .init(baseRecordWord: baseRecordWord, fixedRecord: imageFixedRecord, userIntegerReferences: buttonUserIntegerReferences, userIntegerWords: buttonUserIntegerWords, userStrings: buttonUserStrings, layerTiming: imageLayerTiming, staticPlacement: imageStaticPlacement, staticScale: imageStaticScale, alignment: imageAlignment, drawSettings: imageDrawSettings, activePlacement: activePlacement, generatorGroup: imageGeneratorGroup, generatorGroupRecords: imageGeneratorGroupRecords, filterNames: imageFilterNames, opacityTransition: imageOpacityTransition, staticOpacity: imageStaticOpacity, textureSlots: imageTextureSlots, rawActionIndex: rawActionIndex, rawActionElapsed: rawActionElapsed, rawActionClockRemainder: rawActionClockRemainder, rawActionSpeed: rawActionSpeed, rawAnimationSpeed: rawAnimationSpeed, nativeActionIndex: nativeActionIndex, nativeActionElapsed: nativeActionElapsed,
+                                                        nativeV11AnimationSpeedBits: nativeV11AnimationSpeedBits,
+                                                        layerAuxiliaryFlags: imageLayerAuxiliaryFlagsReference, drawGate: imageDrawGate, enableFlag: imageEnableFlag, miFlag: imageMIFlag, decodedOffset: objectOffset, byteLength: offset - objectOffset,
                                                         imageSource: imageSource, anchorName: imageAnchorName, rawPlacementMode: rawPlacementMode,
                                                         rawPlacementStrength: rawPlacementStrength))
                             }
@@ -501,6 +610,34 @@ package struct SaveVariableArrays {
                                                                 sha256: payload.sha256Hex))
                                 }
                                 return start
+                            }
+                            var v12TextTail: SaveReaderCursor.Reference?
+                            if inspectVersion11,
+                               fixed.withUnsafeBytes({ Int32(littleEndian: $0.loadUnaligned(as: Int32.self)) }) == 12 {
+                                // 0x69e0b8 calls the v12 message tail reader at 0x69b2ec.
+                                let tailStart = offset
+                                guard try integer() == 1 else {
+                                    throw ResourceError.rejected("unsupported_saved_message_tail_version")
+                                }
+                                _ = try take(16)
+                                let rows = Int(try integer())
+                                guard (0...min(65_536, remainingValues, (state.count - offset) / 20)).contains(rows) else {
+                                    throw ResourceError.rejected("invalid_saved_message_tail_row_count")
+                                }
+                                _ = try take(rows * 20)
+                                let entries = Int(try integer())
+                                guard (0...min(65_536, remainingValues - rows, (state.count - offset) / 6)).contains(entries) else {
+                                    throw ResourceError.rejected("invalid_saved_message_tail_entry_count")
+                                }
+                                remainingValues -= rows + entries
+                                for _ in 0..<entries {
+                                    _ = try string()
+                                    _ = try integer()
+                                }
+                                if isButton {
+                                    let tail = Data(state[(state.startIndex + tailStart)..<(state.startIndex + offset)])
+                                    v12TextTail = .init(decodedOffset: tailStart, length: tail.count, sha256: tail.sha256Hex)
+                                }
                             }
                             if isMessage {
                                 guard let imageLayerTiming, let imageLayerAuxiliaryFlagsReference else {
@@ -537,14 +674,15 @@ package struct SaveVariableArrays {
                             }
                             let checkByte = buttonVersion == 10 ? buttonRecord[buttonRecord.startIndex + 8] : nil
                             let lockByte = buttonVersion == 10 ? buttonRecord[buttonRecord.startIndex + 9] : nil
-                            guard let imageLayerTiming, let imageLayerAuxiliaryFlagsReference, let buttonSPReference else {
+                            guard let imageLayerTiming, let imageLayerAuxiliaryFlagsReference, let buttonSPReference,
+                                  let rawButtonVolumeType else {
                                 throw ResourceError.rejected("missing_saved_button_layer_state")
                             }
                             return ObjectElement(reference: reference, payload: nil,
                                 buttonPayload: .init(decodedOffset: objectOffset, baseRecordWord: baseRecordWord,
                                     imageLibraryOffset: libraryOffset, imageSource: imageSource, anchorName: imageAnchorName,
                                     fixedRecordOffset: fixedOffset, drawableRectangle: rectangle, stringOffsets: strings,
-                                    textStrings: textReferences,
+                                    textStrings: textReferences, v12TextTail: v12TextTail,
                                     rawTextCursor: fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x44, as: Int32.self)) },
                                     rawTextMargins: fixed.withUnsafeBytes { bytes in [0x90, 0x94].map { Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int32.self)) } },
                                     rawKinsokuWordLength: fixed.withUnsafeBytes { Int32(littleEndian: $0.loadUnaligned(fromByteOffset: 0x8c, as: Int32.self)) },
@@ -556,6 +694,7 @@ package struct SaveVariableArrays {
                                     textureSlots: imageTextureSlots,
                                     rawImageDrawGate: imageDrawGate, rawImageEnableFlag: imageEnableFlag,
                                     rawButtonState: fixed[fixed.startIndex + 0x98],
+                                    rawVolumeType: rawButtonVolumeType,
                                     layerTiming: imageLayerTiming, layerAuxiliaryFlags: imageLayerAuxiliaryFlagsReference,
                                     rawActionIndex: rawActionIndex, rawActionElapsed: rawActionElapsed,
                                     rawActionClockRemainder: rawActionClockRemainder, rawActionSpeed: rawActionSpeed,
@@ -578,6 +717,8 @@ package struct SaveVariableArrays {
                             throw ResourceError.rejected("invalid_saved_text_object_line_count")
                         }
                         remainingValues -= max(0, lines)
+                        // The fifth game's ppngpool also reads a UTF-16 name list
+                        // (0x6b6074 via 0x4e518c). Preserve it for restoration.
                         payload = TextObjectPayload(decodedOffset: objectOffset, baseField: baseField,
                             declaredLineCount: lines,
                             lines: try (0..<max(0, lines)).map { _ in try string() })

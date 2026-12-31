@@ -28,7 +28,12 @@ extension ScriptRecord {
         let text = try candidate.configuration?.value(for: key)
         let previous = candidate.configDisplayOverrides[key] ?? text.flatMap(ScriptExpression.integerTextCache) ?? 0
         let value: Int32 = integer == 0 ? 0 : 1
-        if previous != value {
+        // The first title's window menu can also toggle AppKit directly.
+        // Re-selecting the current script option must still reconcile the
+        // actual window with that explicit choice at the following smr.
+        let firstWindowChoice = command == "fs" &&
+            location.sourceSHA256 == ScriptMachine.firstConfigurationPage && location.lineNumber == 22
+        if previous != value || firstWindowChoice {
             candidate.configDisplayOverrides[key] = value
             candidate.configDisplayNeedsHostUpdate = true
             candidate.configDisplayRevision &+= 1

@@ -16,7 +16,7 @@ extension ScriptMachine {
         }
     }
 
-    static func savedScopeName(_ handles: [UInt64], storage: ScriptStorage, frame: ScriptFrame,
+    private static func savedScopeName(_ handles: [UInt64], storage: ScriptStorage, frame: ScriptFrame,
                                        checkpointScope: CheckpointScope? = nil) throws -> String? {
         guard !handles.isEmpty else { return nil }
         guard handles.count == 1, let handle = handles.first else {
@@ -28,7 +28,7 @@ extension ScriptMachine {
         if let checkpointScope, handle == checkpointScope.handle { return checkpointScope.rawValue }
         let isSaveableTimer = storage.timers[handle].map(Self.isSaveScopedTimer) ?? false
         guard storage.tables[handle] != nil || storage.lists[handle] != nil ||
-                  storage.images[handle] != nil || isSaveableTimer else {
+                  storage.images[handle] != nil || storage.movies[handle] != nil || isSaveableTimer else {
             if storage.timers[handle] != nil {
                 throw ResourceError.rejected("save_scope_active_timer_outside_profile")
             }
@@ -54,33 +54,105 @@ extension ScriptMachine {
         let matches = storage.global.filter { _, binding in
             binding.elements.count == 1 && binding.first == .object(handle)
         }
-        guard matches.count == 1, let key = matches.first?.key,
-              !storage.globalObjectAliases.contains(key), frame.locals[key] == nil,
-              let name = String(data: key, encoding: .utf8),
-              name.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else {
-            throw ResourceError.rejected("save_scope_table_identity_ambiguous")
+        let identifierPattern = #"^(?:#[a-z_0-9]+|[a-z_][a-z_0-9]*)$"#
+        if matches.count == 1, let key = matches.first?.key,
+           !storage.globalObjectAliases.contains(key), frame.locals[key] == nil,
+           let name = String(data: key, encoding: .utf8),
+           name.range(of: identifierPattern, options: .regularExpression) != nil {
+            return name
         }
-        return name
+        if matches.isEmpty {
+            let indexedMatches: [(key: Data, index: Int)] = storage.global.flatMap { key, binding -> [(key: Data, index: Int)] in
+                guard !storage.globalObjectAliases.contains(key), frame.locals[key] == nil,
+                      binding.elements.count > 1 else { return [] }
+                return binding.elements.indices.compactMap { idx in
+                    binding.elements[idx] == .object(handle) ? (key, idx) : nil
+                }
+            }
+            if indexedMatches.count == 1, let match = indexedMatches.first,
+               let name = String(data: match.key, encoding: .utf8),
+               name.range(of: identifierPattern, options: .regularExpression) != nil {
+                return "\(name)[\(match.index)]"
+            }
+        }
+        throw ResourceError.rejected("save_scope_table_identity_ambiguous")
     }
 
     static func restoredScope(_ name: String?, storage: ScriptStorage, frame: ScriptFrame,
-                              checkpointScope: CheckpointScope? = nil) throws -> [UInt64] {
+                              checkpointScope: CheckpointScope? = nil,
+                              slotHeaderVersion: Int32 = 10) throws -> [UInt64] {
         guard let name else { return [] }
-        if let checkpointScope, asciiLower(name) == checkpointScope.rawValue {
+        let loweredName = asciiLower(name)
+        if let checkpointScope,
+           loweredName == checkpointScope.rawValue ||
+            (slotHeaderVersion == 11 && loweredName == "0_\(checkpointScope.rawValue),0") {
             return [checkpointScope.handle]
         }
-        switch asciiLower(name) {
+        // V11 routine scopes use the observed self-reference spelling from
+        // SaveVariableArrays. Resolve only an exact, unique object identity;
+        // frame restoration remains an inferred candidate until method use is checked.
+        if slotHeaderVersion == 11, loweredName.hasPrefix("0_") {
+            let fields = loweredName.dropFirst(2).split(separator: ",", omittingEmptySubsequences: false)
+            guard fields.count == 2, let index = Int32(fields[1]), index >= 0,
+                  String(fields[0]).range(of: #"^(?:#[a-z_0-9]+|[a-z_][a-z_0-9]*)$"#, options: .regularExpression) != nil else {
+                throw ResourceError.rejected("saved_v11_scope_reference_outside_profile")
+            }
+            let objectName = String(fields[0])
+            let handle: UInt64
+            if ["sys", "eff", "rep"].contains(objectName) {
+                guard index == 0 else { throw ResourceError.rejected("saved_v11_scope_reference_outside_profile") }
+                guard case .object(let builtin) = try storage.read(objectName) else {
+                    throw ResourceError.rejected("saved_v11_scope_reference_identity_unverified")
+                }
+                handle = builtin
+            } else {
+                let key = Data(objectName.utf8)
+                // This field is an owned-object identity reference, not a script
+                // indexed read. A singleton list handle can be valid here even
+                // when the source variable was not declared as an explicit array.
+                guard index == 0, frame.locals[key] == nil,
+                      let binding = storage.global[key], binding.elements.count == 1,
+                      case .object(let globalObject) = binding.elements[0] else {
+                    throw ResourceError.rejected("saved_v11_scope_reference_identity_unverified")
+                }
+                handle = globalObject
+            }
+            guard try savedScopeName([handle], storage: storage, frame: frame,
+                                     checkpointScope: checkpointScope) == objectName else {
+                throw ResourceError.rejected("saved_v11_scope_reference_identity_unverified")
+            }
+            return [handle]
+        }
+        switch loweredName {
         case "eff": return [ScriptStorage.effectHandle]
         case "sys": return [ScriptStorage.systemHandle]
         case "rep": return [ScriptStorage.replacementHandle]
         default:
-            let key = Data(asciiLower(name).utf8)
+            if loweredName.hasSuffix("]") {
+                let parts = loweredName.split(separator: "[", maxSplits: 1, omittingEmptySubsequences: false)
+                if parts.count == 2, let index = Int(parts[1].dropLast()), index >= 0 {
+                    let key = Data(String(parts[0]).utf8)
+                    guard frame.locals[key] == nil, !storage.globalObjectAliases.contains(key),
+                          let binding = storage.global[key], binding.elements.count > 1,
+                          binding.elements.indices.contains(index),
+                          case .object(let handle) = binding.elements[index],
+                          storage.tables[handle] != nil || storage.lists[handle] != nil || storage.images[handle] != nil ||
+                              storage.movies[handle] != nil ||
+                              (storage.timers[handle].map(Self.isSaveScopedTimer) ?? false),
+                          try savedScopeName([handle], storage: storage, frame: frame) == loweredName else {
+                        throw ResourceError.rejected("saved_routine_scope_outside_profile")
+                    }
+                    return [handle]
+                }
+            }
+            let key = Data(loweredName.utf8)
             guard frame.locals[key] == nil, !storage.globalObjectAliases.contains(key),
                   let binding = storage.global[key], binding.elements.count == 1,
                   case .object(let handle) = binding.first,
                   storage.tables[handle] != nil || storage.lists[handle] != nil || storage.images[handle] != nil ||
+                      storage.movies[handle] != nil ||
                       (storage.timers[handle].map(Self.isSaveScopedTimer) ?? false),
-                  try savedScopeName([handle], storage: storage, frame: frame) == asciiLower(name) else {
+                  try savedScopeName([handle], storage: storage, frame: frame) == loweredName else {
                 throw ResourceError.rejected("saved_routine_scope_outside_profile")
             }
             return [handle]
@@ -109,7 +181,8 @@ extension ScriptMachine {
 
     /// Serialize the thread of a timed wait with resolved call sites. Other engine state
     /// belongs to subsequent sections of the save stream.
-    package func encodeTimedWaitThread(scriptPath requestedPath: String? = nil, readerOpaqueFields: Data, allowsIndexedLocals: Bool = false) throws -> Data {
+    package func encodeTimedWaitThread(scriptPath requestedPath: String? = nil, readerOpaqueFields: Data,
+                                      allowsIndexedLocals: Bool = false, slotHeaderVersion: Int32 = 10) throws -> Data {
         guard let wait = liveSaveWait else {
             throw ResourceError.rejected("save_thread_live_wait_outside_profile")
         }
@@ -177,7 +250,7 @@ extension ScriptMachine {
         let fields = try program.savedReaderFields(commandIndex: wait.commandIndex, anchor: anchor,
                                                    afterWaitCommand: wait.mode == 0 ? nil : wait.command)
         let replacements = try storage.replacementOrder.map { key -> (String, String, Int32) in
-            guard let rule = storage.replacementRules[key], rule.key.hasPrefix("^") else {
+            guard let rule = storage.replacementRules[key], rule.key.hasPrefix("^") || slotHeaderVersion == 11 else {
                 throw ResourceError.rejected("saved_reader_replacement_outside_profile")
             }
             return (rule.key, rule.value, 0)
@@ -218,7 +291,7 @@ extension ScriptMachine {
                 let callRecord = caller.document.records[destination - 1]
                 let prefix: String?
                 if callRecord.kind == .empty, let text = storage.noWordLineText,
-                   text == "\\subp," + (frame.entryLabel ?? ""), frame.parameterCount == nil {
+                   SaveReaderCursor.blankLinePrefixLabel(text) == frame.entryLabel, frame.parameterCount == nil {
                     prefix = text
                 } else if callRecord.command.map(asciiLower) == "sub" {
                     prefix = nil
@@ -323,7 +396,7 @@ extension ScriptMachine {
     /// Verify return cursors and active controls against the live, pinned
     /// execution frames before combining with donor state. This is a local
     /// structural check, not a claim about original-engine save equivalence.
-    package func validateTimedWaitReturnCursors(_ thread: Data) throws {
+    package func validateTimedWaitReturnCursors(_ thread: Data, slotHeaderVersion: Int32 = 10) throws {
         guard var pinned = repositoryForPreparation else { throw ResourceError.rejected("save_thread_catalog_required") }
         let cursor = try SaveReaderCursor(threadState: thread)
         guard cursor.routines.count == storage.frames.count else {
@@ -339,7 +412,8 @@ extension ScriptMachine {
                 throw ResourceError.rejected("save_thread_roundtrip_return_missing: frame=\(index)")
             }
             let (_, resolved, source, anchor, _, _) = try SaveReaderCursor.routineReturnPosition(
-                block, in: thread, repository: &pinned, emptyLineText: emptyPrefix)
+                block, in: thread, repository: &pinned, emptyLineText: emptyPrefix,
+                slotHeaderVersion: slotHeaderVersion)
             guard let resolved else {
                 throw ResourceError.rejected("save_thread_roundtrip_return_unresolved: frame=\(index)")
             }
@@ -389,13 +463,15 @@ extension ScriptMachine {
             let allBlocks = cursor.routines[index].controlBlocks
             let blocks = index == 0 ? allBlocks : Array(allBlocks.dropFirst())
             try Self.stageSavedFrameControls(program: caller.program, index: caller.index, anchor: caller.anchor,
-                blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: index)
+                blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: index,
+                slotHeaderVersion: slotHeaderVersion)
             guard staged.frames[index].controls == storage.frames[index].controls,
                   staged.frames[index].ifConditions == storage.frames[index].ifConditions else {
                 throw ResourceError.rejected("save_thread_roundtrip_controls_mismatch: frame=\(index)")
             }
         }
-        let active = try cursor.resolveResumeInstruction(in: thread, repository: &pinned)
+        let active = try cursor.resolveResumeInstruction(in: thread, repository: &pinned,
+                                                         slotHeaderVersion: slotHeaderVersion)
         let activePosition = try Self.mapSavedPosition((active.program, active.index, active.location), to: program)
         if let request = primarySaveRequest, activePosition.index != request.resumeIndex {
             throw ResourceError.rejected("primary_save_resume_instruction_mismatch: request=\(request.resumeIndex) actual=\(activePosition.index) wait=\(macExceptionBackupLiveWaitOverride?.commandIndex ?? -1)")
@@ -403,7 +479,8 @@ extension ScriptMachine {
         let last = storage.frames.count - 1
         let blocks = last == 0 ? cursor.routines[last].controlBlocks : Array(cursor.routines[last].controlBlocks.dropFirst())
         try Self.stageSavedFrameControls(program: program, index: activePosition.index, anchor: active.location,
-            blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: last)
+            blocks: blocks, state: thread, repository: &controlRepository, storage: &staged, frameIndex: last,
+            slotHeaderVersion: slotHeaderVersion)
         guard staged.frames[last].controls == storage.frames[last].controls,
               staged.frames[last].ifConditions == storage.frames[last].ifConditions else {
             throw ResourceError.rejected("save_thread_roundtrip_controls_mismatch: frame=\(last)")

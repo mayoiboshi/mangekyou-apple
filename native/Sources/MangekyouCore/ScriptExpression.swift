@@ -90,11 +90,12 @@ public indirect enum ScriptExpression: Sendable {
         }
     }
 
-    public func evaluate(read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
+    public func evaluate(secondTitleComparisons: Bool = false,
+                         read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
                          readIndexed: ((String, Int32) throws -> ScriptValue)? = nil,
                          writeIndexed: ((String, Int32, ScriptValue) throws -> Void)? = nil) throws -> ScriptValue {
         func evaluateChild(_ expression: ScriptExpression) throws -> ScriptValue {
-            try expression.evaluate(read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
+            try expression.evaluate(secondTitleComparisons: secondTitleComparisons, read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
         }
         func indexValue(_ expression: ScriptExpression) throws -> Int32 {
             let value = try evaluateChild(expression)
@@ -149,14 +150,15 @@ public indirect enum ScriptExpression: Sendable {
                 let equal = asciiLower(left).utf8.elementsEqual(asciiLower(right).utf8)
                 return .integer((op == "==" ? equal : !equal) ? 1 : 0)
             }
-            if op == "==", case .string(let left) = av, case .integer = bv, case .literal(let rightText) = b {
-                // Title 3 compares both descriptor text fields when the left
-                // operand is a string (0x52e8a6). The literal resolver at
-                // 0x52ec3c fills the integer cache and preserves its spelling.
-                return .integer(asciiLower(left).utf8.elementsEqual(asciiLower(rightText).utf8) ? 1 : 0)
+            if op == "==" || op == "!=", case .integer(let left) = av, case .string(let right) = bv {
+                let rightInt = Self.integerTextCache(right) ?? 0
+                return .integer((op == "==" ? left == rightInt : left != rightInt) ? 1 : 0)
             }
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
+            }
+            if secondTitleComparisons, let result = Self.secondComparison(av, op, bv) {
+                return result
             }
             guard let left = av.integer, let right = bv.integer else { throw ResourceError.rejected("unverified_string_or_object_operator") }
             let value: Int32
@@ -257,7 +259,7 @@ private struct ExpressionParser {
         else if token.kind == 0 {
             if token.text.first?.isNumber == true || token.text.first == "$" { left = .literal(token.text) }
             else {
-                guard token.text.range(of: #"^#?[\p{L}_][\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
+                guard token.text.range(of: #"^(?:##?[\p{L}\p{N}_]|[\p{L}_])[\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
                 else { throw ResourceError.rejected("object_or_non_scalar_identifier") }
                 left = .name(token.text)
             }

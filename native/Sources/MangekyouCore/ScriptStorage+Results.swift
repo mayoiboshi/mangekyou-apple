@@ -22,16 +22,36 @@ extension ScriptStorage {
         try validate()
     }
 
-    mutating func setButtonResults(handle: UInt64, label: String) throws {
+    mutating func setButtonResults(handle: UInt64, label: String, resultIndex: Int32 = 0) throws {
         clearResultBindings()
         global[Data("resultobj".utf8)] = ScriptBinding(elements: [.object(handle)])
         let strings = buttonUserStrings[handle] ?? [:]
         try setConfigResultArray((0..<4).map { .string(strings[$0] ?? ($0 == 0 ? label : "")) }, string: true)
-        try resultInteger(0)
+        try resultInteger(resultIndex)
     }
 
     /// Script-created bars use monotonic handles; their original manager appends
     /// new objects and gsc scans that list from index zero.
+    mutating func setButtonEventResultRegisters(handle: UInt64) throws {
+        let integerKey = Data("resultbtnint".utf8)
+        let stringKey = Data("resultbtnstr".utf8)
+        var integers = system[integerKey]?.elements ?? Array(repeating: .integer(0), count: 4)
+        var strings = system[stringKey]?.elements ?? Array(repeating: .string(""), count: 4)
+        guard integers.count == 4, strings.count == 4 else {
+            throw ResourceError.rejected("button_event_result_register_shape")
+        }
+        for index in 0..<4 {
+            guard integers[index].integer != nil, case .string = strings[index] else {
+                throw ResourceError.rejected("button_event_result_register_type")
+            }
+            integers[index] = .integer(buttonUserIntegers[handle]?[index] ?? 0)
+            strings[index] = .string(buttonUserStrings[handle]?[index] ?? "")
+        }
+        system[integerKey] = ScriptBinding(elements: integers)
+        system[stringKey] = ScriptBinding(elements: strings)
+        try validate()
+    }
+
     mutating func setBarChangeResults() throws {
         let match = bars.filter { $0.value.changeCyclesRemaining > 0 }.min { $0.key < $1.key }
         guard let (handle, bar) = match else {
@@ -57,6 +77,10 @@ extension ScriptStorage {
     }
 
     mutating func clearResultBindings() {
+        if isTitle02 {
+            clearSecondResultSlots()
+            return
+        }
         for name in ["resultstr", "resultint", "resultobj"] {
             global.removeValue(forKey: Data(name.utf8))
         }
@@ -114,7 +138,11 @@ extension ScriptStorage {
             throw ResourceError.rejected("saved_result_object_count")
         }
         let names = try results.map { value -> String in
-            guard case .object(let handle) = value, lists[handle] != nil || tables[handle] != nil else {
+            guard case .object(let handle) = value else {
+                throw ResourceError.rejected("saved_result_object_kind_unsupported")
+            }
+            if isTitle02 && handle == Self.nullHandle { return "" }
+            guard lists[handle] != nil || tables[handle] != nil else {
                 throw ResourceError.rejected("saved_result_object_kind_unsupported")
             }
             let candidates = global.keys.filter { key in

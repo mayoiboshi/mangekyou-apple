@@ -1,0 +1,253 @@
+import AVKit
+import Foundation
+import MangekyouCore
+import MangekyouMedia
+
+struct PlayerMovie: Sendable {
+    let url: URL
+    let directory: URL
+    static let maximumDuration: Double = 600
+    static let maximumSceneDuration: Double = 10
+    private static let maximumOutputBytes = 256 * 1024 * 1024
+
+    func remove() { try? FileManager.default.removeItem(at: directory) }
+
+    private struct ConversionExit: Error, CustomStringConvertible {
+        let status: Int32
+        var description: String { "player_media_conversion_failed: \(status)" }
+    }
+
+    static func captureFrame(in asset: AVAsset, at requested: CMTime) async throws -> (CGImage, CMTime) {
+        let generator = AVAssetImageGenerator(asset: asset)
+        let tolerance = CMTime(value: 1, timescale: 10)
+        generator.requestedTimeToleranceBefore = tolerance
+        generator.requestedTimeToleranceAfter = tolerance
+        let (frame, actual) = try await generator.image(at: requested)
+        try Task.checkCancellation()
+        let delta = CMTimeSubtract(actual, requested)
+        guard delta.isNumeric, CMTimeCompare(delta, tolerance) <= 0,
+              CMTimeCompare(delta, CMTimeMultiply(tolerance, multiplier: -1)) >= 0 else {
+            throw ResourceError.rejected("game_thread_cutin_frame_time_mismatch")
+        }
+        return (frame, actual)
+    }
+
+    static func prepare(_ request: ScriptMachine.MoviePlaybackRequest, assets: SafeDirectory, ffmpeg: URL) async throws -> Self {
+        try await prepare(resource: request.resource, assets: assets, ffmpeg: ffmpeg)
+    }
+
+    static func prepare(resource: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
+                        embeddedRange: (offset: Int, length: Int, sha256: String)? = nil) async throws -> Self {
+        let titleSound = ThirdDesktop.bundled && resource.sourceSHA256 == ThirdDesktop.mainTitle &&
+            embeddedRange?.sha256 == ThirdDesktop.introMovie
+        let includeAudio = embeddedRange == nil || titleSound
+        let mappings = ["-map", "0:v:0"] + (includeAudio ? ["-map", "0:a:0?"] : [])
+        // The verified Chinese ending has backwards audio timestamps. Its
+        // video timestamps and decoded audio sample count agree independently.
+        let preservesEndingTiming = embeddedRange == nil &&
+            resource.sourceSHA256 == "ba920c98e296e8f0d48ecd59141f81edc61f4eadad0509e69d63149d7e5fcb58"
+        let inputOptions = preservesEndingTiming ? ["-copyts"] : []
+        let audioFilter = preservesEndingTiming ? "asetpts=N/SR/TB" : "aresample=async=1"
+        // Keep the original sample clock through QuickTime. AAC would
+        // introduce a second lossy pass for the supplied Vorbis/Opus tracks.
+        let third = ThirdDesktop.bundled
+        let audio = includeAudio ? ["-af", audioFilter, "-c:a", third ? "alac" : "aac"] : []
+        let videoTiming = (third || preservesEndingTiming)
+            ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
+        // Theora carries trailing repeated pictures as zero-byte packets.
+        // Passthrough preserves all interior PTS but drops holds after the
+        // final coded frame. Pin only the two measured streams. tpad alone
+        // starts at the EOF timestamp and would count that gap twice.
+        let tail: [String]
+        if titleSound {
+            // 145 coded pictures, 48 repeated slots. Last slot is 192/24.
+            tail = ["-vf", "tpad=stop_mode=clone:stop=1,settb=1/24,setpts='if(lt(N,145),PTS,N+47)'"]
+        } else if third && embeddedRange == nil && resource.sourceSHA256 == ThirdDesktop.endingMovie {
+            // 2629 coded pictures, 95 repeats. Preserve slots 2721...2723.
+            tail = ["-vf", "tpad=stop_mode=clone:stop=3,settb=1/30,setpts='if(lt(N,2629),PTS,N+92)'"]
+        } else {
+            tail = []
+        }
+        let output = tail + ["-pix_fmt", "yuv420p"] + videoTiming + audio
+        let filename = third ? "movie.mov" : "movie.mp4"
+        let hardwareOptions = ["-c:v", "h264_videotoolbox"] + (third ? ["-b:v", "7M"] : [])
+        let softwareOptions = ["-c:v", "libx264", "-preset", "veryfast"] + (third ? ["-crf", "15"] : [])
+        let movie: Self
+        do {
+            movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: filename, embeddedRange: embeddedRange,
+                                inputOptions: inputOptions, options: mappings + hardwareOptions + output)
+        } catch let hardware as ConversionExit {
+            do {
+                movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: filename, embeddedRange: embeddedRange,
+                                    inputOptions: inputOptions, options: mappings + softwareOptions + output)
+            } catch let software as ConversionExit {
+                throw ResourceError.rejected("player_video_conversion_failed: hardware \(hardware.status), software \(software.status)")
+            }
+        }
+        do {
+            let duration = try await AVURLAsset(url: movie.url).load(.duration).seconds
+            try Task.checkCancellation()
+            try validateDuration(duration)
+            return movie
+        } catch {
+            movie.remove()
+            throw error
+        }
+    }
+
+    static func prepareSceneVideo(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Self {
+        let timing = ["-map", "0:v:0", "-an", "-fps_mode", "passthrough",
+                      "-enc_time_base:v", "demux", "-pix_fmt", "yuv420p"]
+        do {
+            return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "scene.mp4",
+                               durationLimit: maximumSceneDuration, byteLimit: 64 * 1024 * 1024, timeout: 15,
+                               options: timing + ["-c:v", "h264_videotoolbox"])
+        } catch is ConversionExit {
+            return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "scene.mp4",
+                               durationLimit: maximumSceneDuration, byteLimit: 64 * 1024 * 1024, timeout: 15,
+                               options: timing + ["-c:v", "libx264", "-preset", "veryfast"])
+        }
+    }
+
+    static func validateDuration(_ seconds: Double) throws {
+        guard seconds.isFinite, seconds > 0 else {
+            throw ResourceError.rejected("player_media_duration_invalid")
+        }
+        guard seconds <= maximumDuration else {
+            throw ResourceError.rejected("player_media_duration_limit")
+        }
+    }
+
+    static func prepareAudio(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Self {
+        // Some standalone title-03 Vorbis streams start with nonzero
+        // timestamps. On remux the edit list then cuts 128 decoded samples
+        // from the tail. Count decoded samples without changing their rate.
+        let clock = ThirdDesktop.bundled ? ["-af", "asetpts=round(N/SR/TB)"] : []
+        return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a",
+                           options: ["-map", "0:a:0"] + clock + ["-c:a", "alac"])
+    }
+
+    static func savedDirectBufferBytes(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Int {
+        // 0x59f792–0x59f7a2 constructs a mono, 16-bit, 44.1 kHz buffer.
+        let pcm = try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "probe.pcm",
+                              durationLimit: 10, byteLimit: 2 * 1024 * 1024, timeout: 15,
+                              options: ["-map", "0:a:0", "-ac", "1", "-ar", "44100", "-f", "s16le"])
+        defer { pcm.remove() }
+        return try SafeDirectory(pcm.directory).withFile("probe.pcm") { _, size in Int(size) }
+    }
+
+    private static func convert(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
+                                filename: String, embeddedRange: (offset: Int, length: Int, sha256: String)? = nil,
+                                inputOptions: [String] = [], durationLimit: Double = maximumDuration,
+                                byteLimit: Int = maximumOutputBytes, timeout: Int = 120,
+                                options: [String]) throws -> Self {
+        try Task.checkCancellation()
+        // Resolve the OS-owned temporary root before strict no-symlink traversal.
+        let temporaryPath = FileManager.default.temporaryDirectory.path
+        guard let canonical = temporaryPath.withCString({ realpath($0, nil) }) else {
+            throw ResourceError.system("player_media_temporary_root", errno)
+        }
+        let temporaryRoot = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+        free(canonical)
+        let folder = temporaryRoot.appendingPathComponent("mangekyou-private-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let movie = Self(url: folder.appendingPathComponent(filename), directory: folder)
+        do {
+            let inputName = "embedded.ogv"
+            let inputURL = folder.appendingPathComponent(inputName)
+            defer { if embeddedRange != nil { try? FileManager.default.removeItem(at: inputURL) } }
+            try assets.withFile(source.sourceFile) { sourceFD, size in
+                guard source.byteOffset == 0, size == source.byteLength,
+                      source.rangeSHA256 == source.sourceSHA256,
+                      try SafeDirectory.movieSHA256(fd: sourceFD, size: size) == source.sourceSHA256 else {
+                    throw ResourceError.rejected("player_media_source_changed")
+                }
+                try Task.checkCancellation()
+                if let range = embeddedRange {
+                    guard range.offset >= 0, (1...32 * 1024 * 1024).contains(range.length),
+                          Int64(range.offset) <= size, Int64(range.length) <= size - Int64(range.offset) else {
+                        throw ResourceError.rejected("player_embedded_video_range")
+                    }
+                    let bytes = try SafeDirectory.read(fd: sourceFD, offset: Int64(range.offset), count: range.length)
+                    guard bytes.starts(with: Data("OggS".utf8)), bytes.sha256Hex == range.sha256 else {
+                        throw ResourceError.rejected("player_embedded_video_identity")
+                    }
+                    try bytes.write(to: inputURL, options: .withoutOverwriting)
+                }
+                func runConverter(_ fd: Int32) throws {
+                    guard lseek(fd, 0, SEEK_SET) == 0 else {
+                        throw ResourceError.rejected("player_media_source_seek_failed")
+                    }
+                    let process = Process()
+                    process.executableURL = ffmpeg
+                    if ThirdDesktop.bundled { ThirdDecoder.configure(process, ffmpeg: ffmpeg) }
+                    process.arguments = ["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "fd",
+                                         "-fd", "0"] + inputOptions + ["-i", "fd:"] + options +
+                        ["-t", String(durationLimit + 1), "-fs", String(byteLimit), movie.url.path]
+                    process.standardInput = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+                    process.standardOutput = FileHandle.nullDevice
+                    process.standardError = FileHandle.nullDevice
+                    let done = DispatchSemaphore(value: 0)
+                    process.terminationHandler = { _ in done.signal() }
+                    try Task.checkCancellation()
+                    do { try process.run() }
+                    catch { throw ResourceError.rejected("player_media_converter_launch_failed: \(error.localizedDescription)") }
+                    let deadline = DispatchTime.now() + .seconds(timeout)
+                    while done.wait(timeout: min(deadline, .now() + .milliseconds(100))) == .timedOut {
+                        if Task.isCancelled || DispatchTime.now() >= deadline {
+                            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                            process.waitUntilExit()
+                            try Task.checkCancellation()
+                            throw ResourceError.rejected("player_media_conversion_timeout")
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard process.terminationStatus == 0 else {
+                        throw ConversionExit(status: process.terminationStatus)
+                    }
+                }
+                if embeddedRange != nil {
+                    try SafeDirectory(folder).withFile(inputName) { fd, _ in try runConverter(fd) }
+                } else {
+                    try runConverter(sourceFD)
+                }
+            }
+            let output = try SafeDirectory(folder)
+            do {
+                try output.withFile(filename) { _, size in
+                    guard size > 0 else { throw ResourceError.rejected("player_media_output_empty") }
+                    guard size < Int64(byteLimit) else {
+                        throw ResourceError.rejected("player_media_output_limit")
+                    }
+                }
+            } catch ResourceError.system(_, let code) where code == ENOENT {
+                throw ResourceError.rejected("player_media_output_missing")
+            }
+            let sampledEnding = ThirdDesktop.check == "journey" && filename == "movie.mov" &&
+                source.rangeSHA256 == ThirdDesktop.endingMovie
+            if ThirdDesktop.check == "live" || sampledEnding,
+               let folder = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_METRICS"],
+               filename == "movie.mov" || filename == "sound.m4a" {
+                // The verifier creates this private, temporary directory
+                // inside the test profile and removes it after comparison.
+                let destination = URL(fileURLWithPath: folder, isDirectory: true)
+                let parent = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+                guard destination.deletingLastPathComponent().path == parent.path,
+                      destination.resolvingSymlinksInPath().path == destination.path,
+                      destination.lastPathComponent.hasPrefix("av-check-") else {
+                    throw ResourceError.rejected("third_metrics_directory")
+                }
+                let name = (embeddedRange?.sha256 ?? source.rangeSHA256) + "." + movie.url.pathExtension
+                let target = destination.appendingPathComponent(name)
+                if !FileManager.default.fileExists(atPath: target.path) {
+                    try FileManager.default.copyItem(at: movie.url, to: target)
+                }
+            }
+            return movie
+        } catch {
+            movie.remove()
+            throw error
+        }
+    }
+}

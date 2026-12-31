@@ -35,12 +35,10 @@ extension ScriptMachine {
             let nonDrawingReasons: [String: Int]
             let textLayers: Int
             let textLayersWithoutCoverage: Int
-            let pendingButtonTextProjectionCandidates: Int
 
             package init(rasterLayers: Int, motionLayers: Int, staticInterfaceFallbacks: Int, nonDrawingLayers: Int,
                          nonDrawingReasons: [String: Int],
-                         textLayers: Int, textLayersWithoutCoverage: Int,
-                         pendingButtonTextProjectionCandidates: Int = 0) {
+                         textLayers: Int, textLayersWithoutCoverage: Int) {
                 self.rasterLayers = rasterLayers
                 self.motionLayers = motionLayers
                 self.staticInterfaceFallbacks = staticInterfaceFallbacks
@@ -48,7 +46,6 @@ extension ScriptMachine {
                 self.nonDrawingReasons = nonDrawingReasons
                 self.textLayers = textLayers
                 self.textLayersWithoutCoverage = textLayersWithoutCoverage
-                self.pendingButtonTextProjectionCandidates = pendingButtonTextProjectionCandidates
             }
         }
 
@@ -143,7 +140,8 @@ extension ScriptMachine {
     package var verifiedEmptyImageResourceCounts: (total: Int, active: Int) {
         guard let boundary = saveResumeBoundary else { return (0, 0) }
         let emptyOffsets = Set((boundary.savedImageResourceChecks ?? []).compactMap { check in
-            check.resource.resolution == "empty_filename_and_no_serialized_texture_slots"
+            check.resource.resolution == "empty_filename_and_no_serialized_texture_slots" ||
+            check.resource.resolution == "empty_filename_and_verified_clear"
                 ? check.objectDecodedOffset : nil
         })
         let active = (boundary.savedImageVisibility ?? []).count {

@@ -1,12 +1,5 @@
 import Foundation
 
-package struct Title03LocalResearchCheckpointMenuSlot: Sendable {
-    package let menuName: String
-    package let fileName: String
-    package let sha256: String
-    package let resumeLocation: ScriptLocation
-}
-
 struct ScriptBinding: Sendable {
     var elements: [ScriptValue]
     var explicitArray = false
@@ -45,31 +38,28 @@ struct ScriptFrame: Sendable {
 
 /// Explicit experimental storage profile; does not reproduce native object ownership/ABI.
 struct ScriptStorage: Sendable {
+    // Keep the earlier script dialect local to its verified configuration.
+    var isTitle02 = false
     var visualTicks: Int64 = 0
     var drawRequestCount: Int32?
     static let cameraHandle = UInt64.max-8
     private static let cameraName = Data("camex".utf8)
     var cameraGeneratorFilterRequests: [String] = []
-    var cameraGeneratorFilterStates: [GeneratorRequest?] = []
-    var cameraGeneratorRequests: [Int32: GeneratorRequest] = [:]
-    // The native process fills this 1024-entry BSS table from its startup RNG.
-    // Generate it lazily and retain it across value snapshots of this machine.
-    var nativeTGeneratorRandomTable: [UInt32]? = nil
-
-    var cameraPlacementRequest: CameraPlacementRequest?
-    var cameraEasingState = CameraEasingState()
-    var cameraColorState = CameraColorState()
-    // FUN_0051e798 initializes the shared camera object before script commands.
-    var cameraMotion: (mode: Int32, strength: Int32)? = (mode: 1, strength: 100)
-    var cameraBlendMode: Int32? = 0
+    var v11Camera = V11CameraSaveState()
+    var cameraMotion: (mode: Int32, strength: Int32)?
+    var cameraBlendMode: Int32?
     var cameraTextureFilter: UInt8 = 0
-    var cameraTextureFilterKnown = true
-    var cameraPriorities: (lower: Int32, upper: Int32)? = (lower: -2000, upper: 999)
+    var cameraPriorities: (lower: Int32, upper: Int32)?
     var cameraInitialized = false
+    var captureResearchCameraRequests = false
+    var researchCameraRequestSamples: [ResearchCameraRequestSample] = []
+    var researchCameraRequestSamplesOmitted = 0
+
     static let replacementHandle = UInt64.max-7
     private static let replacementName = Data("rep".utf8)
     var exceptTextPrefix: String?
     var noWordLineText: String?
+    var replacementEnabled = true
     var replacementOrder: [Data] = []
     var replacementRules: [Data: ReplacementRule] = [:]
 
@@ -89,7 +79,6 @@ struct ScriptStorage: Sendable {
     }
     var directSoundChannels: [UInt64: DirectSoundChannel] = [:]
     var directSoundChannelCount: Int32 = 16
-    var title03InitialCursor: SaveLegacyScenePair.InitialCursor?
     static func directSoundIndex(_ handle: UInt64) -> Int32? {
         guard isDirectSoundHandle(handle) else { return nil }
         return Int32(directSoundBase - handle)
@@ -97,15 +86,24 @@ struct ScriptStorage: Sendable {
     static func directSoundHandle(_ index: Int) -> UInt64 {
         directSoundBase - UInt64(index)
     }
-    var soundChannels: [UInt64: SoundChannel] = [:]
+    // Keep the same active-stream projection used by the instruction
+    // transition audit. Sound-channel mutations update it at their source.
+    private(set) var activeStreamMask: UInt32 = 0
+    var soundChannels: [UInt64: SoundChannel] = [:] {
+        didSet {
+            var mask: UInt32 = 0
+            for (handle, channel) in soundChannels where channel.playing {
+                if let index = Self.streamChannelIndex(handle) { mask |= UInt32(1) << UInt32(index) }
+            }
+            activeStreamMask = mask
+        }
+    }
     // Keep transient changes visible even when a later instruction clears the
     // filter before the host gets control back.
     var activeStreamFilterApplicationUnverified = false
     // Records outside the saved bank have no reconstructed string state.
     var unknownStreamFieldsOnRestore = false
 
-    var title03GraphicsKnown = false
-    var title03PresentationAtRest = false
     static let effectHandle = UInt64.max-3
     private static let effectName = Data("eff".utf8)
     // Requested solid-color transition for the headless scene.
@@ -113,6 +111,8 @@ struct ScriptStorage: Sendable {
     var effectFillColor: UInt32?
     var effectCapturePriority: Int32?
     var effectField5F: UInt8?
+    var effectVolumeType: Int32?
+    var effectVolume: Int32?
     var fadeInMode: Int32?
     var fadeInDuration: Int32?
     var fadeInStartTick: Int64?
@@ -145,10 +145,8 @@ struct ScriptStorage: Sendable {
     static let dialogHandle = UInt64.max-39
     private static let dialogName = Data("dlgs".utf8)
     var fileLogPaths: [String] = []
-    var legacyFileLogPathSlots: [String]?
     var fileLogValues: [Data: Int32] = [:]
     var fileLogLocked: Bool?
-
     var timers: [UInt64: TimerObject] = [:]
     var systemReleaseArgument = ""
     var restoredSystemSkip: Bool?
@@ -175,12 +173,15 @@ struct ScriptStorage: Sendable {
     private static let skipLockName = Data("_lkskip".utf8)
     private static let autoLockName = Data("_lkauto".utf8)
     private static let screenLockName = Data("_lkscreen".utf8)
+    static let savedBuiltinScalarNames: Set<Data> = [
+        screenLockName, saveLockName, loadLockName, autoLockName, skipLockName,
+        soundEffectTypeName, linearMotionName, outQuartName
+    ]
     var systemNameSlots = Array(repeating: "", count: 7)
     var serializedMemoryCheckpoints: [SaveEngineState.MemoryCheckpoint] = []
 
     var thumbnailPriorities: (Int32, Int32)?
-    // V5 stores the native ANSI bytes. Empty bytes clear the registration.
-    var systemFrameEventName: Data?
+    var systemFrameEvent: ScriptLocation?
     // The reset at 0x6aef06 clears both fields, then 0x6aef33 sets only the main lock.
     var systemLockMask: Int32 = 0x0fff_ffff
     var systemCustomLockMask: Int32 = 0
@@ -192,40 +193,46 @@ struct ScriptStorage: Sendable {
     private static let systemKeyName = Data("skey".utf8)
     var mouseGestureMode: Int32?
     var swipeSettings: (mode: Int32, option: Int32)?
-    struct SystemKeyBinding: Sendable {
-        let name: String
-        let target: String?
-        var legacyNumericText = "0"
-        var legacyExtraText = ""
-    }
     var systemKeyEnabled: Bool?
-    var systemKeyBindings: [Int32: SystemKeyBinding] = [:]
-    // The V5 key writer visits its registration list in insertion order.
-    var title03SystemKeyOrder: [Int32]?
+    var systemKeyBindings: [Int32: (name: String, target: String?)] = [:]
     static let temporaryDataHandle = UInt64.max-44
     static let memoryDataHandle = UInt64.max-45
     private static let memoryDataName = Data("mdat".utf8)
     private static let temporaryDataName = Data("tdat".utf8)
     static let saveDataHandle = UInt64.max
+    static let systemDataHandle = UInt64.max - 47
+    private static let systemDataName = Data("sdat".utf8)
+    static let pathHandle = UInt64.max - 48
+    private static let pathName = Data("path".utf8)
+    static let imagePoolHandle = UInt64.max - 49
+    static let imagePoolName = Data("ppngpool".utf8)
+    // Static v11 VMT evidence confirms generic objd serialization for these
+    // singleton types, but not their script methods. Expose opaque identity
+    // candidates only while inspecting/restoring a v11 slot; normal playback
+    // continues to report the names as unbound.
+    static let v11OpaqueBuiltinIdentityTypes: Set<String> = ["cam", "clip", "csr", "ext", "reg", "scsr", "twitter"]
+    private static let v11OpaqueBuiltinNames = v11OpaqueBuiltinIdentityTypes.sorted().map { Data($0.utf8) }
+    private static let v11OpaqueBuiltinHandleBase = UInt64.max - 64
+    var allowSavedV11OpaqueBuiltinIdentityCandidates = false
+
+    static func v11OpaqueBuiltinHandle(for name: Data) -> UInt64? {
+        guard let index = v11OpaqueBuiltinNames.firstIndex(of: name) else { return nil }
+        return v11OpaqueBuiltinHandleBase - UInt64(index)
+    }
     private static let configName = Data("cfg".utf8)
     private static let saveDataName = Data("dat".utf8)
     // Read-only slot names admitted by the host for this session.
     var sessionSaveNames: Set<Data> = []
     var sessionSaveMetadata: [Data: (strings: [String], time: DateComponents?)] = [:]
     var sessionSaveThumbnails: [Data: ScriptLocation] = [:]
-    var localResearchCheckpointMenuSlots: [Data: Title03LocalResearchCheckpointMenuSlot] = [:]
-    var selectedLocalResearchCheckpointMenuSlot: Data?
-    var confirmedLocalResearchCheckpointMenuSlot: Data?
-    var localResearchCheckpointMenuAnswer: Bool?
 
     var globalObjectAliases: Set<Data> = []
     // Preserve only reference text explicitly supplied at assignment. A nil
     // entry means the object was assigned by handle and its spelling is unknown.
     var globalAliasReferences: [Data: [String?]] = [:]
-    // Recorded only when an executed gvar obj[index] declaration has one slot.
-    // V5 does not serialize this singleton-array bit on alias records.
-    var legacySingletonGlobalObjectAliasArrayDeclarations: [Data: ScriptLocation] = [:]
     var system: [Data: ScriptBinding] = [:]
+    var readOnlySystemBank: ReadOnlySystemBank?
+
     // Local adapters for TScriptRoutineResult fields, not declarations from a system-data table.
     var transientButtonResultNames: Set<Data> = []
     var configuration: ScriptTable?
@@ -250,24 +257,6 @@ struct ScriptStorage: Sendable {
     var frames: [ScriptFrame] = [ScriptFrame(returnIndex: nil)]
     var tables: [UInt64: ScriptTable] = [:]
     var lists: [UInt64: ScriptStringList] = [:]
-    var localRestoreTextObjectPreviewSources: [String: Data] = [:]
-    // v5 stores the owned object's evaluated instance name in each routine
-    // scope slot. Only scalar declarations have an established name here;
-    // indexed declarations retain an unresolved base so collisions fail closed.
-    var legacyObjectInstanceNamesByHandle: [UInt64: String] = [:]
-    var legacyUnresolvedInstanceBasesByHandle: [UInt64: Data] = [:]
-    struct LegacyArrayOwnerNameCandidate: Sendable {
-        let baseName: String
-        let contextIndex: Int32
-        let elementIndex: Int32
-        let status: EvidenceStatus = .inferred
-
-        var serializedName: String { "\(contextIndex)_\(baseName),\(elementIndex)" }
-    }
-    // FUN_00531f74 constructs indexed owner names from a context, base name,
-    // and element index. The global context value is not available in the
-    // current CLI state, so global arrays retain this explicit inferred candidate.
-    var legacyArrayOwnerNameCandidatesByHandle: [UInt64: LegacyArrayOwnerNameCandidate] = [:]
     var placementTransitions: [UInt64: PlacementTransition] = [:]
 
     var movies: [UInt64: MovieObject] = [:]
@@ -283,14 +272,6 @@ struct ScriptStorage: Sendable {
     var buttonScriptTargets: [UInt64: String] = [:]
     var buttonVolumeType: [UInt64: Int32] = [:]
     var buttonResourceNames: [UInt64: String] = [:]
-    var buttonLegacySerializedResourceNames: [UInt64: String] = [:]
-    var buttonResourceNameSources: [UInt64: String] = [:]
-    var buttonDrawGates: [UInt64: Bool] = [:]
-    static let title03ButtonTailByteCount = 0x84
-    static let title03ButtonClickCountdownOffset = 2
-    static let title03ButtonClickCountdownStart: UInt8 = 4
-    var buttonLegacyClickCountdowns: [UInt64: UInt8] = [:]
-    var buttonLegacyTailUnknown: Set<UInt64> = []
     var enabledButtons: Set<UInt64> = []
     var buttonInputMasks: [UInt64: Int32] = [:]
     var buttonOutputMasks: [UInt64: Int32] = [:]
@@ -298,7 +279,6 @@ struct ScriptStorage: Sendable {
     // Older saved button records have not been mapped to these state bytes.
     var unknownSavedButtonLocks: Set<UInt64> = []
     var unknownSavedButtonChecks: Set<UInt64> = []
-
     var buttonResourceMemberCounts: [UInt64: Int] = [:]
     var buttonHasExtendedContainerMetadata: Set<UInt64> = []
     var buttonSelectedMembers: [UInt64: Int32] = [:]
@@ -306,18 +286,6 @@ struct ScriptStorage: Sendable {
     var buttonLayerAuxiliaryFlags: [UInt64: [UInt8]] = [:]
     var buttonSavedLayerTimeSnapshots: [UInt64: ImageObject.SavedLayerTimeSnapshot] = [:]
     var buttonActionSelectionUnknown: Set<UInt64> = []
-
-    /// Hashes global object-binding names that contain one button handle, without
-    /// exposing the script names in private availability reports.
-    func globalObjectOwnerKeySHA256s(for handle: UInt64) -> [String] {
-        global.compactMap { key, binding in
-            let ownsHandle = binding.elements.contains { value in
-                if case .object(let candidate) = value { return candidate == handle }
-                return false
-            }
-            return ownsHandle ? key.sha256Hex : nil
-        }.sorted()
-    }
 
     func scriptObjectArrayCount(_ raw: String) throws -> Int32 {
         let key = Data(asciiLower(raw).utf8)
@@ -339,8 +307,10 @@ struct ScriptStorage: Sendable {
     var buttonExtendedScalarValues: [UInt64: [Int: Int32]] = [:]
     var buttonTextBounds: [UInt64: [Int32]] = [:]
     var unknownSavedButtonText: Set<UInt64> = []
+    var savedButtonTextCandidateChecks: [SavedButtonTextCandidateCheck] = []
     var savedButtonTextOpaque: [UInt64: SavedButtonTextOpaque] = [:]
     var dirtySavedButtonText: Set<UInt64> = []
+
     var buttonCheckVisual: [UInt64: UInt8] = [:]
     var buttonMI: Set<UInt64> = []
     var buttonTabOrder: [UInt64: Int32] = [:]
@@ -351,8 +321,6 @@ struct ScriptStorage: Sendable {
     var buttonPlacement: [UInt64: [Int32]] = [:]
     var buttonSounds: [UInt64: [Int32: ScriptLocation]] = [:]
     var buttonSoundNames: [UInt64: [Int32: String]] = [:]
-    var buttonSoundNameSources: [UInt64: [Int32: String]] = [:]
-    var buttonLegacySerializedSoundNames: [UInt64: [Int32: String]] = [:]
     var buttonImages: [UInt64: [Int32: ScriptLocation]] = [:]
     var buttonImageNames: [UInt64: [Int32: String]] = [:]
     var buttonResources: [UInt64: ScriptLocation] = [:]
@@ -414,6 +382,11 @@ struct ScriptStorage: Sendable {
         if name == Self.memoryDataName { return .object(Self.memoryDataHandle) }
         if name == Self.temporaryDataName { return .object(Self.temporaryDataHandle) }
         if name == Self.saveDataName { return .object(Self.saveDataHandle) }
+        if name == Self.systemDataName, readOnlySystemBank != nil { return .object(Self.systemDataHandle) }
+        if name == Self.pathName { return .object(Self.pathHandle) }
+        if name == Self.imagePoolName { return .object(Self.imagePoolHandle) }
+        if allowSavedV11OpaqueBuiltinIdentityCandidates,
+           let handle = Self.v11OpaqueBuiltinHandle(for: name) { return .object(handle) }
         guard let value = frames.last?.locals[name] ?? global[name] ?? system[name]
         else { throw ResourceError.unboundScalarNameSHA256(name.sha256Hex) }
         return value.first
@@ -437,13 +410,11 @@ struct ScriptStorage: Sendable {
             return .integer(parameters[Int(index)])
         }
         guard name != Self.configName && name != Self.saveDataName && name != Self.systemKeyName && name != Self.systemName else { throw ResourceError.rejected("object_index_outside_profile") }
-        guard let binding = frames.last?.locals[name] ?? global[name] ?? system[name]
-        else {
-            // The native thread initializes all sixteen result registers to
-            // zero or an empty string even when no command has written them.
-            if (0..<16).contains(index), name == Data("resultint".utf8) { return .integer(0) }
-            if (0..<16).contains(index), name == Data("resultstr".utf8) { return .string("") }
-            throw ResourceError.unboundScalarNameSHA256(name.sha256Hex)
+        guard let binding = frames.last?.locals[name] ?? global[name] ?? system[name] else {
+            // Fifth title 0x6c4894 zeroes the existing integer result slots.
+            // Our sparse representation drops an empty result bank instead.
+            if name == Data("resultint".utf8), (0..<16).contains(index) { return .integer(0) }
+            throw ResourceError.unboundIndexedNameSHA256(name.sha256Hex, index)
         }
         if case .object(let handle) = binding.first, !globalObjectAliases.contains(name), !((frames.last?.objectAliases.contains(name)) ?? false), name != Data("resultobj".utf8), !buttons.contains(handle), messages[handle] == nil, tables[handle] == nil, images[handle] == nil, bars[handle] == nil,
            lists[handle] == nil || (binding.elements.count == 1 && !binding.explicitArray) {
@@ -505,91 +476,19 @@ struct ScriptStorage: Sendable {
         }
     }
 
-    private static func isLegacyNamedObjectType(_ type: String) -> Bool {
-        ["table", "list", "img", "simg", "btn", "sbtn", "msg", "bar", "timer", "theora"]
-            .contains(asciiLower(type))
-    }
-
-    private mutating func registerLegacyInstanceNames(_ values: [ScriptValue], rawName: String,
-                                                      type: String, scalar: Bool,
-                                                      inferredArrayContext: Int32?) {
-        guard Self.isLegacyNamedObjectType(type) else { return }
-        let unresolvedBase = Data(asciiLower(rawName).utf8)
-        for (index, value) in values.enumerated() {
-            guard case .object(let handle) = value, handle != Self.nullHandle else { continue }
-            if scalar {
-                legacyObjectInstanceNamesByHandle[handle] = rawName
-                legacyUnresolvedInstanceBasesByHandle.removeValue(forKey: handle)
-                legacyArrayOwnerNameCandidatesByHandle.removeValue(forKey: handle)
-            } else {
-                legacyUnresolvedInstanceBasesByHandle[handle] = unresolvedBase
-                if let inferredArrayContext, let elementIndex = Int32(exactly: index) {
-                    legacyArrayOwnerNameCandidatesByHandle[handle] = .init(baseName: rawName,
-                        contextIndex: inferredArrayContext, elementIndex: elementIndex)
-                } else {
-                    legacyArrayOwnerNameCandidatesByHandle.removeValue(forKey: handle)
-                }
-            }
-        }
-    }
-
-    func legacyObjectOwnerIdentity(for handle: UInt64,
-                                   allowInferredArrayName: Bool = false) throws -> (name: String, status: EvidenceStatus) {
-        if handle == Self.systemHandle { return ("0_sys,0", .verified) }
-        let name: String
-        let status: EvidenceStatus
-        if let identity = legacyObjectInstanceNamesByHandle[handle], !identity.isEmpty {
-            name = identity
-            status = .verified
-        } else if allowInferredArrayName,
-                  let candidate = legacyArrayOwnerNameCandidatesByHandle[handle] {
-            name = candidate.serializedName
-            status = candidate.status
-        } else {
-            throw ResourceError.rejected("legacy_scope_write_identity_missing")
-        }
-        let key = Data(asciiLower(name).utf8)
-        let sameNamedOwners = legacyObjectInstanceNamesByHandle.contains { entry in
-            entry.key != handle && Data(asciiLower(entry.value).utf8) == key
-        } || legacyArrayOwnerNameCandidatesByHandle.contains { entry in
-            entry.key != handle && Data(asciiLower(entry.value.serializedName).utf8) == key
-        }
-        let unresolvedArrayOwner = legacyUnresolvedInstanceBasesByHandle.contains { entry in
-            guard entry.key != handle,
-                  legacyArrayOwnerNameCandidatesByHandle[entry.key] == nil else { return false }
-            if case .inferred = status,
-               let candidate = legacyArrayOwnerNameCandidatesByHandle[handle] {
-                return entry.value == Data(asciiLower(candidate.baseName).utf8)
-            }
-            return entry.value == key
-        }
-        guard !sameNamedOwners, !unresolvedArrayOwner,
-              Data(asciiLower(name).utf8) != Data("0_sys,0".utf8) else {
-            throw ResourceError.rejected("legacy_saved_object_identity_collision")
-        }
-        return (name, status)
-    }
-
-    func legacyScopeFields(for frame: ScriptFrame) throws -> [String] {
-        for handle in frame.tableScope where handle != Self.systemHandle {
-            _ = try legacyObjectOwnerIdentity(for: handle)
-        }
-        return try frame.legacyScopeFields(instanceNames: legacyObjectInstanceNamesByHandle)
-    }
-
-    @discardableResult mutating func declare(_ raw: String, category: String, type: String, count: Int = 1,
-                                             validateAfter: Bool = true, explicitArray: Bool = false,
-                                             title03ButtonDefaults: Bool = false) throws -> Bool {
+    @discardableResult mutating func declare(_ raw: String, category: String, type: String, count: Int = 1, validateAfter: Bool = true, explicitArray: Bool = false) throws -> Bool {
         guard (1...4096).contains(count) else { throw ResourceError.rejected("array_element_count_limit") }
         guard !["theora","timer"].contains(type) || count == 1 else { throw ResourceError.rejected("object_array_outside_profile") }
-        guard raw.utf8.count <= 4096, Self.isDecimalDeclarationName(raw,category: category,type: type) || raw.range(of: #"^#?[\p{L}_][\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
+        guard raw.utf8.count <= 4096, Self.isDecimalDeclarationName(raw,category: category,type: type) || raw.range(of: #"^(?:##?[\p{L}\p{N}_]|[\p{L}_])[\p{L}\p{N}_]*$"#, options: .regularExpression) != nil
         else { throw ResourceError.rejected("non_scalar_declaration_name") }
         guard ["int","str","table","list","img","simg","theora","btn","sbtn","bar","obj","msg","timer"].contains(type) else { throw ResourceError.rejected("declaration_type_outside_profile") }
         guard category != "svar" || ["int","str"].contains(type) else { throw ResourceError.rejected("system_object_declaration_outside_profile") }
         guard type != "obj" || category == "gvar" || (category == "var" && count == 1) else {
             throw ResourceError.rejected("object_alias_declaration_outside_profile")
         }
-        guard type != "msg" || category == "gvar" else {
+        // Fifth title 0x6d8b1e selects the frame-local declaration path.
+        guard type != "msg" || category == "gvar" ||
+                (category == "var" && count == 1 && !explicitArray) else {
             throw ResourceError.rejected("message_declaration_outside_profile")
         }
         // 0x69d048 tests the visible lookup category before allocating a binding.
@@ -659,26 +558,13 @@ struct ScriptStorage: Sendable {
                 nextObject += 1
             case "theora":
                 guard movies.count < 32 else { throw ResourceError.rejected("movie_object_limit") }
-                value = .object(nextObject); movies[nextObject] = MovieObject(); nextObject += 1
+                value = .object(nextObject)
+                movies[nextObject] = MovieObject()
+                savedObjectBaseWords[nextObject] = 0
+                nextObject += 1
             default: throw ResourceError.rejected("declaration_type_outside_profile")
             }
             elements = Array(repeating: value,count: count)
-        }
-        if title03ButtonDefaults, ["btn", "sbtn"].contains(type) {
-            for value in elements {
-                guard case .object(let handle) = value else { continue }
-                // The title-three TButton constructor's final inherited callback sets
-                // both scene gates to one; `d` changes only the input-enabled model.
-                buttonDrawGates[handle] = true
-                enabledButtons.insert(handle)
-                buttonLegacyClickCountdowns[handle] = 0
-                buttonLegacyTailUnknown.remove(handle)
-            }
-        }
-        if Self.isLegacyNamedObjectType(type) {
-            registerLegacyInstanceNames(elements, rawName: raw, type: type,
-                scalar: count == 1 && !explicitArray,
-                inferredArrayContext: category == "gvar" ? 0 : nil)
         }
         let binding = ScriptBinding(elements: elements, explicitArray: explicitArray)
         if category == "var" { frames[i].locals[name] = binding }
@@ -710,18 +596,7 @@ struct ScriptStorage: Sendable {
         }
         let oldCount = binding.elements.count
         if count > oldCount {
-            let added = try allocateVisualObjects(objectType, count: count - oldCount)
-            binding.elements += added
-            let unresolvedBase = Data(asciiLower(raw).utf8)
-            for (index, value) in added.enumerated() {
-                guard case .object(let handle) = value else { continue }
-                legacyUnresolvedInstanceBasesByHandle[handle] = unresolvedBase
-                let elementIndex = oldCount + index
-                if let elementIndex = Int32(exactly: elementIndex) {
-                    legacyArrayOwnerNameCandidatesByHandle[handle] = .init(baseName: raw,
-                        contextIndex: 0, elementIndex: elementIndex)
-                }
-            }
+            binding.elements += try allocateVisualObjects(objectType, count: count - oldCount)
         } else if count < oldCount {
             let removed = Set(binding.elements.dropFirst(count).compactMap { value -> UInt64? in
                 guard case .object(let handle) = value else { return nil }
@@ -749,8 +624,136 @@ struct ScriptStorage: Sendable {
     }
     func lookupCategory(_ raw: String) -> Int32 {
         let key = Data(asciiLower(raw).utf8)
+        if key == Self.pathName || key == Self.imagePoolName || (key == Self.systemDataName && readOnlySystemBank != nil) { return 1 }
         return frames.last?.locals[key] != nil ? 3 : global[key] != nil ? 2 : (system[key] != nil || key == Self.cameraName || key == Self.replacementName || key == Self.inputName || key == Self.configName || key == Self.temporaryDataName || key == Self.memoryDataName || key == Self.saveDataName || key == Self.miscName || key == Self.dialogueLogName || key == Self.lineLogName || key == Self.fileLogName || key == Self.dialogName || key == Self.systemKeyName || key == Self.systemName || key == Self.saveLockName || key == Self.loadLockName || key == Self.skipLockName || key == Self.autoLockName || key == Self.screenLockName || key == Self.soundEffectTypeName || key == Self.outQuartName || key == Self.linearMotionName || key == Self.effectName || key == Self.soundName || key == Self.directSoundName) ? 1 : 0
     }
+    mutating func deleteGlobalBinding(_ name: String, allowLocalList: Bool = false) throws {
+        let key = Data(asciiLower(name).utf8)
+        // 0x69f03a returns without deleting when lookup finds no binding.
+        if lookupCategory(name) == 0 { return }
+        if let local = frames.last?.locals[key] {
+            let frame = frames.count - 1
+            if local.elements.contains(where: { $0.typeName == "object" }) {
+                // The native local-frame deletion path (0x69f074) also handles the
+                // temporary image allocated by the log jump's load transition.
+                guard local.elements.count == 1, !local.explicitArray,
+                      case .object(let handle) = local.first,
+                      images[handle] != nil || messages[handle] != nil || (allowLocalList && lists[handle] != nil),
+                      !frames[frame].objectAliases.contains(key),
+                      !global.values.contains(where: { $0.elements.contains(.object(handle)) }),
+                      !frames.contains(where: { scope in
+                          scope.objectParameterNames.values.contains(handle) || scope.objectAliases.contains {
+                              scope.locals[$0]?.elements.contains(.object(handle)) == true
+                          }
+                      }) else {
+                    throw ResourceError.rejected("delete_local_object_outside_profile")
+                }
+                removeOwnedObjects([handle])
+            }
+            frames[frame].locals.removeValue(forKey: key)
+            return
+        }
+        guard frames.last?.locals[key] == nil, let binding = global[key] else {
+            throw ResourceError.rejected("delete_requires_global_binding")
+        }
+        if globalObjectAliases.remove(key) != nil {
+            globalAliasReferences.removeValue(forKey: key)
+            global.removeValue(forKey: key)
+            deletedGlobalBindings.insert(key)
+            return
+        }
+        let handles = binding.elements.compactMap { value -> UInt64? in
+            if case .object(let handle) = value { return handle }
+            return nil
+        }
+        guard handles.allSatisfy({ images[$0] != nil || movies[$0] != nil || buttons.contains($0)
+            || messages[$0] != nil || timers[$0] != nil || tables[$0] != nil || lists[$0] != nil || bars[$0] != nil }) else {
+            throw ResourceError.rejected("delete_object_type_outside_profile")
+        }
+        global.removeValue(forKey: key)
+        deletedGlobalBindings.insert(key)
+        removeOwnedObjects(Set(handles))
+    }
+
+    mutating func releaseLocalMessages(fromFrame first: Int) {
+        var removed = Set<UInt64>()
+        for frame in frames.dropFirst(first) {
+            for (name, binding) in frame.locals where !frame.objectAliases.contains(name) {
+                for case .object(let handle) in binding.elements where messages[handle] != nil {
+                    removed.insert(handle)
+                }
+            }
+        }
+        guard !removed.isEmpty else { return }
+        for binding in global.values {
+            for case .object(let handle) in binding.elements { removed.remove(handle) }
+        }
+        for frame in frames.prefix(first) {
+            removed.subtract(frame.objectParameterNames.values)
+            for binding in frame.locals.values {
+                for case .object(let handle) in binding.elements { removed.remove(handle) }
+            }
+        }
+        removeOwnedObjects(removed)
+    }
+
+    mutating func removeOwnedObjects(_ removed: Set<UInt64>) {
+        for handle in removed {
+            placementTransitions.removeValue(forKey: handle)
+            images.removeValue(forKey: handle)
+            bars.removeValue(forKey: handle)
+            visualObjectTypes.removeValue(forKey: handle)
+            savedObjectBaseWords.removeValue(forKey: handle)
+            visualAnchorNames.removeValue(forKey: handle)
+            movies.removeValue(forKey: handle)
+            messages.removeValue(forKey: handle)
+            timers.removeValue(forKey: handle)
+            tables.removeValue(forKey: handle)
+            lists.removeValue(forKey: handle)
+            buttons.remove(handle)
+            enabledButtons.remove(handle)
+            buttonResources.removeValue(forKey: handle)
+            buttonResourceMemberCounts.removeValue(forKey: handle)
+            buttonHasExtendedContainerMetadata.remove(handle)
+            buttonSelectedMembers.removeValue(forKey: handle)
+            buttonMotionStartTicks.removeValue(forKey: handle)
+            buttonLayerAuxiliaryFlags.removeValue(forKey: handle)
+            buttonSavedLayerTimeSnapshots.removeValue(forKey: handle)
+            buttonActionSelectionUnknown.remove(handle)
+            buttonImages.removeValue(forKey: handle)
+            buttonImageNames.removeValue(forKey: handle)
+            buttonSounds.removeValue(forKey: handle)
+            buttonSoundNames.removeValue(forKey: handle)
+            buttonMotion.removeValue(forKey: handle)
+            buttonPlacement.removeValue(forKey: handle)
+            buttonSP.removeValue(forKey: handle)
+            savedButtonPlacementScale.removeValue(forKey: handle)
+            buttonUserIntegers.removeValue(forKey: handle)
+            buttonText.removeValue(forKey: handle)
+            drawableRectangles.removeValue(forKey: handle)
+            buttonExtendedScalarValues.removeValue(forKey: handle)
+            buttonTextBounds.removeValue(forKey: handle)
+            unknownSavedButtonText.remove(handle)
+            savedButtonTextOpaque.removeValue(forKey: handle)
+            dirtySavedButtonText.remove(handle)
+            buttonCheckVisual.removeValue(forKey: handle)
+            buttonMI.remove(handle)
+            buttonTabOrder.removeValue(forKey: handle)
+            buttonInputMasks.removeValue(forKey: handle)
+            buttonOutputMasks.removeValue(forKey: handle)
+            buttonLocks.removeValue(forKey: handle)
+            unknownSavedButtonLocks.remove(handle)
+            unknownSavedButtonChecks.remove(handle)
+            buttonVolumeType.removeValue(forKey: handle)
+            buttonResourceNames.removeValue(forKey: handle)
+            buttonUserStrings.removeValue(forKey: handle)
+            buttonScriptTargets.removeValue(forKey: handle)
+        }
+        for index in frames.indices {
+            frames[index].tableScope.removeAll { removed.contains($0) }
+        }
+    }
+
     /// An empty scope is valid, but an instruction without a call frame cannot select a target.
     func requireTableScope() throws -> [UInt64] {
         guard let scope = frames.last?.tableScope else { throw ResourceError.rejected("script_frame_missing") }

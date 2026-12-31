@@ -70,12 +70,12 @@ extension ScriptImageRecipe {
 
     private struct DirectNestedSubmission {
         enum Draw {
-            case texture(MotionKey, DirectNestedDrawState, Data, [Int32: Data])
+            case texture(MotionKey, DirectNestedDrawState, Data)
             case particle(Int, Type20Motion.Raster)
             case titleFade(SIMD4<UInt8>)
         }
         let childIndex: Int
-        let depth: Double
+        let depth: Int64
         let draw: Draw
     }
 
@@ -185,16 +185,12 @@ extension ScriptImageRecipe {
 
     package func drawDirectNestedMotionPreview(_ layer: ScriptMachine.StaticImageLayer, data: Data,
                                                particleTable: () throws -> Data?,
-                                               boundTextures: [Int32: Data] = [:],
                                                textureCache: TexturePixelsCache? = nil,
                                                canvas: inout [[SIMD4<UInt8>]]) throws -> DirectNestedMotionPreview {
         let container = layer.resource
         guard container.byteOffset == 0, container.byteLength == data.count,
               container.sourceSHA256 == container.rangeSHA256,
               ImageMemberRecipe.digest(data) == container.sourceSHA256,
-              boundTextures.count <= 32,
-              boundTextures.allSatisfy({ (0...255).contains($0.key) && !$0.value.isEmpty &&
-                  $0.value.count <= 32 * 1024 * 1024 }),
               let selectedMember = layer.selectedMember, let time = layer.motionElapsedTicks,
               let profile = entriesByContainer[container.sourceSHA256]?.first(where: {
                   $0.direct_nested_motion_slots != nil
@@ -207,8 +203,8 @@ extension ScriptImageRecipe {
         }
         let hostScale = SIMD2(Double(layer.scaleXPercent) / 100, Double(layer.scaleYPercent) / 100)
         let hostGeometrySupported = !layer.unappliedTransform && layer.fractionalScalePercent == nil &&
-            layer.filterOverrides.isEmpty && (layer.textureFilter == nil || layer.textureFilter == 0) &&
-            hostScale.x > 0 && hostScale.y > 0
+            layer.boundRasterPreview == nil && layer.boundTextureLocations.isEmpty && layer.filterOverrides.isEmpty &&
+            (layer.textureFilter == nil || layer.textureFilter == 0) && hostScale.x > 0 && hostScale.y > 0
         let alignment = SIMD2(layer.alignmentXPercent, layer.alignmentYPercent)
         let unaligned = !layer.hasExplicitAlignment || alignment == .zero
         func requiresDraw(_ key: MotionKey) -> Bool {
@@ -225,19 +221,16 @@ extension ScriptImageRecipe {
                              location: ScriptLocation, payload: Data, state: DirectNestedDrawState?,
                              index: Int) {
             do {
-                guard let state else { throw ResourceError.rejected("type20_parent_transform_unresolved") }
-                guard let input = key.sampledType20Input else { throw ResourceError.rejected("type20_area_or_clock_unresolved") }
-                guard let opacity = key.sampledOpacity else { throw ResourceError.rejected("type20_opacity_unresolved") }
-                guard let textureSlot = key.texture_numbers?.first, let sprite = slots?[Int(textureSlot)] else {
-                    throw ResourceError.rejected("type20_sprite_slot_unresolved")
+                guard let state, let input = key.sampledType20Input, let opacity = key.sampledOpacity,
+                      let textureSlot = key.texture_numbers?.first, let sprite = slots?[Int(textureSlot)] else {
+                    throw ResourceError.rejected("type20_emitter_input_unresolved")
                 }
                 let tableResult = randomTable ?? Result { try Type20Motion.RandomTable(particleTable()) }
                 randomTable = tableResult
                 let (track, draws, resolved) = try prepareType20Track(input, key: key, slot: textureSlot, sprite: sprite,
                     parentData: payload, parentLocation: location, table: tableResult.get(),
                     state: state, opacity: UInt8(Int(opacity) * Int(state.opacity) / 255),
-                    childIndex: index, viewportCenter: SIMD2(Float(canvas.first?.count ?? 0), Float(canvas.count)) * 0.5,
-                    textureCache: textureCache)
+                    childIndex: index, textureCache: textureCache)
                 guard track.samples.count <= 1024 - particleCount else {
                     throw ResourceError.rejected("type20_instance_budget")
                 }
@@ -296,66 +289,6 @@ extension ScriptImageRecipe {
             nodes.append((parent, DirectNestedMotionSample(slot: slot, resource: childLocation, action: action,
                 ticks: ticks, drawTypes: activeKeys.map(\.type), parentDrawKeyOffset: key.offset)))
             guard !activeKeys.isEmpty else { return }
-            // Both keyframes rotate X by -90 degrees. The entering mesh still
-            // has nonzero Y scale, so each vertex has its own projected depth.
-            let entering = location.rangeSHA256 == "564aa009b8359d71ffe98c94188decedd184cafed8a335e99831140da7e02ca3" &&
-                key.offset == 230 && key.sampledTitleMeshScale != nil && !key.translationUnsupported
-            let settled = key.offset == 670 && key.sampledNestedDrawStateIsLiteral
-            let alternateModel = child.sha256 == "32d706acb2f8d9792724fbc78675c3ac72996438d965b69e5c2315008b2377f6"
-            if child.sha256 == "a70b1d393ee66339b4da7cf9c7e7584f3167000e9066ecd929ec4e2667177526" || alternateModel,
-               let state, entering || settled,
-               key.sampledOpacity == 255, key.transform_fields?["0x9c"] == -90,
-               activeKeys.count == 1, let meshKey = activeKeys.first, meshKey.offset == 87,
-               meshKey.type == 18, meshKey.texture_numbers == [0, 0], meshKey.sampledOpacity == 255,
-               let model = child.model_slots?[0], let texture = model.default_textures[1] {
-                let scale = key.sampledTitleMeshScale ?? SIMD3(0.5, 0, 0.5)
-                let offsetY = entering ? (key.sampledTranslation?.y ?? 100) : 360
-                let center = SIMD2(Double(canvas.first?.count ?? 0), Double(canvas.count)) * 0.5
-                let modelBytes = try model.reference.checkedBytes(childData)
-                guard modelBytes.sha256Hex == "5ee8005927b62b6aef6643b9fe0551c49eccf674dcd73b5144faa0aec7a1b376",
-                      texture.sha256 == (alternateModel
-                          ? "31aadd5f93ced9abde5604806399a826f54bb2281a5e9f48fa139addf59a8b9b"
-                          : "4f850819f86d76652e573a17e6cf09b163f4a1845ce70f6f9535e8a77003688f") else {
-                    throw ResourceError.rejected("title_model_member_identity")
-                }
-                let pixels = try ResourceImage.straightPNGPixels(texture.checkedBytes(childData))
-                guard pixels.count == 720, pixels.first?.count == 1280 else {
-                    throw ResourceError.rejected("title_model_texture_dimensions")
-                }
-                try modelBytes.withUnsafeBytes { bytes in
-                    func integer(_ offset: Int) -> Int {
-                        Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
-                    }
-                    func number(_ offset: Int) -> Float { Float(bitPattern: UInt32(integer(offset))) }
-                    for face in 0..<64 {
-                        let base = 1269 + 148 * face
-                        guard integer(base) == 4, integer(base + 4) == 0 else {
-                            throw ResourceError.rejected("title_model_face_shape")
-                        }
-                        var points: [SIMD2<Float>] = [], uv: [SIMD2<Float>] = []
-                        for corner in 0..<4 {
-                            let vertex = integer(base + 8 + 4 * corner)
-                            guard vertex < 81 else { throw ResourceError.rejected("title_model_vertex_index") }
-                            let pos = 297 + 12 * vertex
-                            let local = SIMD2(Double(number(pos)) * scale.x + 640,
-                                              Double(number(pos + 8)) * scale.z + offsetY)
-                            let world = SIMD2<Double>(state.origin) + state.fractionalOrigin + local * state.scale
-                            let depth = -Double(number(pos + 4)) * scale.y
-                            let point = entering ? center + (world - center) * (1000 / max(1000 - depth, 10)) : world
-                            guard abs(point.x) <= 32768, abs(point.y) <= 32768 else {
-                                throw ResourceError.rejected("title_model_projected_vertex")
-                            }
-                            points.append(SIMD2<Float>(point))
-                            uv.append(SIMD2(number(base + 24 + 4 * corner) * 1280,
-                                            number(base + 40 + 4 * corner) * 720))
-                        }
-                        let raster = Type20Motion.Raster(pixels: pixels, vertices: points, opacity: state.opacity,
-                            blend: .normal, multiplierRGB: 0xffffff, textureCoordinates: uv)
-                        submissions.append(.init(childIndex: index, depth: Double(state.depth), draw: .particle(meshKey.offset, raster)))
-                    }
-                }
-                return
-            }
             let titleProjection = parent == nil && slot == 0 && key.offset == 3989 &&
                 location.rangeSHA256 == "e3ef4e84d81ebcb0b3d2c3e9773146d034111937c9f3a66d4a8fbe1533eaf4bc" &&
                 key.position_mode_input == 3 && key.position_strength_input == 50 &&
@@ -433,8 +366,8 @@ extension ScriptImageRecipe {
                 }
                 guard ordinaryCount < 64 else { throw ResourceError.rejected("nested_motion_draw_limit") }
                 ordinaryCount += 1
-                submissions.append(.init(childIndex: index, depth: Double(childState.depth + Int64(leafDepth)),
-                                         draw: .texture(leaf, childState, childData, [:])))
+                submissions.append(.init(childIndex: index, depth: childState.depth + Int64(leafDepth),
+                                         draw: .texture(leaf, childState, childData)))
             }
         }
         let origin = SIMD2(Int(layer.x), Int(layer.y))
@@ -490,32 +423,14 @@ extension ScriptImageRecipe {
                 allParentKeysResolved = false
                 continue
             }
-            if boundTextures[slot] != nil {
-                let rootOrder = key.sampledRootDrawOrder ??
-                    (key.sampledNestedDrawStateIsLiteral ? key.transform_fields?["0xa8"].map(Double.init) : nil)
-                guard let rootDrawState, let depth = rootOrder else {
-                    allParentKeysResolved = false
-                    continue
-                }
-                guard nodes.count < 64, ordinaryCount < 64 else {
-                    throw ResourceError.rejected("nested_motion_draw_limit")
-                }
-                let index = nodes.count
-                nodes.append((nil, DirectNestedMotionSample(slot: slot, resource: container, action: selectedMember,
-                    ticks: time, drawTypes: [key.type], parentDrawKeyOffset: key.offset)))
-                ordinaryCount += 1
-                submissions.append(.init(childIndex: index, depth: Double(rootDrawState.depth) + depth,
-                                         draw: .texture(key, rootDrawState, data, boundTextures)))
-                continue
-            }
             if let child = slots[Int(slot)] {
                 try expand(key, slot: slot, child: child, parent: nil, location: container, payload: data,
-                           state: hostGeometrySupported && layer.opacity == 255 ? rootDrawState : nil,
+                           state: hostGeometrySupported && unaligned && layer.opacity == 255 ? rootDrawState : nil,
                            nesting: 1)
                 continue
             }
-            let rootOrder = key.sampledRootDrawOrder ?? (key.sampledNestedDrawStateIsLiteral ? key.transform_fields?["0xa8"].map(Double.init) : nil)
-            guard let rootDrawState, let depth = rootOrder else {
+            guard let rootDrawState, key.sampledNestedDrawStateIsLiteral,
+                  let depth = key.transform_fields?["0xa8"] else {
                 allParentKeysResolved = false
                 continue
             }
@@ -527,8 +442,8 @@ extension ScriptImageRecipe {
             nodes.append((nil, DirectNestedMotionSample(slot: slot, resource: container, action: selectedMember,
                 ticks: time, drawTypes: [key.type], parentDrawKeyOffset: key.offset)))
             ordinaryCount += 1
-            submissions.append(.init(childIndex: index, depth: Double(rootDrawState.depth) + depth,
-                                         draw: .texture(key, rootDrawState, data, boundTextures)))
+            submissions.append(.init(childIndex: index, depth: rootDrawState.depth + Int64(depth),
+                                     draw: .texture(key, rootDrawState, data)))
         }
         let ordered = submissions.enumerated().sorted { ($0.element.depth, $0.offset) < ($1.element.depth, $1.offset) }
         for (_, submission) in ordered {
@@ -552,13 +467,12 @@ extension ScriptImageRecipe {
                 if raster.draw(canvas: &canvas), !nodes[index].sample.compositedDrawKeyOffsets.contains(offset) {
                     nodes[index].sample.compositedDrawKeyOffsets.append(offset)
                 }
-            case .texture(let key, let state, let data, let boundTextures):
+            case .texture(let key, let state, let data):
                 do {
                     let covered = key.type == 10
                         ? try drawDirectNestedMask(key, data: data, state: state, textureCache: textureCache, canvas: &canvas)
-                        : try drawFullTexturePreview(key, container: data, boundTextures: boundTextures,
-                            origin: state.origin, hostScale: state.scale, layerOpacity: state.opacity,
-                            inheritedSampling: state.sampling,
+                        : try drawFullTexturePreview(key, container: data, origin: state.origin,
+                            hostScale: state.scale, layerOpacity: state.opacity, inheritedSampling: state.sampling,
                             fractionalHostOrigin: state.fractionalOrigin,
                             projectedTitleRaster: state.usesTitleProjection,
                             textureCache: textureCache,
@@ -588,7 +502,7 @@ extension ScriptImageRecipe {
     private func prepareType20Track(_ input: Type20Motion.Input, key: MotionKey, slot: Int32,
                                     sprite: ImageMemberRecipe.DirectNestedMotion, parentData: Data,
                                     parentLocation: ScriptLocation, table: Type20Motion.RandomTable,
-                                    state: DirectNestedDrawState, opacity: UInt8, childIndex: Int, viewportCenter: SIMD2<Float>,
+                                    state: DirectNestedDrawState, opacity: UInt8, childIndex: Int,
                                     textureCache: TexturePixelsCache?)
         throws -> (DirectNestedMotionSample.Type20Track, [DirectNestedSubmission], Bool) {
         guard let size = sprite.canvas,
@@ -661,17 +575,11 @@ extension ScriptImageRecipe {
             let points = [SIMD2<Float>.zero, SIMD2(w, 0), SIMD2(w, h), SIMD2(0, h)].map { point in
                 // Sprite-local matrix, then per-instance scale and offset,
                 // then the emitter rotation around its authored volume anchor.
-                let vertex = pose.rotatedVertex((point - pivot) * pose.scale, centeredZ: 0)
-                let local = SIMD2(vertex.x, vertex.y) + pose.translation
+                let local = pose.rotate((point - pivot) * pose.scale) + pose.translation
                 let offset = SIMD2(instance.offset[0], instance.offset[1])
-                let centeredZ = vertex.z * instance.scale + instance.offset[2] - input.volume[2] * 0.5
-                let rotated = emitter.rotatedVertex(local * instance.scale + offset - emitterPivot, centeredZ: centeredZ)
-                let parent = SIMD2(rotated.x, rotated.y) + emitter.translation
-                let world = hostOrigin + parent * hostScale
-                let translationZ = Float(key.transform_fields?["0x8c"] ?? 0)
-                guard translationZ != 0 else { return world }
-                let distance = max(1000 + translationZ - rotated.z, 10)
-                return viewportCenter + (world - viewportCenter) * (1000 / distance)
+                let parent = emitter.project(local * instance.scale + offset - emitterPivot,
+                    centeredZ: instance.offset[2] - input.volume[2] * 0.5) + emitter.translation
+                return hostOrigin + parent * hostScale
             }
             guard points.allSatisfy({ (-32768...32767).contains($0.x) && (-32768...32767).contains($0.y) }) else {
                 throw ResourceError.rejected("type20_projected_vertices_out_of_range")
@@ -681,7 +589,7 @@ extension ScriptImageRecipe {
             let texture = Type20Motion.Raster(pixels: pixels, vertices: points,
                 opacity: UInt8(Int(alpha) * Int(instance.opacity) / 255), blend: blend,
                 multiplierRGB: multiplierRGB)
-            draws.append(.init(childIndex: childIndex, depth: Double(state.depth + emitter.depth + pose.depth),
+            draws.append(.init(childIndex: childIndex, depth: state.depth + emitter.depth + pose.depth,
                                draw: .particle(key.offset, texture)))
             return .init(instance: instance, wrappedClock: time, activeKeyOffsets: offsets,
                          projectedQuad: points.map { [$0.x, $0.y] })

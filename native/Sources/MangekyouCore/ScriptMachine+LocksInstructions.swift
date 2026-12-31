@@ -1,6 +1,10 @@
 import Foundation
 
 extension ScriptMachine {
+    package mutating func initializeFreshFileLogLockIfUnset() {
+        if storage.fileLogLocked == nil { storage.fileLogLocked = false }
+    }
+
     mutating func setCustomLock(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
@@ -20,6 +24,13 @@ extension ScriptMachine {
     mutating func queryLock(_ step: inout ScriptStep, command: String) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "?lk", entryScope == [ScriptStorage.replacementHandle] {
+            try record.arity(0)
+            step.storage.clearResultBindings()
+            try step.storage.resultInteger(step.storage.replacementEnabled ? 1 : 0)
+            step.action = "replacement_lock_query"
+            return
+        }
         if command == "?lk", [ScriptStorage.fileLogHandle, ScriptStorage.lineLogHandle]
             .contains(entryScope.first ?? 0),
            entryScope.count == 1 {
@@ -68,6 +79,17 @@ extension ScriptMachine {
     mutating func changeLock(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
+        if entryScope == [ScriptStorage.replacementHandle] {
+            try record.arity(1)
+            let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_lock_operand_outside_profile")
+            guard let lock = value.integer else {
+                throw ResourceError.rejected("replacement_lock_requires_integer")
+            }
+            // Fifth title 0x6e1b02–0x6e1b28 enables replacement only for zero.
+            step.storage.replacementEnabled = lock == 0
+            step.action = "replacement_lock"
+            return
+        }
         if let handle = entryScope.first,
            entryScope.count == 1, step.storage.bars[handle] != nil {
             try record.arity(1)
@@ -117,8 +139,7 @@ extension ScriptMachine {
                 throw ResourceError.rejected("system_key_lock_requires_integer")
             }
             // 0x6ba34d inverts the operand before the byte setter at 0x696670.
-            step.storage.systemKeyEnabled = nativeCommandProfile == .title03
-                ? UInt8(truncatingIfNeeded: lock) == 0 : lock == 0
+            step.storage.systemKeyEnabled = lock == 0
             step.action = "system_key_lock_candidate"
             return
         }

@@ -1,6 +1,17 @@
 import Foundation
 
 extension ScriptMachine {
+    mutating func clearImagePool(_ step: inout ScriptStep) throws {
+        let record = step.record
+        guard record.fields.count <= 1 else { throw ResourceError.rejected("image_pool_clear_arity") }
+        if !record.fields.isEmpty {
+            let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_image_pool_operand")
+            guard value.integer != nil else { throw ResourceError.rejected("image_pool_clear_requires_integer") }
+        }
+        // Both 0x55360c clear modes leave the empty resident pool unchanged.
+        step.action = "empty_image_pool_clear_candidate"
+    }
+
     mutating func clearLog(_ step: inout ScriptStep) throws {
         let record = step.record
         try record.arity(0)
@@ -13,6 +24,16 @@ extension ScriptMachine {
         }
         if scope == [ScriptStorage.lineLogHandle] {
             // 0x6be7c5 → 0x5b1698 clears the separate label-log backend.
+            if researchLabelLogLineageEnabled {
+                step.researchLineLogLineageEvents.append(.init(step: executedSteps + 1,
+                    kind: "clear_line_log", outcome: "cleared", location: step.record.location,
+                    callDepth: step.storage.frames.count,
+                    frames: researchLineLogFrames(from: labelHistoryProbe.frames),
+                    previousValue: Int32(exactly: step.storage.lineLogValues.count),
+                    valueAfterWrite: 0,
+                    valueSourceBefore: step.storage.importedLabelHistory ? "system_data_import" : "runtime_state",
+                    applied: true))
+            }
             step.storage.lineLogValues.removeAll()
             step.action = "line_log_clear_candidate"
             return
@@ -41,7 +62,12 @@ extension ScriptMachine {
             guard case .name(let name) = try ScriptExpression.parse(record.field(slot)) else {
                 throw ResourceError.rejected("delete_requires_named_binding")
             }
-            try step.storage.deleteGlobalBinding(name)
+            // The first configuration reset reads its defaults into a local
+            // list before releasing it. It is never a user save or a global.
+            let defaults = record.location.sourceSHA256 == Self.firstConfigurationPage &&
+                (record.location.lineNumber == 239 || record.location.lineNumber == 245) &&
+                asciiLower(name) == "sl" && usesFirstTitleWindow
+            try step.storage.deleteGlobalBinding(name, allowLocalList: defaults)
         }
         step.action = "global_binding_delete_candidate"
     }
@@ -49,6 +75,14 @@ extension ScriptMachine {
     mutating func removeObject(_ step: inout ScriptStep) throws {
         let scope = try step.storage.requireTableScope()
         let record = step.record
+        if scope == [ScriptStorage.pathHandle] {
+            try record.arity(1)
+            guard var activeRepository = step.repository else { throw ResourceError.rejected("module_catalog_required") }
+            defer { step.repository = activeRepository }
+            try activeRepository.removeSearchPath(step.callLabel())
+            step.action = "search_path_remove_candidate"
+            return
+        }
         if scope == [ScriptStorage.saveDataHandle] {
             try record.arity(1)
             step.pendingSaveDeletion = try step.callLabel()
@@ -59,6 +93,7 @@ extension ScriptMachine {
         }
         if scope == [ScriptStorage.fileLogHandle] {
             try record.arity(1)
+            // 0x5b1878 removes the first matching normalized path.
             let path = try step.callLabel()
             step.storage.removeFileLogPath(path)
             step.action = "file_log_path_remove_candidate"
@@ -99,9 +134,8 @@ extension ScriptMachine {
         }
         if !record.fields.isEmpty {
             try record.arity(1)
-            guard scope.count == 1,
-                  let handle = scope.first,
-                  step.storage.images[handle] != nil || step.storage.buttons.contains(handle),
+            guard !scope.isEmpty,
+                  scope.allSatisfy({ step.storage.images[$0] != nil || step.storage.messages[$0] != nil || step.storage.buttons.contains($0) }),
                   try record.field(0) == "1" else {
                 throw ResourceError.rejected("visual_disable_operand_outside_profile")
             }
@@ -132,6 +166,10 @@ extension ScriptMachine {
                 image.savedDrawGate = nil
                 step.storage.images[handle] = image
                 step.action = "image_disable_candidate"
+            } else if var movie = step.storage.movies[handle] {
+                movie.enabled = false
+                step.storage.movies[handle] = movie
+                step.action = "theora_disable_candidate"
             } else {
                 throw ResourceError.rejected("drawable_disable_requires_scope")
             }
@@ -161,6 +199,8 @@ extension ScriptMachine {
               !strings[1].contains("\r"), !strings[1].contains("\n") else {
             throw ResourceError.rejected("list_split_separator_outside_profile")
         }
+        // The fifth-title dispatch at 0x6fecfd enables quote tracking.
+        let honorQuotes = saveWriteHeaderVersion == 11
         var minimumParts = 0
         if record.fields.count == 5 {
             let options = try (2..<5).map { slot -> Int32 in
@@ -172,12 +212,12 @@ extension ScriptMachine {
             // split helper; the last operand pads the temporary
             // result to a minimum count at 0x4e2aa4–0x4e2ac2.
             guard options[0] == 0, options[1] == 0,
-                  (0...10_000).contains(options[2]), !strings[1].contains("\"") else {
+                  (0...10_000).contains(options[2]), honorQuotes || !strings[1].contains("\"") else {
                 throw ResourceError.rejected("list_split_options_outside_profile")
             }
             minimumParts = Int(options[2])
         }
-        var parts = ScriptStringList.splitUnquoted(strings[1], separator: separator)
+        var parts = ScriptStringList.splitUnquoted(strings[1], separator: separator, honorQuotes: honorQuotes)
         guard max(parts.count, minimumParts) <= 10_000 - list.lineCount else {
             throw ResourceError.rejected("list_append_line_outside_profile")
         }
@@ -195,6 +235,39 @@ extension ScriptMachine {
     mutating func initializeObject(_ step: inout ScriptStep, command: String) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "i", isLinkedLogTask, usesFirstTitleWindow,
+           record.location.sourceSHA256 == Self.firstLogLayout, record.location.lineNumber == 79,
+           entryScope.count == 1, let id = entryScope.first, step.storage.bars[id] != nil {
+            try record.arity(0)
+            step.storage.bars[id] = .init()
+            step.action = "first_log_scrollbar_initialize"
+            return
+        }
+        if entryScope == [ScriptStorage.pathHandle] {
+            guard var activeRepository = step.repository else { throw ResourceError.rejected("module_catalog_required") }
+            defer { step.repository = activeRepository }
+            if command == "i" {
+                try record.arity(0)
+                try activeRepository.restoreSavedSearchPaths([], flag: 0)
+                step.action = "search_path_clear_candidate"
+            } else {
+                try record.arity(1)
+                try activeRepository.appendSearchPath(step.callLabel())
+                step.action = "search_path_append_candidate"
+            }
+            return
+        }
+        if command == "i", entryScope.count == 1,
+           let handle = entryScope.first, step.storage.messages[handle] != nil {
+            try record.arity(0)
+            // Fifth title 0x69d118 calls the message and visual reset at 0x6a12e0.
+            step.storage.messages[handle] = .init()
+            step.storage.placementTransitions.removeValue(forKey: handle)
+            step.storage.visualAnchorNames.removeValue(forKey: handle)
+            step.storage.drawableRectangles.removeValue(forKey: handle)
+            step.action = "message_initialize_candidate"
+            return
+        }
         if command == "i", entryScope.count == 1,
            let handle = entryScope.first, step.storage.timers[handle] != nil {
             try record.arity(0)
@@ -230,45 +303,32 @@ extension ScriptMachine {
                 step.storage.dialogueLogBytes = 0
                 step.action = "dialogue_log_clear_candidate"
             } else {
-                let titleThreeOutput = command == "o"
-                let maximumFields = titleThreeOutput ? 5 : 4
-                guard (3...maximumFields).contains(record.fields.count) else {
+                guard (3...4).contains(record.fields.count) else {
                     throw ResourceError.rejected("dialogue_log_append_arity")
                 }
-                let stringCount = titleThreeOutput ? 3 : record.fields.count
-                var values = try (0..<stringCount).map { try step.callLabel($0) }
-                if values.count == 3 { values.append("") }
+                let baseValues = try (0..<3).map { try step.callLabel($0) }
+                var extra = ""
                 var integers = Array(repeating: Int32(0), count: 4)
-                if titleThreeOutput {
-                    // 0x516440 skips empty text and stores two
-                    // optional integers. 0x51688c strips trailing [n] tags.
-                    if values[1].isEmpty {
-                        step.action = "dialogue_log_empty_output_candidate"
-                        return
-                    }
-                    var text = values[1][...]
-                    while text.last == "]", let open = text.lastIndex(of: "["),
-                          text[text.index(after: open)] == "n" {
-                        text = text[..<open]
-                    }
-                    values[1] = String(text)
-                    for slot in record.fields.indices.dropFirst(3) {
-                        let raw = try record.field(slot)
-                        if raw.isEmpty { continue }
-                        let value = try ScriptExpression.parse(raw).readOnly(in: step.storage, rejectingMutation: "mutating_dialogue_log_operand")
-                        guard let integer = value.integer else {
-                            throw ResourceError.rejected("dialogue_log_output_requires_integer")
+                if record.fields.count == 4 {
+                    switch try record.readOperand(3, in: step.storage, rejectingMutation: "mutating_dialogue_log_operand") {
+                    case .string(let text):
+                        guard text.utf8.count <= 4096 else {
+                            throw ResourceError.rejected("dynamic_label_requires_bounded_string")
                         }
-                        integers[slot - 3] = integer
+                        extra = text
+                    case .integer(let flag):
+                        integers[0] = flag
+                    case .object:
+                        throw ResourceError.rejected("dialogue_log_operand_outside_profile")
                     }
                 }
-                let bytes = values.reduce(0) { $0 + $1.utf8.count }
-                guard step.storage.dialogueLogEntries.count < ScriptStorage.maximumDialogueLogEntries,
+                let bytes = baseValues.reduce(0) { $0 + $1.utf8.count } + extra.utf8.count
+                guard step.storage.dialogueLogEntries.count < 20_000,
                       step.storage.dialogueLogBytes + bytes <= 16 * 1024 * 1024 else {
                     throw ResourceError.rejected("dialogue_log_budget")
                 }
                 step.storage.dialogueLogEntries.append(.init(location: record.location,
-                    speaker: values[0], text: values[1], voice: values[2], extra: values[3],
+                    speaker: baseValues[0], text: baseValues[1], voice: baseValues[2], extra: extra,
                     integerFields: integers))
                 step.storage.dialogueLogBytes += bytes
                 step.action = "dialogue_log_append_candidate"
@@ -278,12 +338,23 @@ extension ScriptMachine {
         if entryScope == [ScriptStorage.fileLogHandle] {
             if command == "i" {
                 try record.arity(0)
-                // Initialization resets the registration, keeping saved file history.
-                step.storage.resetFileLogRegistration(legacySlots: nativeCommandProfile == .title03)
+                // 0x6be46c → 0x5b18d0 resets fields and the path list,
+                // without calling the separate log-backend clear.
+                step.storage.fileLogPaths.removeAll()
+                step.storage.fileLogLocked = false
                 step.action = "file_log_initialize_candidate"
             } else {
                 try record.arity(1)
                 let path = try step.callLabel()
+                // Inferred for the earlier AVG loader: the first registration
+                // precedes the first explicit reset (in Avg_Free). Start with
+                // that same empty, unlocked path list, preserving any imported
+                // log values or a lock already set by a script.
+                if step.storage.isTitle02, step.storage.fileLogLocked == nil,
+                   step.storage.fileLogPaths.isEmpty, SecondTitleProfile.isInitialFileRegistration(record.location) {
+                    step.storage.fileLogLocked = false
+                }
+                // 0x5b17dc normalizes and adds only absent paths.
                 try step.storage.addFileLogPath(path)
                 step.action = "file_log_path_candidate"
             }
@@ -291,20 +362,13 @@ extension ScriptMachine {
         }
         if command == "i", entryScope == [ScriptStorage.cameraHandle] {
             try record.arity(0)
-            // Third EXE FUN_0054933c dispatches camera `i` to FUN_0051e798.
-            // Its constructor defaults are mode/strength 1/100, priorities -2000/999,
-            // blend/filter zero; 0x6b9443 is the fourth-title baseline analogue.
+            // 0x6b9443 resets the camera component via two helpers.
             step.storage.cameraGeneratorFilterRequests.removeAll()
-            step.storage.cameraGeneratorFilterStates.removeAll()
-            step.storage.cameraGeneratorRequests.removeAll()
-            step.storage.cameraPlacementRequest = nil
-            step.storage.cameraEasingState = .init()
-            step.storage.cameraColorState = .init()
-            step.storage.cameraBlendMode = 0
-            step.storage.cameraMotion = (mode: 1, strength: 100)
+            step.storage.v11Camera.reset(at: step.storage.visualTicks)
+            step.storage.cameraBlendMode = nil
+            step.storage.cameraMotion = nil
             step.storage.cameraTextureFilter = 0
-            step.storage.cameraTextureFilterKnown = true
-            step.storage.cameraPriorities = (lower: -2000, upper: 999)
+            step.storage.cameraPriorities = nil
             step.storage.cameraInitialized = true
             step.action = "camera_initialize_candidate"
             return
@@ -361,12 +425,8 @@ extension ScriptMachine {
             step.storage.fadeInPriority = nil
             step.storage.fadeInRule = nil
             step.storage.fadeInAnimation = nil
-            // The V5 effect reset clears the fade and captures
-            // while its independent timing and transform settings persist.
-            if !step.storage.title03GraphicsKnown {
-                step.storage.fadeTiming = nil
-                step.storage.fadeTransform = nil
-            }
+            step.storage.fadeTiming = nil
+            step.storage.fadeTransform = nil
             step.action = "effect_reset_candidate"
             return
         }
@@ -386,9 +446,13 @@ extension ScriptMachine {
             return
         }
         if command == "i", let handle = entryScope.first,
-           entryScope.count == 1, step.storage.movies[handle] != nil {
+           entryScope.count == 1, let existing = step.storage.movies[handle] {
             try record.arity(0)
-            step.storage.movies[handle] = ScriptStorage.MovieObject(initialized: true)
+            var reset = ScriptStorage.MovieObject(initialized: true)
+            reset.placement = existing.placement
+            reset.volumeTarget = existing.volumeTarget
+            reset.textureFilter = existing.textureFilter
+            step.storage.movies[handle] = reset
             step.action = "theora_reset_candidate"
             return
         }
@@ -407,10 +471,6 @@ extension ScriptMachine {
         if command == "i" {
             try record.arity(0)
             step.storage.systemKeyBindings.removeAll()
-            if nativeCommandProfile == .title03 {
-                step.storage.title03SystemKeyOrder = []
-                step.storage.systemKeyEnabled = true
-            }
             step.action = "system_key_reset_candidate"
         } else {
             guard (2...5).contains(record.fields.count) else {
@@ -429,31 +489,8 @@ extension ScriptMachine {
             // 0x6ba3a7 reads three slots before calling the key binder.
             let label = record.fields.count > 2 && !record.fields[2].raw.isEmpty
                 ? try step.callLabel(2) : nil
-            var binding = ScriptStorage.SystemKeyBinding(name: name, target: label)
-            if nativeCommandProfile == .title03 {
-                // 0x55ba63 converts the fourth operand's integer
-                // value to decimal text. The fifth is an ANSI string.
-                if record.fields.count > 3, !record.fields[3].raw.isEmpty {
-                    let value = try operand(3)
-                    switch value {
-                    case .integer(let number): binding.legacyNumericText = String(number)
-                    case .string(let text):
-                        binding.legacyNumericText = String(ScriptExpression.integerTextCache(text) ?? 0)
-                    default: throw ResourceError.rejected("legacy_system_key_numeric_operand")
-                    }
-                }
-                if record.fields.count > 4, !record.fields[4].raw.isEmpty {
-                    let value = try operand(4)
-                    switch value {
-                    case .integer(let number): binding.legacyExtraText = String(number)
-                    case .string(let text): binding.legacyExtraText = text
-                    default: throw ResourceError.rejected("legacy_system_key_text_operand")
-                    }
-                }
-            }
             if step.storage.systemKeyBindings[code] == nil {
-                step.storage.systemKeyBindings[code] = binding
-                step.storage.title03SystemKeyOrder?.append(code)
+                step.storage.systemKeyBindings[code] = (name, label)
             }
             step.action = "system_key_bind_candidate"
         }
@@ -462,11 +499,53 @@ extension ScriptMachine {
     mutating func matchText(_ step: inout ScriptStep) throws {
         let record = step.record
         try record.arity(2)
-        guard try step.callLabel(0) == "/[0-9]+/" else {
+        let first = try step.callLabel(0)
+        let second = try step.callLabel(1)
+        guard first.utf8.count <= 8192, second.utf8.count <= 8192 else {
+            throw ResourceError.rejected("regex_match_input_size_limit")
+        }
+        if first == "m/＋$/k" {
+            let matched = second.hasSuffix("＋")
+            step.storage.clearResultBindings()
+            try step.storage.resultInteger(matched ? 1 : 0)
+            let results: [ScriptValue] = [ScriptValue.string(matched ? "＋" : "")] + Array(repeating: .string(""), count: 15)
+            try step.storage.setConfigResultArray(results, string: true)
+            step.action = "continue_suffix_regex_match_candidate"
+            return
+        }
+        let supportedDigitPatterns: Set<String> = ["[0-9]+", "/[0-9]+/"]
+        let firstIsPattern = supportedDigitPatterns.contains(first)
+        let secondIsPattern = supportedDigitPatterns.contains(second)
+        guard firstIsPattern != secondIsPattern else {
+            if firstIsPattern && secondIsPattern {
+                throw ResourceError.rejected("regex_match_argument_order_ambiguous")
+            }
+            let pattern = second
+            var escaped = false
+            var unescapedMeta = Set<Character>()
+            for character in pattern {
+                if escaped { escaped = false; continue }
+                if character == "\\" { escaped = true; continue }
+                if "+*?{}()|^$".contains(character) { unescapedMeta.insert(character) }
+            }
+            regexMatchPatternDiagnostic = .init(location: record.location,
+                patternSHA256: Data(pattern.utf8).sha256Hex, utf8Length: pattern.utf8.count,
+                asciiOnly: pattern.utf8.allSatisfy { $0 < 0x80 },
+                slashDelimited: pattern.hasPrefix("/") && pattern.hasSuffix("/"),
+                hasAsciiDigitClass: pattern.contains("[0-9]"),
+                hasNegatedAsciiDigitClass: pattern.contains("[^0-9]"),
+                hasDigitEscape: pattern.contains("\\d"),
+                hasGroup: unescapedMeta.contains("("), hasAlternation: unescapedMeta.contains("|"),
+                hasStartAnchor: pattern.hasPrefix("^") || pattern.hasPrefix("/^"),
+                hasEndAnchor: pattern.hasSuffix("$") || pattern.hasSuffix("$/"),
+                hasPlusQuantifier: unescapedMeta.contains("+"), hasStarQuantifier: unescapedMeta.contains("*"),
+                hasQuestionQuantifier: unescapedMeta.contains("?"),
+                hasBoundedQuantifier: pattern.contains("{") && pattern.contains("}"))
             throw ResourceError.rejected("regex_match_pattern_outside_profile")
         }
-        let input = try step.callLabel(1)
-        // 0x6afc67 produces a match list. The dispatcher returns its count and at most 16 strings.
+        let input = firstIsPattern ? second : first
+        // Fifth-title save/load scripts pass the input name then `[0-9]+`; the legacy
+        // exact pattern-first form is retained. Other patterns and ambiguous ordering stop.
         let runs = input.utf8.split { !(48...57).contains($0) }
         let matches = runs.prefix(16).map { ScriptValue.string(String(decoding: $0, as: UTF8.self)) }
         step.storage.clearResultBindings()
@@ -475,8 +554,4 @@ extension ScriptMachine {
             matches + Array(repeating: .string(""), count: 16 - matches.count), string: true)
         step.action = "decimal_regex_match_candidate"
     }
-}
-
-extension ScriptStorage {
-    static let maximumDialogueLogEntries = 20_000
 }

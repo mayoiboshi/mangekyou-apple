@@ -1,0 +1,206 @@
+import Foundation
+
+extension ScriptMachine {
+    /// The five controls of the first title use different indices. Bind the
+    /// layout to the startup identity and keep per-button target checks.
+    package var usesFirstTitleWindow: Bool {
+        repository?.catalog.reference(forPhysical: "data0.pack/startup.s")?.sourceSHA256 ==
+            FirstTitleProfile.startup
+    }
+
+    /// The original AVG callback reads sys ?ap on every tick and resumes
+    /// only at zero. The speaker's own channel can still defer the play.
+    mutating func advanceFirstDialogueWait(elapsed: Int32, clicked: Bool) {
+        guard usesFirstTitleWindow, isResearchMessageAutoWait else { return }
+        if clicked || (3...5).contains(storage.systemPlayMode) {
+            storage.systemAutoPlayValue = 0
+        } else if elapsed > 0, storage.systemPlayMode == 2 {
+            storage.systemAutoPlayValue = max(0, max(0, storage.systemAutoPlayValue) - elapsed)
+        }
+    }
+
+    package var acceptsFirstDialogueInput: Bool {
+        usesFirstTitleWindow && phase == .waitingForEvent && stopCallbackFrameDepth == nil &&
+            !isWaitingForStoryChoice && (isResearchMessageTextWait || isResearchMessageAutoWait) &&
+            storage.systemKeyEnabled != false
+    }
+
+    package var firstCanHideWindow: Bool {
+        guard acceptsFirstDialogueInput, !isDialogueWindowHidden,
+              let entry = storage.systemKeyBindings[0x10020] else { return false }
+        return asciiLower(entry.name) == "view"
+    }
+
+    package mutating func hideFirstDialogueWindow() throws {
+        guard firstCanHideWindow else { throw ResourceError.rejected("first_view_binding_unavailable") }
+        cancelLiveDialogueSkip()
+        storage.systemPlayMode = 1
+    }
+
+    package var firstCanOpenConfiguration: Bool {
+        guard acceptsFirstDialogueInput, !isDialogueWindowHidden,
+              let key = storage.systemKeyBindings[0x1001b],
+              asciiLower(key.name) == "config", key.target.map(asciiLower) == "@@!config",
+              case .object(let handle) = try? storage.readIndexed("SysButton", windowConfigurationIndex) else {
+            return false
+        }
+        return storage.enabledButtons.contains(handle) && storage.buttonIsKnownUnlocked(handle)
+    }
+
+    package static let firstConfigurationPage = "915835db552e4eb515a12a26a799ebc72737511cb129657191d7efca0a211872"
+    package static let firstMusicPage = "07f5a87383060824ff22bbce6be75ab0e60faa129e340dcc717f722a3b90eea8"
+    package static let firstAlbumPage = "96d6310a20d6b9cd5b186ff48d52ff02bdbfc2f0f61dc2d142375154c2977e68"
+    package static let firstReplayPage = "a07f9bb53532b2b906ae7dabdf35f215ec8050158a779a3b58534782d84b4a3d"
+
+    func canRestoreFirstStoryKeys(at location: ScriptLocation) -> Bool {
+        // Title 01 Avg_Create checks vexs (declaration), then creates a
+        // zero-initialized integer. The key table itself isn't serialized.
+        guard storage.global[Data("avg_initflag".utf8)]?.first.integer != nil else { return false }
+        switch asciiLower(location.sourceFile) {
+        case "data7.pack/library/avg/avgsystem_custom.s":
+            return location.sourceSHA256 == "461525d07e5911c522442a667a1c70c944c337bd48fce61b2c4963ecdf836c6e"
+        case "data8.pack/library/avg/avgsystem_custom.s":
+            return location.sourceSHA256 == "857c2123cba15b7eb77193129e9d01976df96f16ae238be089fd8796676c3e46"
+        default: return false
+        }
+    }
+
+    package var isFirstAlbumViewer: Bool {
+        guard usesFirstTitleWindow, phase == .waitingForEvent,
+              let callback = researchStopCallbackLocation else { return false }
+        return callback.sourceSHA256 == Self.firstAlbumPage && callback.lineNumber == 162
+    }
+
+    // Only the rendering pass can apply the quality setting. Full-screen
+    // switches and refreshes still require the window's own acknowledgement.
+    package mutating func takeFirstRenderQuality() -> Bool {
+        guard usesFirstTitleWindow else { return false }
+        let key = "Interlace"
+        guard let value = storage.configDisplayOverrides[key] else {
+            return (try? storage.configuration?.value(for: key)) == "1"
+        }
+        if storage.configDisplayNeedsHostUpdate {
+            storage.configDisplayHostAppliedKeys.insert(key)
+            updateDisplayHostStatus()
+        }
+        return value != 0
+    }
+
+    /// Each of these pages handles right click and Escape together in k2.
+    /// In particular, the music room stops a playing track on the first
+    /// cancel and only leaves the room on the next one.
+    package mutating func dispatchFirstMenuEscape() throws {
+        guard usesFirstTitleWindow, phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              let callback = researchStopCallbackLocation,
+              callback.sourceSHA256 == playbackStatus.currentLocation?.sourceSHA256,
+              [Self.firstConfigurationPage, Self.firstAlbumPage, Self.firstReplayPage,
+               Self.firstMusicPage].contains(callback.sourceSHA256),
+              stopCallback != nil, stopCallback == (try? program.label("@@!OnStopEvent")) else {
+            throw ResourceError.rejected("first_menu_escape_outside_profile")
+        }
+        try dispatchStopCallback()
+        pendingLoadEscape = true
+    }
+
+    package var firstDialogueFont: String? { Self.messageFontName(0, storage: storage) }
+
+    /// The first dialog's [pc,%s] carries a literal phrase, unlike the
+    /// numeric pc instruction. Project the active call's text on its own
+    /// surface without changing numeric text handling or the saved VM.
+    package var firstDisplayMessages: [MessageTextLayer] {
+        guard usesFirstTitleWindow,
+              let frame = storage.frames.reversed().first(where: { frame in
+                  guard let label = frame.entryLabel.map(asciiLower) else { return false }
+                  return ["@@!dialogshowanswer", "@@!dialogshowmessage", "@@!dialogkeepmessageenable"].contains(label)
+              }),
+              let prompt = frame.stringParameters?.first, !prompt.isEmpty, prompt.utf8.count <= 8192
+        else { return messageTextLayers }
+        return storage.messages.keys.sorted().compactMap { handle in
+            guard var message = storage.messages[handle] else { return nil }
+            if message.background?.sourceSHA256 == Self.firstDialogSurface {
+                message.committedOutput = message.committedOutput.map { $0 == .text("_") ? .text(prompt) : $0 }
+            }
+            return projectedMessageTextLayer(handle: handle, message: message)
+        }
+    }
+
+    package static let firstDialogSurface = "2c306a6587b2c1c198ee4c9d3f7617dd53607556e0da544bef527cda66ee0ff5"
+
+    /// Expose only the live script's navigation bindings and enabled tab stops.
+    /// The player intersects these with its current visible hit regions.
+    package struct FirstMenuKeys: Sendable {
+        package let order: [UInt64: Int32]
+        package let movement: [Int32: Int]
+    }
+
+    package var firstMenuKeys: FirstMenuKeys? {
+        guard usesFirstTitleWindow, phase == .waitingForEvent, stopCallbackFrameDepth == nil,
+              !isDialogueWindowHidden, storage.systemKeyEnabled != false else { return nil }
+        var movement: [Int32: Int] = [:]
+        for key: Int32 in 0x25...0x28 {
+            guard let binding = storage.systemKeyBindings[key] else { continue }
+            switch asciiLower(binding.name) {
+            case "selecttabnext": movement[key] = 1
+            case "selecttabprev": movement[key] = -1
+            case "selecttab100next": movement[key] = 100
+            case "selecttab100prev": movement[key] = -100
+            default: break
+            }
+        }
+        guard !movement.isEmpty else { return nil }
+        let order = storage.buttonTabOrder.filter {
+            storage.enabledButtons.contains($0.key) && storage.buttonIsKnownUnlocked($0.key)
+        }
+        return order.isEmpty ? nil : FirstMenuKeys(order: order, movement: movement)
+    }
+
+    package mutating func chooseFirstDialogueFont(_ name: String?) throws {
+        guard usesFirstTitleWindow, phase == .waitingForEvent,
+              playbackStatus.currentLocation?.sourceSHA256 == Self.firstConfigurationPage,
+              stopCallbackButtons.values.contains(where: { $0.array == "font_configbutton" && $0.index == 0 })
+        else { throw ResourceError.rejected("first_font_menu_not_active") }
+        if let name {
+            guard (1...240).contains(name.utf8.count), !name.contains(where: { $0.isNewline || $0 == "\0" })
+            else { throw ResourceError.rejected("first_invalid_font_name") }
+            storage.fontOverrides["Font[0].Name"] = .string(name)
+        } else {
+            storage.fontOverrides.removeValue(forKey: "Font[0].Name")
+        }
+    }
+
+    static let firstLogLayout = "94194b4098f29f55ea10745c9fa831e26e3003dbd9fcbc1fd24460dbfc265c22"
+    package static let firstLogScript = "5c30a965200d9be73cf499fd79e210e3c21382413b3731642ddb88d624bc75d6"
+    package static let firstLogTrack = "73ac52d7234986200436c35c4bdec151b82ca9c9458c5f35db3d607a72aa1227"
+    static let firstLogKnob = "c64cf403e65ad428b56b8414b91eec36972683bc9b9cbd909f4937d70d1ce348"
+
+    package static let firstConfigurationFontPreview =
+        "427c9c751aca19b3d1ff8cf3094b906fc2ac08518dd93b5db46b805a964cbbbc"
+    package static let firstConfigurationOpacityPreview =
+        "13d6339cce23637a3ede2a590102125a0ed53de6022b6ab495451d5468d771a9"
+
+    var windowAutoIndex: Int32 { usesFirstTitleWindow ? 1 : 2 }
+    var windowSkipIndex: Int32 { usesFirstTitleWindow ? 2 : 3 }
+    var windowLoadIndex: Int32 { usesFirstTitleWindow ? 3 : 5 }
+    var windowConfigurationIndex: Int32 { usesFirstTitleWindow ? 0 : 8 }
+    var windowCallbackModule: String {
+        usesFirstTitleWindow ? "library/avg/avgsystem_custom.s" : "avg/avgsystem_custom.s"
+    }
+
+    /// The first title enables the background and petal objects without
+    /// issuing a placement command. Only supply the origin for those assets
+    /// in the presentation copy. Save and replay state must not change.
+    package var firstTitleDisplayLayers: [StaticImageLayer] {
+        var presentation = self
+        for (id, image) in storage.images where image.isDrawable && image.placement == nil {
+            guard let source = image.resource else { continue }
+            switch source.sourceSHA256 {
+            case "d5db74a6f5fdbc0915e07159886373c55cff1e1a562748425c991bf8fbdf74c3",
+                 "8816cf7e089371f20b6d7fb93d276d060d038009f1428f4c1d952c951622a5a2",
+                 "66f34f1ab097713c8c5a7502690da4e35048d7c387260cdcec55650ba3f7573c":
+                presentation.storage.images[id]?.placement = [0, 0, 0]
+            default: continue
+            }
+        }
+        return presentation.staticImageLayers
+    }
+}

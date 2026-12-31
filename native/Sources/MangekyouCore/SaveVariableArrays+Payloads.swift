@@ -15,6 +15,8 @@ extension SaveVariableArrays {
         let imagePayload: ImagePayload?
         var timerPayload: TimerPayload? = nil
         var messagePayload: MessagePayload? = nil
+        var theoraPayload: TheoraPayload? = nil
+        var builtinBaseWord: Int32? = nil
     }
 
     struct TimerPayload: Encodable, Sendable {
@@ -39,6 +41,47 @@ extension SaveVariableArrays {
             enabledByte == 1 && interval > 0 && elapsed >= 0 && elapsed < interval &&
                 updateMask == 0xff && secondaryUpdateMask == 0xff && rawUpdateMode == 0 &&
                 callbackStrings.count == 2 && callbackStrings[0].length > 0
+        }
+    }
+
+    struct TheoraPayload: Encodable, Sendable {
+        let decodedOffset: Int
+        let baseRecordWord: Int32
+        let fixedRecord: SaveReaderCursor.Reference
+        let x: Int32
+        let y: Int32
+        let z: Int32
+        let width: Int32
+        let height: Int32
+        let filenameOffset: Int
+        let filenameLength: Int
+        let currentTimeTicks: Int32
+        let playing: Bool
+        let enabled: Bool
+        let volume: Int32
+        let volumeType: Int32
+        let videoOnly: Bool
+        let inputMask: Int32
+        let outputMask: Int32
+        let blendMode: Int32
+        let loop: Bool
+        let field125: Bool
+        let textureFilter: UInt8
+        let nextDecodedOffset: Int
+
+        func filenameString(in state: Data) throws -> String {
+            guard filenameLength > 0 else { return "" }
+            let lower = state.startIndex + filenameOffset
+            let upper = lower + filenameLength
+            guard lower >= state.startIndex, upper <= state.endIndex else {
+                throw ResourceError.rejected("saved_theora_filename_bounds")
+            }
+            let slice = Data(state[lower..<upper])
+            let dosJapanese = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(0x0420))
+            guard let name = String(data: slice, encoding: dosJapanese) else {
+                throw ResourceError.rejected("saved_theora_filename_invalid")
+            }
+            return name
         }
     }
 
@@ -80,11 +123,13 @@ extension SaveVariableArrays {
         let staticScale: SIMD3<Int32>?
         let alignment: SIMD2<Int32>
         struct DrawSettings: Encodable, Sendable {
+            let recordVersion: Int32
             let channel: Int32
             let inputMask: Int32
             let outputMask: Int32
             let tabOrder: Int32
             let textureFilter: Int32
+            let blendMode: Int32
         }
         let drawSettings: DrawSettings
         struct ActivePlacement: Encodable, Sendable {
@@ -123,7 +168,9 @@ extension SaveVariableArrays {
         // For standalone video, the native writer stores animation speed at
         // +0x810, the layer remainder at +0x814 and action time at +0x898.
         // Keep the earlier report fields for slots written by research builds.
+        let nativeActionIndex: Int32
         let nativeActionElapsed: Int32
+        let nativeV11AnimationSpeedBits: UInt32?
         var nativeAnimationSpeed: Int32 { rawActionClockRemainder }
         var nativeLayerRemainder: Int32 { rawAnimationSpeed }
         let layerAuxiliaryFlags: SaveReaderCursor.Reference
@@ -145,6 +192,17 @@ extension SaveVariableArrays {
                                                  textureSlots: [TextureSlot]) -> Bool {
             source == nil && textureSlots.isEmpty
         }
+
+        // An early V10 desktop writer serialized a clear for unassigned
+        // slot zero. Require the verified UTF-16 marker and no pixel data.
+        static func isUnbackedSlotClear(source: SaveReaderCursor.Reference?,
+                                        textureSlots: [TextureSlot], state: Data) -> Bool {
+            guard source == nil, textureSlots.count == 1, let slot = textureSlots.first,
+                  slot.index == 0, slot.embeddedLength == 0, let name = slot.name, name.length == 2 else {
+                return false
+            }
+            return (try? name.utf16Text(in: state)) == "@"
+        }
     }
 
     struct ButtonPayload: Encodable, Sendable {
@@ -157,6 +215,7 @@ extension SaveVariableArrays {
         let drawableRectangle: [Int32]
         let stringOffsets: [Int]
         let textStrings: [SaveReaderCursor.Reference]
+        let v12TextTail: SaveReaderCursor.Reference?
         let rawTextCursor: Int32
         let rawTextMargins: [Int32]
         let rawKinsokuWordLength: Int32
@@ -171,6 +230,7 @@ extension SaveVariableArrays {
         let rawImageDrawGate: UInt8
         let rawImageEnableFlag: UInt8
         let rawButtonState: UInt8
+        let rawVolumeType: Int32
         let layerTiming: ImagePayload.LayerTiming
         let layerAuxiliaryFlags: SaveReaderCursor.Reference
         let rawActionIndex: Int32
@@ -190,10 +250,10 @@ extension SaveVariableArrays {
         // Keep raw user values in memory; reports expose only offsets and hashes.
         enum CodingKeys: String, CodingKey {
             case decodedOffset, imageLibraryOffset, imageSource, anchorName, fixedRecordOffset, drawableRectangle
-            case stringOffsets, textStrings, rawTextCursor, rawTextMargins, rawKinsokuWordLength, rawAsEnabled, rawApEnabled
+            case stringOffsets, textStrings, v12TextTail, rawTextCursor, rawTextMargins, rawKinsokuWordLength, rawAsEnabled, rawApEnabled
             case returnSpacing
             case userStrings, userIntegerReferences, soundNames, textureSlots
-            case rawImageDrawGate, rawImageEnableFlag, rawButtonState, rawCheckByte, rawLockByte
+            case rawImageDrawGate, rawImageEnableFlag, rawButtonState, rawVolumeType, rawCheckByte, rawLockByte
             case layerTiming, layerAuxiliaryFlags, rawActionIndex, rawActionElapsed, rawActionClockRemainder
             case rawActionSpeed, rawAnimationSpeed
             case spReference

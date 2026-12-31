@@ -81,28 +81,6 @@ extension ScriptMachine {
         step.action = "sound_position_observation_request_candidate"
     }
 
-    mutating func configurePlaybackMode(_ step: inout ScriptStep) throws {
-        let entryScope = try step.storage.requireTableScope()
-        let record = step.record
-        try record.arity(2)
-        guard nativeCommandProfile == .title03,
-              entryScope.count == 1,
-              let handle = entryScope.first,
-              ScriptStorage.isStreamHandle(handle) else {
-            throw ResourceError.rejected("stream_player_flags_requires_third_title_stream_scope")
-        }
-        func flagOperand(_ slot: Int) throws -> Int32 {
-            let value = try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_stream_player_flag_operand")
-            guard let integer = value.integer else {
-                throw ResourceError.rejected("stream_player_flag_requires_integer")
-            }
-            return integer
-        }
-        try step.storage.setStreamPlayerFlags(handle,
-            firstOperand: flagOperand(0), secondOperand: flagOperand(1))
-        step.action = "stream_player_flags_candidate"
-    }
-
     mutating func configureSoundFilter(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
@@ -179,31 +157,31 @@ extension ScriptMachine {
               case .string(let filter) = try filterOperand(1), filter.utf8.count <= 8192 else {
             throw ResourceError.rejected("image_filter_operand_outside_profile")
         }
-        // 0x5aeb58 assigns a filter string to one of 32 slots.
+        // The script's fo operand selects one of the recorded filter slots.
+        // Native 0x5aeb55 calls the image1 handler and 0x5aeb5a stores at
+        // +0x24. That branch does not establish the fo handler address.
+        let priorFilters = image.filterOverrides
         image.filterOverrides[index] = filter.isEmpty ? nil : filter
+        recordK07ChromaFilterWrite(location: record.location, handle: handle, index: index,
+            descriptor: filter, prior: priorFilters, image: image)
         step.storage.images[handle] = image
         step.action = "image_filter_override_candidate"
     }
 
     mutating func queryVolumeType(_ step: inout ScriptStep) throws {
-        let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        if nativeCommandProfile == .title03,
-           entryScope.count == 1,
-           let handle = entryScope.first,
-           let image = step.storage.images[handle] {
-            try record.arity(0)
+        try record.arity(0)
+        let scope = try step.storage.requireTableScope()
+        if scope.count == 1, let stream = scope.first, ScriptStorage.isStreamHandle(stream) {
             step.storage.clearResultBindings()
-            try step.storage.resultInteger(image.nativeVtnValue ?? 2)
-            step.action = "image_vtn_query_candidate"
+            try step.storage.resultInteger(step.storage.soundChannels[stream]?.volumeType ?? 0)
+            step.action = "sound_volume_type_query_candidate"
             return
         }
-        guard entryScope.count == 1,
-              let handle = entryScope.first,
+        guard scope.count == 1, let handle = scope.first,
               ScriptStorage.isDirectSoundHandle(handle) else {
             throw ResourceError.rejected("direct_sound_type_query_requires_scope")
         }
-        try record.arity(0)
         step.storage.clearResultBindings()
         try step.storage.resultInteger(step.storage.directSoundChannels[handle]?.volumeType ?? 0)
         step.action = "direct_sound_type_query_candidate"

@@ -120,15 +120,19 @@ extension ScriptStorage {
     // The caller supplies an index observed during the same direct expression
     // evaluation; do not re-evaluate the original index expression.
     mutating func recordSoundAliasReference(target: String, index: Int32, soundIndex: Int32, handle: UInt64) throws {
+        guard try readIndexed("snd", soundIndex) == .object(handle) else { return }
+        try recordAliasReference(target: target, index: index, text: "snd[\(soundIndex)]", handle: handle)
+    }
+
+    mutating func recordAliasReference(target: String, index: Int32, text: String, handle: UInt64) throws {
         let key = Data(asciiLower(target).utf8), frameIndex = frames.count - 1
-        guard index >= 0, try readIndexed("snd", soundIndex) == .object(handle) else { return }
+        guard index >= 0 else { return }
         let local = frames[frameIndex].locals[key] != nil
         let binding = local ? frames[frameIndex].locals[key] : global[key]
         let references = local ? frames[frameIndex].objectAliasReferences[key] : globalAliasReferences[key]
         guard local ? frames[frameIndex].objectAliases.contains(key) : globalObjectAliases.contains(key),
               let binding, binding.elements.indices.contains(Int(index)), binding.elements[Int(index)] == .object(handle),
               let references, references.indices.contains(Int(index)) else { return }
-        let text = "snd[\(soundIndex)]"
         guard aliasReferenceBytes() - (references[Int(index)]?.utf8.count ?? 0) + text.utf8.count <= 8 * 1024 * 1024 else {
             throw ResourceError.rejected("object_alias_reference_storage_limit")
         }
@@ -197,8 +201,15 @@ extension ScriptStorage {
             } else {
                 reference = value
             }
+            // inferred title-02: imoscripter_message.s:162 passes the bare
+            // undefined name "a" for Imo_EventHook_Message's second object
+            // parameter (the caller only declares \var,obj,p). Our call
+            // parameter model preserves the raw name; the callee assigns
+            // a=ParamStr[1] ("a"), which reads back its own declared object
+            // alias still holding the null declaration handle. Accept that
+            // null alias reference (the hook never uses a below).
             guard case .object(let handle)? = reference,
-                  isAliasTarget(handle) else {
+                  isAliasTarget(handle) || (isTitle02 && handle == Self.nullHandle) else {
                 throw ResourceError.rejected("object_alias_target_outside_profile")
             }
             let references = localAlias ? frames[i].objectAliasReferences[name] : globalAliasReferences[name]
@@ -249,21 +260,34 @@ extension ScriptStorage {
 
     /// Stage only empty and canonical snd[index] reference-only object arrays.
     /// Their relation to native runtime references remains inferred.
-    mutating func stageSavedSoundAliases(_ arrays: SaveVariableArrays) throws -> Int {
+    mutating func stageSavedSoundAliases(_ arrays: SaveVariableArrays, slotHeaderVersion: Int32 = 10) throws -> Int {
         var staged = self
+        var serializedStreamReferences: [String: String] = [:]
+        if slotHeaderVersion == 11 {
+            let streamRecords = arrays.records.filter {
+                asciiLower($0.textFields[0]) == "snd" && asciiLower($0.textFields[1]) == "snd" &&
+                    $0.header[$0.header.startIndex + 13] == 0
+            }
+            if streamRecords.count == 1, case .objectText(let streams) = streamRecords[0].values,
+               streams.count == Int(Self.streamChannelCount) {
+                for (index, element) in streams.enumerated() where element.reference == "0_snd,\(index)" {
+                    serializedStreamReferences[element.reference] = "snd[\(index)]"
+                }
+            }
+        }
         var count = 0
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "obj", record.header[record.header.startIndex + 13] == 1,
                   case .objectText(let elements) = record.values, !elements.isEmpty else { continue }
             let name = record.textFields[0], key = Data(asciiLower(name).utf8)
-            let isSoundAlias = elements.allSatisfy { element in
-                element.reference.isEmpty || (element.reference.hasPrefix("snd[") && element.reference.hasSuffix("]"))
+            let references = elements.map { serializedStreamReferences[$0.reference] ?? $0.reference }
+            let isSoundAlias = references.allSatisfy { reference in
+                reference.isEmpty || (reference.hasPrefix("snd[") && reference.hasSuffix("]"))
             }
             guard isSoundAlias else { continue }
             guard try staged.declare(name, category: "gvar", type: "obj", count: elements.count),
                   staged.global[key] != nil else { throw ResourceError.rejected("saved_sound_alias_binding_identity") }
-            for (index, element) in elements.enumerated() {
-                let text = element.reference
+            for (index, text) in references.enumerated() {
                 let handle: UInt64
                 if text.isEmpty { handle = Self.nullHandle }
                 else {

@@ -2,21 +2,19 @@ import Foundation
 
 extension ScriptMachine {
     static func isStartupBackupSite(_ location: ScriptLocation, line: Int) -> Bool {
-        location.sourceFile == "data7.pack/script/exceptionbackup/main.s" &&
-            location.sourceSHA256 == "49ed941ece01f3c525dcefa8d99a79d7c5b9e2c9b6f9b9c2248afd820ce99929" &&
-            location.lineNumber == line
+        location.lineNumber == line &&
+            startupBackupSources[location.sourceFile]?.contains(location.sourceSHA256) == true
     }
 
     static func isStartupCleanupSite(_ location: ScriptLocation, line: Int) -> Bool {
-        guard location.sourceFile == "data0.pack/startup.s", location.lineNumber == line else { return false }
-        if location.sourceSHA256 == "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1" {
-            return true
+        if location.sourceFile == "data0.pack/startup.s",
+           location.sourceSHA256 == SecondTitleProfile.startupSHA256 ||
+           location.sourceSHA256 == "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1" {
+            return location.lineNumber == line
         }
-        // R631 pins the third-title @@Free cleanup entry, backup deletion, and
-        // system-scope e sites to the R305 startup.s copy; native PC cleanup
-        // equivalence for this source remains not_tested.
-        return location.sourceSHA256 == "7b718e29b2000a658fb66c93b7d48ad366e3625ba01a0ad9c6f34af54b94137e" &&
-            [35, 37, 39].contains(line)
+        return location.sourceFile == "data0.pack/startup.s" &&
+            location.sourceSHA256 == "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c" &&
+            location.lineNumber == line + 4
     }
 
     package mutating func beginCleanShutdown() throws {
@@ -76,26 +74,32 @@ extension ScriptMachine {
     }
 
     static func isTitleQuitRequest(_ location: ScriptLocation) -> Bool {
-        (location.sourceFile == "data8.pack/script/title/main.s" && location.lineNumber == 81 &&
-            location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c") ||
-        (location.sourceFile == "data7.pack/script/title/main.s" && location.lineNumber == 101 &&
-            location.byteOffset == 1350 && location.byteLength == 15 &&
-            location.rangeSHA256 == "4160550b75776335dba7ac7887cc662bc3c7dacfc873318ba447b812ab614254" &&
-            location.sourceSHA256 == "d1bb44660f01e61abd6cc80b272c2e74cd16d2430ab70f8b288fe9fe678dafa0")
+        switch (location.sourceFile, location.lineNumber) {
+        case ("data8.pack/script/title/main.s", 81):
+            return location.sourceSHA256 == "affc85eb52bd090afa48af71c74910eb4bf11f13ac8123de3957a5dc2c3e141c"
+        case ("data7.pack/script/title/main.s", 69):
+            return location.sourceSHA256 == SecondTitleProfile.titleSHA256
+        case ("data7.pack/script/title/main.s", 96):
+            return location.sourceSHA256 == "90b4c2a8ab7a4c63c2579ebd779771655d85b7ff5b49f81b8d5813c64f8eaee3"
+        case ("data7.pack/script/title/main.s", 46):
+            return location.sourceSHA256 == "77f0e1395a0a322ba9b79b6e3cc81af2de869d5545b33fe4f0d0155e7d0328d3"
+        default:
+            return false
+        }
     }
 
     static func isTitleQuitCompletion(_ location: ScriptLocation) -> Bool {
-        (location.sourceFile == "data8.pack/script/sequence/onquit.s" && location.lineNumber == 23 &&
-            location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98") ||
-        // R630 pinned the third-title OnQuit.s system-scope `e` at this exact
-        // byte range. Its native dispatch is still an inferred candidate.
-        (location.sourceFile == "data7.pack/script/sequence/onquit.s" && location.lineNumber == 19 &&
-            location.byteOffset == 171 && location.byteLength == 2 &&
-            location.rangeSHA256 == "0dcf6a495ccbd5bd969f99c08791513379d23ca2b71823738884a057901f6eec" &&
-            location.sourceSHA256 == "c8f348d88aff21620ab13e3bb82cb279dcbf6dd9c5d42467184aeceb3b230895")
+        if location.sourceFile == "data7.pack/script/sequence/onquit.s", location.lineNumber == 19 {
+            return location.sourceSHA256 == SecondTitleProfile.quitSHA256
+        }
+        return (location.sourceFile == "data8.pack/script/sequence/onquit.s" ||
+         location.sourceFile == "data7.pack/script/sequence/onquit.s") && location.lineNumber == 23 &&
+            location.sourceSHA256 == "259ef0822d0b06c5d24b2178f8886f19070951097471c44546111ca8efb61a98" ||
+        (location.sourceFile == "data7.pack/script/sequence/onquit.s" && location.lineNumber == 14 &&
+            location.sourceSHA256 == "bc0cdbe76f738eb861526ee4ec2f4cc73cccad70ab5279adbf19b31e9b836f9d")
     }
 
-    package var isWaitingForStartupBackupConfirmation: Bool {
+    public var isWaitingForStartupBackupConfirmation: Bool {
         guard isWaitingForLoadConfirmation, storage.linkedPrimaryPlayMode == nil else { return false }
         return storage.frames.contains { frame in
             guard let caller = frame.returnProgram, let next = frame.returnIndex,
@@ -128,16 +132,10 @@ extension ScriptMachine {
         guard matches.count == 1, let button = matches.first else {
             throw ResourceError.rejected("load_confirmation_button_unavailable")
         }
-        storage.markTitle03ButtonTailUnknown(button.id)
         try dispatchStopCallback(pointer: (button.x, button.y), click: true)
         pendingButton = button.id
         if accept { pendingSlotDeletion?.confirmed = true }
         else { pendingSlotDeletion = nil }
-        if let selected = storage.selectedLocalResearchCheckpointMenuSlot,
-           storage.localResearchCheckpointMenuSlots[selected] != nil {
-            storage.localResearchCheckpointMenuAnswer = accept
-            storage.confirmedLocalResearchCheckpointMenuSlot = accept ? selected : nil
-        }
         return true
     }
 
@@ -194,44 +192,16 @@ extension ScriptMachine {
         guard loadMenuButtons.contains(handle) else {
             throw ResourceError.rejected("load_menu_button_not_selectable")
         }
-        storage.markTitle03ButtonTailUnknown(handle)
         try dispatchStopCallback(pointer: (x, y), click: true)
         pendingButton = handle
-    }
-
-    var localQuickSelection: Data? {
-        let key = Data("selectsavedata.svd".utf8)
-        guard nativeCommandProfile == .title03,
-              storage.localResearchCheckpointMenuSlots[key]?.fileName == "SelectSaveData.mklocal",
-              case .string(let selected) = try? storage.read("_SelectSaveFilename"),
-              asciiLower(selected) == "selectsavedata.svd" else { return nil }
-        return key
     }
 
     public mutating func dispatchSystemTaskMenuButton(_ handle: UInt64, x: Int32, y: Int32) throws {
         guard systemTaskMenuButtons.contains(handle) else {
             throw ResourceError.rejected("system_task_menu_button_not_selectable")
         }
-        let selectedLocalSlotKey: Data? = {
-            guard loadMenuButtons.contains(handle),
-                  storage.buttonUserStrings[handle]?[0].map(asciiLower) == "@@!data",
-                  let rawName = storage.buttonUserStrings[handle]?[1] else { return nil }
-            let key = Data(asciiLower(rawName).utf8)
-            return storage.localResearchCheckpointMenuSlots[key] == nil ? nil : key
-        }()
-        let clearsLocalSlotSelection = storage.buttonUserStrings[handle]?[0].map(asciiLower) == "@@!cancel"
-        storage.markTitle03ButtonTailUnknown(handle)
         try dispatchStopCallback(pointer: (x, y), click: true)
         pendingButton = handle
-        if let selectedLocalSlotKey {
-            storage.selectedLocalResearchCheckpointMenuSlot = selectedLocalSlotKey
-            storage.confirmedLocalResearchCheckpointMenuSlot = nil
-            storage.localResearchCheckpointMenuAnswer = nil
-        } else if clearsLocalSlotSelection {
-            storage.selectedLocalResearchCheckpointMenuSlot = nil
-            storage.confirmedLocalResearchCheckpointMenuSlot = nil
-            storage.localResearchCheckpointMenuAnswer = nil
-        }
         if systemLoadTaskID != nil, storage.buttonUserStrings[handle]?[0].map(asciiLower) == "@@!delete",
            let name = storage.buttonUserStrings[handle]?[1].map(asciiLower),
            let source = saveSources[Data(name.utf8)] {
@@ -273,17 +243,6 @@ extension ScriptMachine {
 
     public var canStartFromTitle: Bool { titleStartButton != nil }
 
-    package var thirdTitleMenuCoverPointer: (x: Int32, y: Int32)? {
-        guard canStartFromTitle, program.document.records.indices.contains(pc - 1) else { return nil }
-        let location = program.document.records[pc - 1].location
-        guard location.sourceFile == "data7.pack/script/title/main.s",
-              location.sourceSHA256 == "d1bb44660f01e61abd6cc80b272c2e74cd16d2430ab70f8b288fe9fe678dafa0",
-              location.lineNumber == 49,
-              let cover = try? storage.read("coveron").integer, cover != 0 else { return nil }
-        // The pinned callback dismisses the cover when the pointer moves past x=1000.
-        return (1176, 177)
-    }
-
     public var isWaitingForStoryChoice: Bool {
         phase == .waitingForEvent && stopCallbackFrameDepth == nil &&
             stopCallback == (try? program.label("@@!Avg_SelectOnStopEvent")) && stopCallback != nil
@@ -321,20 +280,19 @@ extension ScriptMachine {
     }
 
     public func storyChoiceTextStyle(_ handle: UInt64) -> ChoiceTextStyle {
-        let text = storage.buttonText[handle]
-        var font = ScriptStorage.MessageObject.FontSelection(legacyJapanese: text?.usesLegacyJapaneseOutput == true)
+        var slot: Int32 = 0
         var height: Int32 = 24
         var color: UInt32 = 0xffff_ffff
-        for operation in text?.pendingOutput ?? [] {
+        for operation in storage.buttonText[handle]?.pendingOutput ?? [] {
             guard case .directive(let name, let values) = operation else { break }
             switch name {
-            case "f": font.select(values)
+            case "f" where values.count == 1: slot = values[0]
             case "s" where values.count == 2: height = min(8192, max(1, values[1]))
             case "c" where values.count == 1: color = UInt32(bitPattern: values[0])
             default: break
             }
         }
-        let key = "Font[\(font.slot)].Name"
+        let key = "Font[\(slot)].Name"
         let fontName: String?
         if case .string(let name) = storage.fontOverrides[key] {
             fontName = name
@@ -345,8 +303,17 @@ extension ScriptMachine {
     }
 
     public func storyChoiceText(_ index: Int32) -> String? {
-        guard isWaitingForStoryChoice,
-              case .object(let list) = try? storage.read("SelectButtonList") else { return nil }
+        guard isWaitingForStoryChoice else { return nil }
+        // The first AVG selection routine forwards ParamStr[0...3] to the
+        // buttons and then waits in this same call frame, without a list.
+        if usesFirstTitleWindow,
+           researchStopCallbackLocation?.sourceSHA256 == FirstTitleProfile.selection {
+            guard (0..<4).contains(index), visibleStoryChoiceButtons.values.contains(index),
+                  case .string(let value) = try? storage.readIndexed("ParamStr",index), !value.isEmpty
+            else { return nil }
+            return value
+        }
+        guard case .object(let list) = try? storage.read("SelectButtonList") else { return nil }
         return try? storage.lists[list]?.line(at: index)
     }
 
@@ -379,7 +346,22 @@ extension ScriptMachine {
 
     package var researchWindowAutoButton: UInt64? {
         guard researchWindowAutoUnavailableReason == nil,
-              case .object(let handle) = try? storage.readIndexed("SysButton", 2) else { return nil }
+              case .object(let handle) = try? storage.readIndexed("SysButton", windowAutoIndex) else { return nil }
         return handle
+    }
+}
+
+extension ScriptMachine {
+    package var atSoundMenu: Bool {
+        guard phase == .waitingForEvent, let site = playbackStatus.currentLocation else { return false }
+        return (site.sourceSHA256 == "5ebcf8c924b57b75e92fdf74095812778a54d5f12f8e98f1156effded947f2aa" ||
+                storage.isTitle02 && site.sourceSHA256 == SecondTitleProfile.musicSHA) &&
+            site.lineNumber == 15 && stopCallbackFrameDepth == nil
+    }
+
+    package mutating func dispatchSoundCancelKey() throws {
+        guard atSoundMenu else { throw ResourceError.rejected("sound_cancel_outside_menu") }
+        try dispatchStopCallback()
+        pendingLoadEscape = true
     }
 }

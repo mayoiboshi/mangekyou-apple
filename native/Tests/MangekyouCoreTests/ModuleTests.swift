@@ -3,6 +3,165 @@ import Foundation
 @testable import MangekyouCore
 
 final class ModuleTests: XCTestCase {
+    func testNumberedRouteTagsRequireRegisteredCallsAndCarryTheCallerPath() throws {
+        try temporary { root in
+            let script = try write(root, "chapter.s", #"""
+            \gvar,str,Caller
+            \gvar,int,Route,Before,After
+            \vexs,RouteText[0]
+            \cal,Before=ResultInt[0]
+            \gvar,str,RouteText[2]
+            \vexs,RouteText[0]
+            \cal,After=ResultInt[0]
+            ^selectset1
+            ^selectjmp
+            \wait,900
+            @@!Avg_SelectSetCommand
+            \cal,Caller=ParamStr[0],Route=ParamInt[1]
+            \ret
+            @@!Avg_SelectFlagJmp
+            \wait,23
+            """#)
+            let dir = try SafeDirectory(root)
+            let catalog = try ScriptModuleCatalog(entries: [script])
+            let program = try ScriptProgram(ScriptDocument(data: dir.read(script.sourceFile), relativePath: script.sourceFile))
+            var base = try ScriptMachine(program: program, allowExperimental: true,
+                repository: ScriptRepository(directory: dir, catalog: catalog))
+            base.storage.isTitle02 = true
+            var missing = base
+            try missing.run()
+            XCTAssertEqual(missing.stopReason, "route_tag_registration_missing")
+            try base.storage.registerReplacement(key: "^selectset", value: #"\sub,@@!Avg_SelectSetCommand,self,SelfFileName,"#)
+            try base.storage.registerReplacement(key: "^selectjmp", value: #"\jmp,@@!Avg_SelectFlagJmp,self,"#)
+            try base.run()
+            XCTAssertNil(base.stopReason)
+            XCTAssertEqual(base.clickWaitRemaining, 23)
+            XCTAssertEqual(try base.value(named: "Caller"), .string("chapter.s"))
+            XCTAssertEqual(try base.value(named: "Route"), .integer(1))
+            XCTAssertEqual(try base.value(named: "Before"), .integer(0))
+            XCTAssertEqual(try base.value(named: "After"), .integer(2))
+        }
+    }
+
+    func testSecondTitleViewScrollSamplesOnlyItsSingleZeroPeriodTimer() throws {
+        let source = Data(#"""
+        \gvar,int,Sample
+        \gvar,timer,Pan
+        \scp,Pan
+        \l,@@!ViewScroll
+        \t,0
+        \e
+        \clk,200
+        @@!ViewScroll
+        \scp,inp
+        \mp
+        \cal,Sample=ResultInt[0]
+        \ret
+        """#.utf8)
+        let program = try ScriptProgram(ScriptDocument(data:source,relativePath:"test.s"))
+        var player = try ScriptMachine(program:program,allowExperimental:true)
+        player.storage.isTitle02 = true
+        try player.supplyInitialPointerSample((640,360))
+        try player.run()
+        XCTAssertTrue(player.secondTitleViewTimerActive)
+        XCTAssertEqual(player.clickWaitRemaining,200)
+        XCTAssertFalse(try player.dispatchDueTimer())
+        player.updateSecondTitlePointer(x:1120,y:410)
+        player.updateSecondTitlePointer(x:1280,y:410)
+        player.updateSecondTitlePointer(x:500,y:-1)
+        player.advanceTimerClock(ticks:33)
+        XCTAssertTrue(try player.dispatchDueTimer())
+        XCTAssertFalse(player.secondTitleViewTimerActive)
+        try player.run()
+        XCTAssertEqual(try player.value(named:"Sample"),.integer(1120))
+        XCTAssertEqual(player.clickWaitRemaining,200)
+        XCTAssertFalse(try player.dispatchDueTimer())
+        let handle = try XCTUnwrap(player.storage.timers.keys.first)
+        player.storage.timers[handle]?.interval = 1
+        XCTAssertFalse(player.secondTitleViewTimerActive)
+        player.storage.timers[handle]?.interval = 0
+        player.storage.isTitle02 = false
+        XCTAssertFalse(player.secondTitleViewTimerActive)
+    }
+
+    func testLegacySliderCannotLoadFromUnboundScriptAtSameLogicalPath() throws {
+        let bytes = Data(#"""
+        \gvar,bar,Bar
+        \scp,Bar
+        \l,"Scroll_Button.b","Scroll_Bar_s.b",0
+        """#.utf8)
+        let document = try ScriptDocument(data:bytes,relativePath:"data7.pack/script/config/layout.s")
+        var player = try ScriptMachine(program:ScriptProgram(document),allowExperimental:true)
+        player.storage.isTitle02 = true
+        try player.run()
+        XCTAssertEqual(player.stopReason,"table_object_scope_required")
+        XCTAssertTrue(player.soundmodeBarControls.isEmpty)
+    }
+
+    func testSecondTitleRestatedFadeRetainsOnlyUnclaimedInitialLevels() throws {
+        try temporary { root in
+            let script = try write(root, "audio.s", #"""
+            \scp,snd[3]
+            \l,"clip.ogg"
+            \v,0,0
+            \pan,0,1000\v,128,1000\p,1
+            \pan,0,1000\v,128,1000\p,1
+            \pan,0,1000\v,128,1000\p,1
+            """#)
+            var ogg = Data("OggS".utf8) + Data(repeating: 0, count: 23)
+            ogg[5] = 2; ogg[26] = 1; ogg.append(30)
+            ogg.append(Data([1]) + Data("vorbis".utf8) + Data(repeating: 0, count: 23))
+            try ogg.write(to: root.appendingPathComponent("clip.ogg"))
+            let clip = ScriptModuleReference(logicalPath: "clip.ogg", sourceFile: "clip.ogg", sourceSHA256: ogg.sha256Hex)
+            let repo = try ScriptRepository(directory: SafeDirectory(root), catalog: .init(entries: [script,clip]))
+            let bytes = try SafeDirectory(root).read(script.sourceFile)
+            let program = try ScriptProgram(ScriptDocument(data: bytes, relativePath: script.sourceFile))
+            var machine = try ScriptMachine(program: program, allowExperimental: true, repository: repo)
+            machine.storage.isTitle02 = true
+            let musicRoot = try write(root, "music.s", #"""
+            \scp,snd[1]\l,"clip.ogg"
+            \v,256,0\pan,0,0\p,1
+            \v,256,1500\pan,0,1500\p,1
+            """#)
+            let music = try SafeDirectory(root).read(musicRoot.sourceFile)
+            let musicRepository = try ScriptRepository(directory: SafeDirectory(root), catalog: .init(entries: [musicRoot,clip]))
+            let song = try ScriptProgram(ScriptDocument(data: music, relativePath: musicRoot.sourceFile))
+            var playback = try ScriptMachine(program: song, allowExperimental: true, repository: musicRepository)
+            playback.storage.isTitle02 = true
+            try playback.run()
+            try playback.acknowledgeSoundPlayback()
+            try playback.run()
+            let musicChannel = try XCTUnwrap(playback.soundPlaybackChannel)
+            XCTAssertEqual(playback.soundPlaybackInitialVolume, 256)
+            XCTAssertEqual(playback.immediateSoundPans[musicChannel], 0)
+            XCTAssertEqual(playback.takeSoundVolumeChanges()[musicChannel]?.duration, 1500)
+            try machine.run()
+            let channel = try XCTUnwrap(machine.soundPlaybackChannel)
+            XCTAssertEqual(machine.soundPlaybackInitialVolume, 0)
+            try machine.acknowledgeSoundPlayback()
+            try machine.run()
+            XCTAssertEqual(machine.soundPlaybackInitialVolume, 0)
+            XCTAssertEqual(machine.immediateSoundPans[channel], 0)
+            XCTAssertEqual(machine.takeSoundVolumeChanges()[channel]?.duration, 1000)
+            XCTAssertEqual(machine.takeSoundPanChanges()[channel]?.duration, 1000)
+            try machine.acknowledgeSoundPlayback()
+            try machine.run()
+            XCTAssertEqual(machine.phase, .waitingForMedia)
+            XCTAssertNil(machine.soundPlaybackInitialVolume)
+            XCTAssertNil(machine.immediateSoundPans[channel])
+        }
+    }
+
+    func testSecondTitleNativeSystemBankIsDistinctFromTheSlotMarker() throws {
+        let marker = SecondTitleProfile.systemMarker
+        XCTAssertEqual(marker.count, 44)
+        XCTAssertEqual(SecondTitleProfile.slotMarker.count, 40)
+        let bank = try SaveSystemData.encodeNew(from: ScriptStorage(), headerTemplate: marker, seed: 41)
+        XCTAssertNoThrow(try SaveSystemData(data: bank, headerTemplate: marker))
+        XCTAssertThrowsError(try SaveSystemData(data: bank,
+            headerTemplate: SecondTitleProfile.slotMarker + marker.suffix(4)))
+    }
+
     func testParentRelativeIncludeStaysInCatalogAndUsesLookupOrder() throws {
         try temporary { root in
             let main = try write(root, "dir/deep/root.s", "\\gvar,int,#sum\n@@@..\\child.s\n\\cal,#sum=#sum+1")
@@ -21,6 +180,47 @@ final class ModuleTests: XCTestCase {
             let result = try machine(root, [main, child, fallback])
             XCTAssertEqual(result.phase, .finished)
             XCTAssertEqual(try result.value(named: "#sum"), .integer(8))
+        }
+    }
+    func testTrailingHorizontalLabelPaddingCandidateResolvesDirectSub() throws {
+        try temporary { root in
+            let script = try write(root, "root.s", "@@!Start\n\\gvar,int,#calls\n\\sub,@@Work\n\\wait,1\n@@Work\t\n\\cal,#calls=#calls+1\n\\ret")
+            let result = try machine(root, [script])
+            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(try result.value(named: "#calls"), .integer(1))
+        }
+    }
+    func testSatMedianCandidateClampsThreeSignedOperandsAndReplacesResults() throws {
+        try temporary { root in
+            let script = try write(root, "root.s", #"""
+            @@!Start
+            \gvar,int,#value
+            \gvar,int,#lower
+            \gvar,int,#upper
+            \gvar,int,#above
+            \gvar,int,#below
+            \gvar,int,#inside
+            \cal,#lower=-10
+            \cal,#upper=10
+            \cal,#value=25
+            \fmt,"stale",0
+            \sat,#value,#lower,#upper
+            \cal,#above=ResultInt
+            \cal,#value=-15
+            \sat,#value,#lower,#upper
+            \cal,#below=ResultInt
+            \cal,#value=3
+            \sat,#value,#lower,#upper
+            \cal,#inside=ResultInt
+            \wait,1
+            """#)
+            let result = try machine(root, [script])
+            XCTAssertEqual(result.phase, .waiting)
+            XCTAssertEqual(try result.value(named: "#above"), .integer(10))
+            XCTAssertEqual(try result.value(named: "#below"), .integer(-10))
+            XCTAssertEqual(try result.value(named: "#inside"), .integer(3))
+            XCTAssertEqual(try result.value(named: "ResultInt"), .integer(3))
+            XCTAssertThrowsError(try result.value(named: "ResultStr"))
         }
     }
     func testOptInSummaryListsLoadedScriptsAndIncludedSources() throws {
@@ -46,7 +246,6 @@ final class ModuleTests: XCTestCase {
             XCTAssertFalse(machine.summary.sourceVisits?.contains { $0.firstLocation.sourceFile == "child.s" } ?? true)
         }
     }
-
     func testFileExistenceRejectsDirectoryTraversalAndTreatsSafeDirectoryAsAbsent() throws {
         let ref = ScriptModuleReference(logicalPath: "root.s", sourceFile: "root.s",
                                         sourceSHA256: Data("root".utf8).sha256Hex)
@@ -161,6 +360,36 @@ final class ModuleTests: XCTestCase {
             try ambiguous.run()
             XCTAssertEqual(ambiguous.stopReason, "active_caller_label_ambiguous")
             XCTAssertEqual(try ambiguous.value(named: "#hideCount"), .integer(0))
+        }
+    }
+
+    func testSelfSelectorSubCanResolveCallerLabelWithArguments() throws {
+        try temporary { root in
+            let parent = try write(root, "root.s", #"""
+            @@!Start
+            \gvar,int,#value
+            \sub,@@!Helper,"lib/worker.s"
+            \wait,1
+            @@!ParentCallback
+            \cal,#value=ParamInt[0]
+            \ret
+            """#)
+            let child = try write(root, "copy/worker.s", #"""
+            @@!Helper
+            \sub,@@!ParentCallback,self,7
+            \ret
+            """#, logical: "lib/worker.s")
+            let catalog = try ScriptModuleCatalog(entries: [parent, child])
+            let directory = try SafeDirectory(root)
+            var machine = try ScriptMachine(
+                program: ScriptProgram(ScriptDocument(data: directory.read(parent.sourceFile),
+                                                       relativePath: parent.sourceFile)),
+                allowExperimental: true, entryLabel: "@@!Start",
+                repository: ScriptRepository(directory: directory, catalog: catalog))
+            try machine.run()
+            XCTAssertEqual(machine.phase, .waiting)
+            XCTAssertEqual(try machine.value(named: "#value"), .integer(7))
+            XCTAssertTrue(machine.traces.contains { $0.action == "ancestor_module_call_candidate" })
         }
     }
 
@@ -289,6 +518,87 @@ final class ModuleTests: XCTestCase {
         XCTAssertThrowsError(try mismatchedSource.applySelectionManifest(
             JSONEncoder().encode(wrongSource), catalogData: catalogData))
         XCTAssertThrowsError(try mismatchedSource.resolve("script/title/start_off.png"))
+    }
+    func testSavedBuiltinIdentityDiagnosticNamesAvailableAndMissingHandles() throws {
+        func int32(_ value: Int32) -> Data {
+            var little = value.littleEndian
+            return withUnsafeBytes(of: &little) { Data($0) }
+        }
+        func utf16(_ value: String) -> Data {
+            var length = Int16(value.utf16.count).littleEndian
+            return withUnsafeBytes(of: &length) { Data($0) } + value.data(using: .utf16LittleEndian)!
+        }
+        func builtin(_ name: String) -> Data {
+            var header = Data(repeating: 0, count: 18)
+            header[12] = 2
+            header[13] = 0
+            return header + utf16(name) + utf16(name) + Data(repeating: 0, count: 16) + int32(1)
+                + utf16("0_\(name),0") + Data("objd".utf8) + int32(1) + int32(0)
+        }
+        let state = int32(2) + builtin("sys") + builtin("twitter")
+        let arrays = try SaveVariableArrays(state: state, decodedOffset: 0, inspectVersion11: true)
+        let checks = ScriptStorage().savedBuiltinIdentityChecks(arrays)
+        XCTAssertEqual(checks.map(\.name), ["sys", "twitter"])
+        XCTAssertEqual(checks.map(\.status), [.verified, .inferred])
+        XCTAssertNil(checks[0].issue)
+        XCTAssertNil(checks[0].expectedCapacity)
+        XCTAssertEqual(checks[1].issue, "opaque_saved_builtin_identity_only_no_methods")
+        XCTAssertNil(checks[1].expectedCapacity)
+        XCTAssertEqual(ScriptStorage().verifiedSavedBuiltinIdentityCount(arrays), 1)
+        XCTAssertThrowsError(try ScriptStorage().read("twitter"))
+        var staged = ScriptStorage()
+        staged.allowSavedV11OpaqueBuiltinIdentityCandidates = true
+        guard case .object = try staged.read("twitter") else { return XCTFail("Expected an opaque identity candidate") }
+    }
+
+    func testSavedDirectSoundIdentityReportsComparedCapacity() throws {
+        func int32(_ value: Int32) -> Data {
+            var little = value.littleEndian
+            return withUnsafeBytes(of: &little) { Data($0) }
+        }
+        func utf16(_ value: String) -> Data {
+            var length = Int16(value.utf16.count).littleEndian
+            return withUnsafeBytes(of: &length) { Data($0) } + value.data(using: .utf16LittleEndian)!
+        }
+        var header = Data(repeating: 0, count: 18)
+        header[12] = 2
+        var state = int32(1) + header + utf16("dsnd") + utf16("dsnd") + Data(repeating: 0, count: 16) + int32(15)
+        for index in 0..<15 {
+            state += utf16("0_dsnd,\(index)") + Data("objd".utf8) + int32(1) + int32(0)
+        }
+        let arrays = try SaveVariableArrays(state: state, decodedOffset: 0, inspectVersion11: true)
+
+        var fifteenChannelStorage = ScriptStorage()
+        fifteenChannelStorage.directSoundChannelCount = 15
+        let matched = try XCTUnwrap(fifteenChannelStorage.savedBuiltinIdentityChecks(arrays).first)
+        XCTAssertEqual(matched.expectedCapacity, 15)
+        XCTAssertEqual(matched.elementCount, 15)
+        XCTAssertEqual(matched.status, .verified)
+        XCTAssertNil(matched.issue)
+
+        let defaultStorage = try XCTUnwrap(ScriptStorage().savedBuiltinIdentityChecks(arrays).first)
+        XCTAssertEqual(defaultStorage.expectedCapacity, 16)
+        XCTAssertEqual(defaultStorage.status, .unsupported)
+        XCTAssertEqual(defaultStorage.issue, "saved_builtin_sound_capacity_mismatch")
+    }
+
+    func testV11SelfReferenceScopeMapsOnlyBoundGlobalObjects() throws {
+        var storage = ScriptStorage()
+        try storage.declare("selectbuttonlist", category: "gvar", type: "list")
+        let frame = try XCTUnwrap(storage.frames.first)
+        guard case .object(let systemHandle) = try storage.read("sys"),
+              case .object(let listHandle) = try storage.read("selectbuttonlist") else {
+            return XCTFail("Expected staged global object handles")
+        }
+
+        XCTAssertEqual(try ScriptMachine.restoredScope("0_sys,0", storage: storage, frame: frame,
+                                                       slotHeaderVersion: 11), [systemHandle])
+        XCTAssertEqual(try ScriptMachine.restoredScope("0_selectbuttonlist,0", storage: storage, frame: frame,
+                                                       slotHeaderVersion: 11), [listHandle])
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("1_selectbuttonlist,0", storage: storage,
+                                                             frame: frame, slotHeaderVersion: 11))
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("0_selectbuttonlist,0", storage: storage,
+                                                             frame: frame, slotHeaderVersion: 10))
     }
 
     func testIdenticalAliasesResolveDeterministicallyWithoutMountPriority() throws {

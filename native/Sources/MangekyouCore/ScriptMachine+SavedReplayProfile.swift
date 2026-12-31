@@ -46,8 +46,6 @@ extension ScriptMachine {
                 switch record.command.map(asciiLower) {
                 case "cal", "if", "for", "case", "scp", "fmt", "vexs", "jmp", "sub", "subp", "wait", "clk", "draw", "zero":
                     supported = true
-                case "srct":
-                    supported = record.fields.count == 1
                 case "var", "gvar", "svar":
                     let type = record.fields.first.map { asciiLower($0.raw) }
                     supported = type == "int" || type == "str" || type == "table" || type == "list" || type == "obj" || type == "img" || type == "msg" || type == "sbtn" || type == "simg" || type == "btn" ||
@@ -58,7 +56,7 @@ extension ScriptMachine {
                     // even though its previous drawable state is not staged.
                     supported = (scope == [ScriptStorage.fileLogHandle] && record.fields.count == 1) ||
                         (record.fields.isEmpty && scope.count == 1 &&
-                         scope.allSatisfy { probe.storage.buttons.contains($0) || probe.storage.images[$0] != nil || probe.storage.messages[$0] != nil })
+                         scope.allSatisfy { probe.storage.buttons.contains($0) || probe.storage.images[$0] != nil || probe.storage.messages[$0] != nil || probe.storage.movies[$0] != nil })
                 case "c" where probe.storage.frames.last?.tableScope == [ScriptStorage.effectHandle]:
                     // Mode 1 bypasses replacement even when the host flag is unknown.
                     guard (probe.storage.effectCapturePriority != nil && probe.storage.fadeInDuration == nil) ||
@@ -75,6 +73,8 @@ extension ScriptMachine {
                 case "in", "out": supported = (imageScope || messageScope || buttonScope) && record.fields.count == 1
                 case "o": supported = messageScope || (buttonScope && scope.allSatisfy { probe.storage.buttonTextBounds[$0] != nil })
                 case "ap" where scope == [ScriptStorage.systemHandle]: supported = record.fields.count == 1
+                case "cc" where scope == [ScriptStorage.imagePoolHandle]:
+                    supported = record.fields.count <= 1
                 case "cc": supported = messageScope || scope == [ScriptStorage.fileLogHandle] || scope == [ScriptStorage.lineLogHandle]
                 case "ap", "as", "nsw", "kwl", "kwb", "kwe", "ns": supported = messageScope
                 case "?c" where scope == [ScriptStorage.effectHandle] || scope == [ScriptStorage.dialogueLogHandle]:
@@ -133,18 +133,26 @@ extension ScriptMachine {
                 case "?p" where imageScope || buttonScope || messageScope:
                     supported = record.fields.isEmpty
                 case "?p" where streamScope: supported = record.fields.isEmpty
-                case "pm" where streamScope:
-                    supported = probe.nativeCommandProfile == .title03 && record.fields.count == 2
                 case "?l" where streamScope, "?fo" where streamScope: supported = record.fields.isEmpty
                 case "?p" where movieScope:
-                    supported = movieDecoded
+                    supported = record.fields.isEmpty &&
+                        (movieDecoded || scope.first.flatMap { probe.storage.movies[$0]?.resource } != nil)
                 case "del":
                     let names = record.fields.map { asciiLower($0.raw) }
+                    let isSingleSavedTheora = names.count == 1 && !names[0].isEmpty && {
+                        let key = Data(names[0].utf8)
+                        guard probe.storage.frames.last?.locals[key] == nil,
+                              probe.storage.global[key]?.elements.count == 1,
+                              case .object(let handle) = probe.storage.global[key]?.first else {
+                            return false
+                        }
+                        return probe.storage.movies[handle] != nil
+                    }()
                     // The movie and play-state cleanup routines delete these temporary scalars.
                     let cleanup = ["avg_moviesystemlockvalue", "misc_keepplaystate",
                                    "avg_movieclicklock", "avg_movieforcewait", "avg_moviefadetime",
                                    "avg_moviefadefile"]
-                    supported = movieDecoded && (names == ["avg_theoramovie"] ||
+                    supported = isSingleSavedTheora || (movieDecoded && (names == ["avg_theoramovie"] ||
                         (!names.isEmpty && names.allSatisfy { name in
                             guard cleanup.contains(name) else { return false }
                             let key = Data(name.utf8)
@@ -154,7 +162,7 @@ extension ScriptMachine {
                             case .object: return false
                             case nil: return probe.storage.lookupCategory(name) == 0
                             }
-                        }))
+                        })))
                 case "e":
                     supported = movieScope || messageScope || (scope.count == 1 && scope.allSatisfy { handle in
                         probe.storage.buttonResources[handle] != nil ||
@@ -206,40 +214,17 @@ extension ScriptMachine {
                 case "mc": supported = messageScope && record.fields.isEmpty
                 case "mm", "bm": supported = cameraScope || imageScope
                 case "ps", "?dc", "?e": supported = imageScope
-                case "wim":
-                    supported = probe.nativeCommandProfile == .title03 && imageScope && record.fields.count == 1
                 case "midx": supported = imageScope && record.fields.count == 1
                 case "?m": supported = imageScope && record.fields.isEmpty
                 case "exv": supported = imageScope && (1...2).contains(record.fields.count)
                 case "col":
                     supported = (cameraScope && (3...4).contains(record.fields.count)) ||
-                        (imageScope && (probe.nativeCommandProfile == .title03
-                            ? record.fields.count == 4 : (4...5).contains(record.fields.count)))
+                        (imageScope && (4...5).contains(record.fields.count))
                 case "g": supported = (cameraScope || imageScope) && record.fields.count == 10
                 case "g2": supported = (cameraScope || imageScope || messageScope) && record.fields.count == 2
                 case "tf": supported = movieScope || cameraScope || imageScope
-                case "vtn":
-                    if probe.nativeCommandProfile == .title03 {
-                        supported = imageScope && record.fields.count == 1
-                    } else {
-                        supported = movieScope || imageScope || streamScope || messageScope || buttonScope
-                    }
-                case "?vtn":
-                    supported = probe.nativeCommandProfile == .title03 && imageScope && record.fields.isEmpty
-                case "tab":
-                    if probe.nativeCommandProfile == .title03 {
-                        supported = (imageScope || buttonScope) && record.fields.count == 1
-                    } else {
-                        supported = imageScope || buttonScope
-                    }
-                case "sp":
-                    if probe.nativeCommandProfile == .title03 {
-                        supported = (imageScope && record.fields.count == 2) ||
-                            (buttonScope && record.fields.count == 2)
-                    } else {
-                        supported = (imageScope && (1...2).contains(record.fields.count)) ||
-                            (buttonScope && record.fields.count == 2)
-                    }
+                case "vtn": supported = movieScope || imageScope || streamScope || messageScope || buttonScope
+                case "tab", "sp": supported = imageScope || buttonScope
                 case "us", "ui": supported = buttonScope
                 case "ds": supported = buttonScope || imageScope
                 case "li": supported = (buttonScope || imageScope) && probe.repositoryForPreparation != nil

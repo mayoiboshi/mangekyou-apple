@@ -46,32 +46,37 @@ extension ScriptMachine {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
         let albumPointerCycle =
-            record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s" &&
-            record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
-            record.location.lineNumber == 299
+            (record.location.sourceFile == "data7.pack/script/albummode/viewfunction.s" ||
+             record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s") &&
+            ((record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
+              record.location.lineNumber == 299) ||
+             (step.storage.isTitle02 && SecondTitleProfile.isAlbumInput(record.location)))
         if !isLinkedLogTask && !albumPointerCycle { try record.arity(2) }
         let keys = try record.fields.indices.map { try record.field($0) }
         let standardKeys = keys == ["$10002", "$1001B"]
-        let albumKeys = albumPointerCycle && pointerPosition != nil &&
+        let albumKeys = albumPointerCycle && (pointerPosition != nil || pendingAlbumViewerKey != nil) &&
             keys == ["$10002", "$1001B", "$400F0", "$400F1"]
         let logKeys = isLinkedLogTask && keys == ["$10002", "$1001B", "$10009"]
         let logWheel = isLinkedLogTask && keys == ["$400F0", "$400F1"]
-        let logNavigation = isLinkedLogTask && keys == ["$00026", "$00028", "$00021", "$00022",
-            "$30026", "$30028", "$30021", "$30022", "$2000D"]
-        let standardKeysDuringPointerClick = pendingClick && pointerPosition != nil && standardKeys
+        let arrows = ["$00026", "$00028", "$00021", "$00022", "$30026", "$30028", "$30021", "$30022"]
+        let logNavigation = isLinkedLogTask && (keys == arrows + ["$2000D"] ||
+            (keys == arrows && usesFirstTitleWindow && record.location.sourceSHA256 == Self.firstLogScript))
         guard entryScope == [ScriptStorage.inputHandle],
               stopCallbackFrameDepth != nil,
-              (pointerPosition != nil || pendingLoadEscape || pendingDialogueLogNavigation != nil ||
-               pendingDialogueLogWheel != nil || syntheticBarCallbackActive),
-              (!pendingClick || standardKeysDuringPointerClick),
-              standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
+              (pointerPosition != nil || pendingLoadEscape || pendingAlbumViewerKey != nil ||
+               pendingDialogueLogNavigation != nil || pendingDialogueLogWheel != nil || barInputCallbackActive),
+              !pendingClick, standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
             throw ResourceError.rejected("input_key_range_outside_pointer_profile")
         }
         // 0x6ca240 dispatches k2 to 0x6ca068. The inclusive key scan
         // clears results at 0x6ca12c and writes only matching keys.
         step.storage.clearResultBindings()
-        let escape = pendingLoadEscape && !pendingClick && (standardKeys || logKeys)
-        if logNavigation, let navigation = pendingDialogueLogNavigation {
+        let escape = pendingLoadEscape && (standardKeys || logKeys)
+        if albumKeys, let key = pendingAlbumViewerKey {
+            try step.storage.resultInteger(key)
+            pendingAlbumViewerKey = nil
+            step.action = "input_album_viewer_key_candidate"
+        } else if logNavigation, let navigation = pendingDialogueLogNavigation {
             try step.storage.resultInteger(navigation.keyCode)
             pendingDialogueLogNavigation = nil
             step.action = "input_dialogue_log_navigation_candidate"
@@ -81,9 +86,7 @@ extension ScriptMachine {
             step.action = "input_dialogue_log_wheel_candidate"
         } else {
             try step.storage.resultInteger(escape ? 0x1001b : 0)
-            step.action = escape ? "input_load_escape_candidate" :
-                (standardKeysDuringPointerClick ? "input_key_range_during_pointer_click_candidate" :
-                    "input_key_range_empty_pointer_cycle_candidate")
+            step.action = escape ? "input_load_escape_candidate" : "input_key_range_empty_pointer_cycle_candidate"
             if escape { pendingLoadEscape = false }
         }
     }
@@ -118,7 +121,7 @@ extension ScriptMachine {
         guard entryScope == [ScriptStorage.inputHandle], stopCallbackFrameDepth != nil else {
             throw ResourceError.rejected("input_scope_required")
         }
-        if inspectUnrenderedBars, pointerPosition != nil, !syntheticBarCallbackActive,
+        if inspectUnrenderedBars, pointerPosition != nil, !barInputCallbackActive,
            step.storage.bars.values.contains(where: { $0.enabled }) {
             throw ResourceError.rejected("bar_pointer_input_unsupported")
         }
@@ -137,7 +140,10 @@ extension ScriptMachine {
             throw ResourceError.rejected("button_event_scope_required")
         }
         let handle = pendingButton ?? ScriptStorage.nullHandle
-        try step.storage.setButtonResults(handle: handle,label: stopCallbackTarget(handle) ?? "")
+        let resultIndex = step.storage.buttonUserIntegers[handle]?[0] ?? 0
+        try step.storage.setButtonResults(handle: handle, label: stopCallbackTarget(handle) ?? "",
+                                       resultIndex: resultIndex)
+        try step.storage.setButtonEventResultRegisters(handle: handle)
         if let values = step.storage.buttonUserIntegers[handle] {
             try step.storage.setConfigResultArray((0..<4).map { .integer(values[$0] ?? 0) }, string: false)
         }
@@ -156,7 +162,7 @@ extension ScriptMachine {
         step.action = "stop_callback_play_candidate"
     }
 
-    mutating func readPointer(_ step: inout ScriptStep) throws {
+    mutating func queryPointer(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
         try record.arity(0)
@@ -164,8 +170,8 @@ extension ScriptMachine {
               let pointerPosition = pointerPosition ?? lastPointerPosition else {
             throw ResourceError.rejected("input_pointer_sample_required")
         }
-        // Title 3's mp (0x55b005) and title 4's ?mp (0x6ca602)
-        // publish the persistent input-manager coordinate pair.
+        // 0x6ca602 (?mp) and Title 01 0x546159 (mp) read persistent input-manager
+        // cursor coordinates (x, y). Outside callbacks this is only the last host-supplied sample.
         step.storage.clearResultBindings()
         try step.storage.setConfigResultArray([.integer(pointerPosition.x),.integer(pointerPosition.y)],string: false)
         step.action = "input_pointer_query_candidate"

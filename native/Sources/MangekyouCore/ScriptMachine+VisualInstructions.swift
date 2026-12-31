@@ -4,7 +4,7 @@ extension ScriptMachine {
     mutating func configureFade(_ step: inout ScriptStep, command: String) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        if command != "fdi" || !(3...5).contains(record.fields.count) { try record.arity(command == "fdp" ? 5 : 2) }
+        if (command != "fdi" && command != "fdo") || !(3...5).contains(record.fields.count) { try record.arity(command == "fdp" ? 5 : 2) }
         guard entryScope == [ScriptStorage.effectHandle] else {
             throw ResourceError.rejected("effect_scope_required")
         }
@@ -26,7 +26,7 @@ extension ScriptMachine {
             step.action = "effect_fade_timing_candidate"
             return
         }
-        guard (mode == 0 || mode == 4), (0...60_000).contains(duration) else {
+        guard (command == "fdo" ? mode == 0 : (mode == 0 || mode == 4)), (0...60_000).contains(duration) else {
             throw ResourceError.rejected("fade_in_mode_or_duration_outside_profile")
         }
         step.storage.fadeInRule = nil
@@ -39,12 +39,11 @@ extension ScriptMachine {
                 }
                 defer { step.repository = activeRepository }
                 let logical = try activeRepository.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
-                step.resourceRequestPath = logical
                 let (reference, data) = try activeRepository.readResource(logical)
-                _ = try imageLoader(data)
                 let location = ScriptLocation(sourceFile: reference.sourceFile,sourceSHA256: reference.sourceSHA256,
                     byteOffset: 0,byteLength: data.count,rangeSHA256: data.sha256Hex,lineNumber: 1)
                 step.resourceLocation = location
+                _ = try imageLoader(data)
                 if record.fields.count == 5 {
                     step.storage.fadeInRule = (location,try integerOperand(4))
                 } else {
@@ -62,7 +61,7 @@ extension ScriptMachine {
         step.storage.fadeInMode = mode
         step.storage.fadeInDuration = duration
         step.storage.fadeInStartTick = step.storage.visualTicks
-        step.action = "effect_fade_in_request_candidate"
+        step.action = command == "fdo" ? "effect_fade_out_request_candidate" : "effect_fade_in_request_candidate"
     }
 
     mutating func captureEffect(_ step: inout ScriptStep) throws {
@@ -92,11 +91,6 @@ extension ScriptMachine {
             step.storage.fadeInRule = nil
             step.storage.fadeInAnimation = nil
             step.storage.effectFillColor = 0xff00_0000
-            if captureTitle03Effects, step.storage.title03GraphicsKnown {
-                screenCaptureRequest = .init(priority: priority, scene: .title03Effect,
-                                             location: record.location, handle: ScriptStorage.effectHandle)
-                phase = .waitingForScreenCapture
-            }
             step.action = record.fields.isEmpty ? "effect_black_fill_candidate" : "effect_capture_request_candidate"
         } else {
             step.action = "effect_capture_preserved_candidate"
@@ -109,16 +103,19 @@ extension ScriptMachine {
         try record.arity(0)
         guard entryScope.count == 1,
               let handle = entryScope.first,
-              let image = step.storage.images[handle], let resource = image.resource,
-              !image.hasExtendedContainerMetadata ||
-                  (nativeCommandProfile == .title03 && image.uniformABMPCanvasSHA256 == resource.sourceSHA256),
+              let image = step.storage.images[handle], image.resource != nil,
               let width = image.width, let height = image.height,
               (1...8192).contains(width), (1...8192).contains(height) else {
             throw ResourceError.rejected("image_dimensions_query_outside_profile")
         }
-        // Title 3's 0x558e32/0x558e49 reads the canvas or first
-        // bitmap. The extended candidate requires both sizes to agree.
-        // 0x6c87e3/0x6c87fa query the fourth-title loaded image.
+        if image.hasExtendedContainerMetadata {
+            guard step.storage.isTitle02,
+                  SecondTitleProfile.supportsAlbumSize(record.location, source: image.resource,
+                                                       memberCount: image.memberCount, width: width, height: height) else {
+                throw ResourceError.rejected("image_dimensions_query_outside_profile")
+            }
+        }
+        // 0x6c87e3/0x6c87fa query the loaded image's two dimensions.
         // Standalone Theora uses 0x5803d0/0x580490 and the
         // 0x562bf0/0x562b04 callbacks for the header picture size.
         step.storage.clearResultBindings()
@@ -231,6 +228,33 @@ extension ScriptMachine {
         step.action = names.isEmpty ? "image_empty_member_index_candidate" : "image_named_member_index_candidate"
     }
 
+    mutating func loadImageMemo(_ step: inout ScriptStep) throws {
+        let entryScope = try step.storage.requireTableScope()
+        try step.record.arity(1)
+        guard entryScope.count == 1,
+              let handle = entryScope.first,
+              let image = step.storage.images[handle] else {
+            throw ResourceError.rejected("image_memo_requires_image_scope")
+        }
+        let targetValue = try step.record.readOperand(0, in: step.storage, rejectingMutation: "mutating_image_memo_operand")
+        guard case .object(let listHandle) = targetValue,
+              step.storage.lists[listHandle] != nil else {
+            throw ResourceError.rejected("image_memo_requires_list_target")
+        }
+        var target = ScriptStringList()
+        if let resource = image.resource {
+            guard let lines = imageMemoLines?(resource) else {
+                throw ResourceError.rejected("image_memo_metadata_required")
+            }
+            for line in lines {
+                try target.append(line, at: step.record.location)
+            }
+        }
+        step.storage.lists[listHandle] = target
+        try step.storage.validate()
+        step.action = "image_memo_list_load_candidate"
+    }
+
     mutating func writeExtendedValue(_ step: inout ScriptStep) throws {
         let record = step.record
         guard (1...2).contains(record.fields.count) else {
@@ -248,10 +272,9 @@ extension ScriptMachine {
               let value = operands.count == 1 ? 0 : operands[1].integer else {
             throw ResourceError.rejected("image_extended_value_outside_profile")
         }
-        // FUN_00555e1c handles opcode 0x767865 at 0x558351 and stores the second operand as Float in an indexed array. The V5 scene mapping is inferred; the format version bytes overlay the high half of scalar slot 11 during serialization.
-        if var image = step.storage.images[handle] {
-            image.setNativeExtendedScalarValue(index: Int(index), value: Float(value))
-            step.storage.images[handle] = image
+        // 0x6c7d46 writes the numeric operand into the indexed extended slot.
+        if step.storage.images[handle] != nil {
+            step.storage.images[handle]?.extendedScalarValues[Int(index)] = value
             step.action = "image_extended_value_write_candidate"
         } else {
             step.storage.buttonExtendedScalarValues[handle, default: [:]][Int(index)] = value
@@ -286,7 +309,7 @@ extension ScriptMachine {
             guard let values = imageExtendedValues?(resource) else {
                 throw ResourceError.rejected("image_extended_resource_metadata_outside_profile")
             }
-            image.setNativeExtendedScalarValues(values)
+            image.extendedScalarValues = values
         }
         image.extendedDefaultsPrepared = true
         step.storage.images[handle] = image
@@ -294,17 +317,50 @@ extension ScriptMachine {
     }
 
     mutating func requestText(_ step: inout ScriptStep) throws {
-        let entryScope = try step.storage.requireTableScope()
+        let scope = try step.storage.requireTableScope()
         let record = step.record
+        if scope == [ScriptStorage.dialogHandle] {
+            guard (4...5).contains(record.fields.count) else {
+                throw ResourceError.rejected("text_input_dialog_arity")
+            }
+            let fields = try record.fields.indices.map { try step.callLabel($0) }
+            // Fifth title 0x701b6f–0x701f4e opens the text editor
+            // before publishing ResultInt[0] and ResultStr[0].
+            textInputRequest = TextInputRequest(initialText: fields[0],
+                title: fields[1].isEmpty ? nil : fields[1], prompt: fields[2],
+                confirmLabel: fields[3],
+                cancelLabel: fields.count == 5 && !fields[4].isEmpty ? fields[4] : nil)
+            phase = .waitingForTextInput
+            step.action = "text_input_requested"
+            return
+        }
+        if scope.count == 1, let stream = scope.first, ScriptStorage.isStreamHandle(stream) {
+            try record.arity(1)
+            // Fifth-title 0x6dc849 calls 0x5c4a1c to write the
+            // stream record's +0x11 type field; ?vtn reads it.
+            let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_sound_operand_outside_profile")
+            guard let volumeType = value.integer else {
+                throw ResourceError.rejected("sound_volume_type_requires_integer")
+            }
+            step.storage.ensureStreamChannel(stream)
+            step.storage.soundChannels[stream]?.volumeType = volumeType
+            step.action = "sound_volume_type_write_candidate"
+            return
+        }
         try record.arity(1)
-        guard entryScope.count == 1,
-              let handle = entryScope.first, step.storage.timers[handle] != nil else {
+        guard scope.count == 1,
+              let handle = scope.first, step.storage.timers[handle] != nil else {
             throw ResourceError.rejected("timer_interval_requires_timer_scope")
         }
         let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_timer_interval_operand")
         guard let interval = value.integer else { throw ResourceError.rejected("timer_interval_requires_integer") }
         // 0x6ac954 writes the interval field without enabling the timer.
-        guard interval > 0 else { throw ResourceError.rejected("timer_interval_outside_profile") }
+        // Second title Script\Title\main.s:172 writes \t,0 on a freshly created,
+        // not-yet-enabled timer. Accept zero for a disabled timer; an enabled
+        // timer still requires a positive interval.
+        guard interval > 0 || (step.storage.isTitle02 && interval == 0 && step.storage.timers[handle]?.enabled == false) else {
+            throw ResourceError.rejected("timer_interval_outside_profile")
+        }
         step.storage.timers[handle]?.interval = interval
         step.storage.timers[handle]?.elapsed = 0
         step.action = "timer_interval_candidate"

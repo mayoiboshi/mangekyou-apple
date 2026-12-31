@@ -8,8 +8,16 @@ extension ScriptMachine {
         guard let count = value.integer else { throw ResourceError.rejected("draw_requires_integer") }
         // 0x6bc98c stores the request, clamped to at least one.
         step.storage.drawRequestCount = max(1,count)
+        if scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive {
+            let (total, overflow) = windowSkipRequestedDrawFrames.addingReportingOverflow(Int64(max(1, count)))
+            guard !overflow else { throw ResourceError.rejected("window_skip_draw_count_overflow") }
+            windowSkipRequestedDrawFrames = total
+        }
         step.action = "draw_request_candidate"
-        if researchStopAtDrawBoundary || (allowResearchSkipTimeCandidate && step.storage.researchSkipTime > 0) {
+        if researchStopAtDrawBoundary || (scheduleObservedWindowSkipDraws && liveDialogueSkipIsActive) ||
+            (allowResearchSkipTimeCandidate && step.storage.researchSkipTime > 0) {
+            recordDrawSchedulerAudit("draw_request", location: record.location, owner: "requestDraw",
+                details: ["requestedCount": max(1, count), "pendingSkipTicks": step.storage.researchSkipTime])
             // 0x6ac45f stops the native dispatch loop when +0x94 is positive.
             // The next frame and its audio effects remain unmodelled.
             phase = .waitingForFrame
@@ -52,15 +60,18 @@ extension ScriptMachine {
                 throw ResourceError.rejected("timed_wait_requires_integer")
             }
         }
-        let pairedTitleWait = command == "clk" && record.fields.count == 2
-            && record.location.sourceSHA256 == "d1bb44660f01e61abd6cc80b272c2e74cd16d2430ab70f8b288fe9fe678dafa0"
-            && record.location.rangeSHA256 == "a8fc8ce27d0f968abd3a0dd363006978ea5581598507ca117b6c7b490e314ea7"
-        guard record.fields.count <= 1 || pairedTitleWait else { throw ResourceError.rejected("click_wait_arity") }
+        guard record.fields.count <= 2 else { throw ResourceError.rejected("click_wait_arity") }
         var countdown: Int32 = -1
         if !record.fields.isEmpty, !(try record.field(0)).isEmpty {
             let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_wait_operand_outside_profile")
             guard let integer = value.integer else { throw ResourceError.rejected("click_wait_requires_integer") }
             countdown = max(-1,integer)
+        }
+        if record.fields.count == 2, !(try record.field(1)).isEmpty {
+            let value = try record.readOperand(1, in: step.storage, rejectingMutation: "mutating_wait_operand_outside_profile")
+            guard let integer = value.integer, integer >= 0 else {
+                throw ResourceError.rejected("click_wait_requires_integer")
+            }
         }
         try step.storage.setClickResult(0)
         if command == "wait" {
@@ -70,18 +81,6 @@ extension ScriptMachine {
                 phase = .waiting
             }
             step.action = "timed_wait_candidate"
-        } else if pairedTitleWait {
-            // Title 3's handlers at 0x540831 and 0x53d82b load and
-            // decrement both timers. Equal positive operands share
-            // the natural timeout. Early input has another clock
-            // adjustment at 0x53e269 and is outside this profile.
-            guard countdown > 0, Int32(try record.field(1).trimmingCharacters(in: .whitespaces)) == countdown else {
-                throw ResourceError.rejected("paired_click_wait_requires_equal_positive_timers")
-            }
-            clickWaitRemaining = countdown
-            clickWaitInitial = nil
-            phase = .waiting
-            step.action = "paired_click_wait_timeout_candidate"
         } else {
             clickWaitRemaining = countdown
             clickWaitInitial = countdown
@@ -115,21 +114,33 @@ extension ScriptMachine {
             return
         }
         if record.fields.count == 1,
-           let handle = entryScope.first,
-           entryScope.count == 1, step.storage.buttonResources[handle] != nil {
-            let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_button_enable_operand")
-            guard let integer = value.integer, integer != 0 else {
-                throw ResourceError.rejected("button_enable_operand_outside_profile")
+           let handle = entryScope.first, entryScope.count == 1 {
+            if step.storage.buttonResources[handle] != nil {
+                let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_button_enable_operand")
+                guard let integer = value.integer, integer != 0 else {
+                    throw ResourceError.rejected("button_enable_operand_outside_profile")
+                }
+                guard !step.storage.unknownSavedButtonText.contains(handle) else {
+                    throw ResourceError.rejected("saved_button_text_unverified")
+                }
+                // 0x6c7a8a chooses the immediate virtual method for
+                // nonzero; TButtonLib's slot calls 0x5ab98c without
+                // selecting an enable motion.
+                step.storage.enabledButtons.insert(handle)
+                step.action = "button_enable_immediate_candidate"
+                return
             }
-            guard !step.storage.unknownSavedButtonText.contains(handle) else {
-                throw ResourceError.rejected("saved_button_text_unverified")
+            if var image = step.storage.images[handle] {
+                let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_image_enable_operand")
+                guard let integer = value.integer, integer != 0 else {
+                    throw ResourceError.rejected("image_enable_operand_outside_profile")
+                }
+                image.enabled = true
+                image.savedDrawGate = nil
+                step.storage.images[handle] = image
+                step.action = "image_enable_immediate_candidate"
+                return
             }
-            // 0x6c7a8a chooses the immediate virtual method for
-            // nonzero; TButtonLib's slot calls 0x5ab98c without
-            // selecting an enable motion.
-            step.storage.enabledButtons.insert(handle)
-            step.action = "button_enable_immediate_candidate"
-            return
         }
         try record.arity(0)
         if entryScope.count == 1,
@@ -159,7 +170,11 @@ extension ScriptMachine {
         }
         if entryScope.count == 1,
            let handle = entryScope.first, let timer = step.storage.timers[handle] {
-            guard timer.interval > 0, timer.callback != nil, timer.argument.isEmpty else {
+            // inferred: second title Script\Title\main.s:172-173 enables a
+            // timer that was just given interval 0. The callback takes one
+            // tick before it is due (see dispatchDueTimer).
+            guard timer.interval > 0 || (step.storage.isTitle02 && timer.interval == 0),
+                  timer.callback != nil, timer.argument.isEmpty else {
                 throw ResourceError.rejected("timer_enable_outside_profile")
             }
             // 0x6ac823 sets the underlying enable byte.
@@ -168,20 +183,33 @@ extension ScriptMachine {
             return
         }
         if entryScope.count == 1,
-           let handle = entryScope.first, step.storage.messages[handle] != nil {
+           let handle = entryScope.first, var message = step.storage.messages[handle] {
             // 0x67e67c / 0x67e6a4 forward disable / enable to all message components.
-            step.storage.messages[handle]?.enabled = true
+            // TMessageLib::Enable (0x50136c) calls TImageLib::Enable (0x4fcd54), selecting
+            // *Enable on the disabled-to-enabled edge (0x4fcda4).
+            if !message.enabled, let resource = message.background, let names = imageMotionNames?(resource) {
+                let index = motionIndex("*Enable", in: names)
+                if index >= 0 {
+                    message.selectNativeBackgroundMotion(index, at: step.storage.visualTicks,
+                        rowFlags: imageLayerFlags?(resource, index))
+                }
+            }
+            message.enabled = true
+            step.storage.messages[handle] = message
             step.action = "message_enable_candidate"
             return
         }
         if let handle = entryScope.first,
-           entryScope.count == 1, step.storage.buttonResources[handle] != nil {
+           entryScope.count == 1, step.storage.buttons.contains(handle) {
             guard !step.storage.unknownSavedButtonText.contains(handle) else {
                 throw ResourceError.rejected("saved_button_text_unverified")
             }
-            step.storage.enabledButtons.insert(handle)
-            step.storage.buttonDrawGates[handle] = true
-            step.action = "button_enable_candidate"
+            if step.storage.buttonResources[handle] != nil || step.storage.buttonText[handle] != nil {
+                step.storage.enabledButtons.insert(handle)
+                step.action = "button_enable_candidate"
+            } else {
+                step.action = "button_empty_enable_ignored_candidate"
+            }
             return
         }
         if let handle = entryScope.first,
@@ -190,6 +218,45 @@ extension ScriptMachine {
             movie.enabled = true
             step.storage.movies[handle] = movie
             step.action = "theora_enable_candidate"
+            return
+        }
+        if entryScope.count > 1 {
+            var candidate = step.storage
+            for handle in entryScope {
+                if var message = candidate.messages[handle] {
+                    if !message.enabled, let resource = message.background, let names = imageMotionNames?(resource) {
+                        let index = motionIndex("*Enable", in: names)
+                        if index >= 0 {
+                            message.selectNativeBackgroundMotion(index, at: candidate.visualTicks,
+                                rowFlags: imageLayerFlags?(resource, index))
+                        }
+                    }
+                    message.enabled = true
+                    candidate.messages[handle] = message
+                } else if candidate.buttons.contains(handle) {
+                    guard !candidate.unknownSavedButtonText.contains(handle) else {
+                        throw ResourceError.rejected("saved_button_text_unverified")
+                    }
+                    if candidate.buttonResources[handle] != nil || candidate.buttonText[handle] != nil {
+                        candidate.enabledButtons.insert(handle)
+                    }
+                } else if var image = candidate.images[handle] {
+                    if !image.enabled, let resource = image.resource, let names = imageMotionNames?(resource) {
+                        let index = motionIndex("*Enable", in: names)
+                        if index >= 0 {
+                            image.selectNativeMotion(index, at: candidate.visualTicks,
+                                rowFlags: imageLayerFlags?(resource, index))
+                        }
+                    }
+                    image.enabled = true
+                    image.savedDrawGate = nil
+                    candidate.images[handle] = image
+                } else {
+                    throw ResourceError.rejected("image_enable_requires_image_scope")
+                }
+            }
+            step.storage = candidate
+            step.action = "drawable_group_enable_candidate"
             return
         }
         guard let handle = entryScope.first,
@@ -220,9 +287,13 @@ extension ScriptMachine {
             throw ResourceError.rejected("system_restart_requires_repository")
         }
         defer { step.repository = activeRepository }
-        if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil,
-           asciiLower(record.location.sourceFile) == "data8.pack/script/sequence/onreset.s",
-           record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026" {
+        let resetFile = asciiLower(record.location.sourceFile)
+        let firstReset = usesFirstTitleWindow && FirstTitleProfile.isReset(record.location)
+        let standardReset = ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
+            .contains(resetFile) &&
+            record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"
+        let secondReset = step.storage.isTitle02 && SecondTitleProfile.isReset(record.location)
+        if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil, firstReset || secondReset || standardReset {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true
             phase = .finished
@@ -236,6 +307,7 @@ extension ScriptMachine {
         guard step.nextProgram.ancestors[step.next].isEmpty else {
             throw ResourceError.rejected("restart_target_inside_control_block")
         }
+        step.storage.releaseLocalMessages(fromFrame: 0)
         step.storage.frames = [ScriptFrame(returnIndex: nil, entryLabel: "@@reset")]
         // 0x6d50be calls 0x5a0ff4, which resets both audio banks.
         step.storage.soundChannels.removeAll()

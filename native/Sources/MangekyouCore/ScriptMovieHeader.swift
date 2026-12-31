@@ -87,12 +87,18 @@ public enum ScriptMovieHeader {
         return (numerator, denominator)
     }
 
-    /// A bounded loop period for a complete Theora 3.2.1 stream, optionally
-    /// multiplexed with one Vorbis stream. Count video packets and cross-check
-    /// their page granules (Theora I, A.2); reject other Ogg layouts.
+    /// A bounded loop period for complete Theora 3.2.1.
+    /// Count frame packets and cross-check their page granules (Theora I, A.2).
     public static func standaloneTheoraDuration(_ data: Data) throws -> Int32 {
+        try standaloneTheoraDuration(data, allowsVorbis: false)
+    }
+
+    package static func standaloneTheoraDuration(_ data: Data, allowsVorbis: Bool) throws -> Int32 {
         let failure = ResourceError.rejected("standalone_theora_timing_outside_profile")
-        guard data.count <= 16 * 1024 * 1024 else { throw failure }
+        // Match the repository OGV read budget. Packet, frame and page bounds below
+        // apply independently to the standalone loop clock.
+        let maximumFrames = 540
+        guard data.count <= standaloneVideoByteLimit else { throw failure }
         let identification = try packetOffset(data, identification: Data([0x80]) + Data("theora".utf8),
                                               minimumPacket: 42, failure: "ogg_theora_identification_missing")
         let (width, height) = try theoraDimensions(data)
@@ -109,74 +115,160 @@ public enum ScriptMovieHeader {
             let videoSerial = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 14, as: UInt32.self))
             var offset = 0
             var pageCount = 0
-            var nextSequence: [UInt32: UInt32] = [:]
-            var continuedBySerial: [UInt32: Bool] = [:]
-            var endedSerials: Set<UInt32> = []
-            var vorbisSerial: UInt32?
-            var videoPackets = 0
+            var video = OggTrack()
+            var audioSerial: UInt32?
+            var audio = OggTrack()
             while offset < bytes.count {
-                guard pageCount < 8_192, bytes.count - offset >= 27,
+                guard bytes.count - offset >= 27, pageCount < 4096,
                       bytes[offset..<offset+4].elementsEqual([79, 103, 103, 83]), bytes[offset+4] == 0 else {
                     throw failure
                 }
-                let flags = bytes[offset+5]
-                let count = Int(bytes[offset+26])
                 let serial = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+14, as: UInt32.self))
                 let sequence = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+18, as: UInt32.self))
-                let expectedSequence = nextSequence[serial, default: 0]
+                let flags = bytes[offset+5]
+                let count = Int(bytes[offset+26])
                 let table = offset + 27
-                guard sequence < 4096, sequence == expectedSequence, !endedSerials.contains(serial),
-                      flags & ~7 == 0, (flags & 2 != 0) == (sequence == 0),
-                      (flags & 1 != 0) == continuedBySerial[serial, default: false],
-                      count > 0, count <= bytes.count - table else {
-                    throw failure
-                }
+                guard count > 0, count <= bytes.count - table else { throw failure }
                 let sizes = bytes[table..<table+count]
                 let bodyLength = sizes.reduce(0) { $0 + Int($1) }
                 let body = table + count
                 guard bodyLength <= bytes.count - body else { throw failure }
+                let completed = sizes.reduce(0) { $0 + ($1 < 255 ? 1 : 0) }
+                let continuesPacket = bytes[body - 1] == 255
+                let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+6, as: UInt64.self))
                 if serial == videoSerial {
-                    guard sequence != 0 || (count == 1 && bodyLength == 42) else { throw failure }
-                    let completed = sizes.reduce(0) { $0 + ($1 < 255 ? 1 : 0) }
-                    videoPackets += completed
-                    guard videoPackets <= 303 else { throw failure }
-                    let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset+6, as: UInt64.self))
-                    if completed == 0 {
-                        guard granule == UInt64.max else { throw failure }
-                    } else if videoPackets <= 3 {
-                        guard granule == 0 else { throw failure }
-                    } else {
+                    guard sequence != 0 || (count == 1 && bodyLength == 42),
+                          video.consume(sequence: sequence, flags: flags, completed: completed,
+                                        continuesPacket: continuesPacket, granule: granule),
+                          video.packets <= maximumFrames + 3 else { throw failure }
+                    if completed > 0 && video.packets > 3 {
                         guard granule != UInt64.max, granule >> shift > 0,
-                              (granule >> shift) + (granule & mask) == UInt64(videoPackets - 3) else { throw failure }
+                              (granule >> shift) + (granule & mask) == UInt64(video.packets - 3) else { throw failure }
                     }
                 } else {
-                    guard vorbisSerial == nil || vorbisSerial == serial else { throw failure }
-                    if vorbisSerial == nil {
-                        let vorbisID = [UInt8(0x01)] + Array("vorbis".utf8)
-                        guard sequence == 0, flags & 2 != 0,
-                              let firstPacketLength = sizes.first, firstPacketLength >= 30,
-                              bodyLength >= 30, bytes[body..<body+vorbisID.count].elementsEqual(vorbisID) else {
-                            throw failure
-                        }
-                        vorbisSerial = serial
+                    guard allowsVorbis else { throw failure }
+                    if audioSerial == nil {
+                        // A multiplexed file declares both tracks before their remaining headers.
+                        guard pageCount == 1, sequence == 0, count == 1, bodyLength == 30,
+                              bytes[body..<body+7].elementsEqual([0x01, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73]),
+                              bytes.loadUnaligned(fromByteOffset: body+7, as: UInt32.self) == 0,
+                              bytes[body+11] > 0, bytes.loadUnaligned(fromByteOffset: body+12, as: UInt32.self) != 0,
+                              bytes[body+29] & 1 != 0 else { throw failure }
+                        audioSerial = serial
                     }
+                    guard serial == audioSerial,
+                          audio.consume(sequence: sequence, flags: flags, completed: completed,
+                                        continuesPacket: continuesPacket, granule: granule) else { throw failure }
                 }
-                let continued = sizes.last == 255
-                if flags & 4 != 0 {
-                    guard !continued else { throw failure }
-                    endedSerials.insert(serial)
-                }
-                continuedBySerial[serial] = continued
-                nextSequence[serial] = sequence + 1
                 offset = body + bodyLength
                 pageCount += 1
             }
-            let streamsEnded = endedSerials.contains(videoSerial) && continuedBySerial[videoSerial] != true &&
-                (vorbisSerial.map { endedSerials.contains($0) && continuedBySerial[$0] != true } ?? true)
-            guard streamsEnded, nextSequence.count == (vorbisSerial == nil ? 1 : 2) else { throw failure }
-            let frames = videoPackets - 3
-            guard (30...300).contains(frames), frames % 3 == 0 else { throw failure }
+            let frames = video.packets - 3
+            guard video.ended, !video.continued, (30...maximumFrames).contains(frames),
+                  audioSerial != nil || frames % 3 == 0,
+                  audioSerial == nil || (audio.ended && !audio.continued && audio.packets > 3) else { throw failure }
             return Int32(frames * 1000 / 30)
+        }
+    }
+
+    /// Reads exact frame count and duration (ms) from a multi-stream Ogg Theora 3.2.1 bitstream.
+    public static func theoraVideoTiming(_ data: Data) throws -> (durationTicks: Int32, frameCount: Int64) {
+        let failure = ResourceError.rejected("theora_video_timing_outside_profile")
+        guard !data.isEmpty, data.count <= 64 * 1024 * 1024 else { throw failure }
+        return try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var offset = 0
+            var pageCount = 0
+            var theoraSerial: UInt32?
+            var shift = 0
+            var fpsNum: UInt32 = 0
+            var fpsDen: UInt32 = 0
+            var lastGranule: UInt64 = 0
+            var theoraEnded = false
+            while offset < bytes.count {
+                guard pageCount < 131_072, bytes.count - offset >= 27,
+                      bytes[offset..<offset + 4].elementsEqual([79, 103, 103, 83]),
+                      bytes[offset + 4] == 0 else {
+                    throw failure
+                }
+                pageCount += 1
+                let flags = bytes[offset + 5]
+                let segCount = Int(bytes[offset + 26])
+                let table = offset + 27
+                guard flags & ~7 == 0, segCount >= 0, segCount <= bytes.count - table else {
+                    throw failure
+                }
+                var bodyLength = 0
+                for idx in table..<(table + segCount) {
+                    bodyLength += Int(bytes[idx])
+                }
+                let body = table + segCount
+                guard bodyLength <= bytes.count - body else { throw failure }
+                let serial = bytes.loadUnaligned(fromByteOffset: offset + 14, as: UInt32.self)
+                if flags & 2 != 0, bodyLength >= 42,
+                   bytes[body..<(body + 7)].elementsEqual([0x80, 116, 104, 101, 111, 114, 97]) {
+                    guard theoraSerial == nil,
+                          bytes[(body + 7)..<(body + 10)].elementsEqual([3, 2, 1]) else {
+                        throw failure
+                    }
+                    func bigEndianUInt32(_ rel: Int) -> UInt32 {
+                        (0..<4).reduce(UInt32(0)) { ($0 << 8) | UInt32(bytes[body + rel + $1]) }
+                    }
+                    fpsNum = bigEndianUInt32(22)
+                    fpsDen = bigEndianUInt32(26)
+                    shift = Int(bytes[body + 40] & 3) * 8 + Int(bytes[body + 41] >> 5)
+                    guard fpsNum > 0, fpsDen > 0, shift <= 31 else { throw failure }
+                    theoraSerial = serial
+                }
+                if let theoraSerial, serial == theoraSerial {
+                    let granule = UInt64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 6, as: UInt64.self))
+                    if granule != UInt64.max, granule > 0 {
+                        lastGranule = granule
+                    }
+                    if flags & 4 != 0 {
+                        theoraEnded = true
+                    }
+                }
+                offset = body + bodyLength
+            }
+            guard offset == bytes.count, theoraSerial != nil, theoraEnded, lastGranule > 0 else {
+                throw failure
+            }
+            let mask = (UInt64(1) << shift) - 1
+            let frames = (lastGranule >> shift) + (lastGranule & mask)
+            guard frames > 0, frames <= UInt64(Int64.max / 1000) else { throw failure }
+            let frameCount = Int64(frames)
+            let (msNum, overflow) = (frameCount * 1000).multipliedReportingOverflow(by: Int64(fpsDen))
+            guard !overflow else { throw failure }
+            let durationMs = msNum / Int64(fpsNum)
+            guard (1...Int64(Int32.max)).contains(durationMs) else { throw failure }
+            return (Int32(durationMs), frameCount)
+        }
+    }
+
+    private struct OggTrack {
+        var sequence: UInt32 = 0
+        var packets = 0
+        var continued = false
+        var ended = false
+        var lastGranule: UInt64 = 0
+
+        mutating func consume(sequence: UInt32, flags: UInt8, completed: Int,
+                              continuesPacket: Bool, granule: UInt64) -> Bool {
+            guard sequence == self.sequence, !ended, flags & ~7 == 0,
+                  (flags & 1 != 0) == continued, (flags & 2 != 0) == (sequence == 0) else { return false }
+            let packetCount = packets + completed
+            if completed == 0 {
+                guard granule == UInt64.max else { return false }
+            } else {
+                guard granule != UInt64.max, granule >= lastGranule,
+                      packetCount > 3 || granule == 0 else { return false }
+                lastGranule = granule
+            }
+            self.sequence += 1
+            packets = packetCount
+            continued = continuesPacket
+            ended = flags & 4 != 0
+            return true
         }
     }
 

@@ -8,9 +8,9 @@ extension ScriptMachine {
         savedDisplayPreview = nil
         saveResumeBoundary = nil
         savedExecutionCandidate = nil
+        verifiedDiskV11SHA256 = nil
         var bytes: Data?
         var template: Data?
-        var selectedSlotSource: SaveSlotSource?
         if let memoryStream {
             pendingMemoryCheckpointRestore = loadScope == [ScriptStorage.temporaryDataHandle] ? .temporary : .memory
             // The named container holds the same checked stream as the disk loader.
@@ -20,39 +20,13 @@ extension ScriptMachine {
             template = saveHeaderTemplate
             bytes = memoryStream
         } else {
+            // Keep disk task provenance separate from its eventual stop reason.
+            failedSaveRestore = true
             try record.arity(1)
             let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_save_operand_outside_profile")
             guard case .string(let name) = value, try step.storage.containsSessionSave(name) else {
                 throw ResourceError.rejected("save_restore_slot_unavailable")
             }
-            let localKey = Data(asciiLower(name).utf8)
-            if let localSlot = step.storage.localResearchCheckpointMenuSlots[localKey] {
-                guard loadScope == [ScriptStorage.saveDataHandle], !linkedLogLoad,
-                      systemLoadTaskID != nil,
-                      step.storage.selectedLocalResearchCheckpointMenuSlot == localKey,
-                      step.storage.confirmedLocalResearchCheckpointMenuSlot == localKey,
-                      step.storage.localResearchCheckpointMenuAnswer == true,
-                      let directory = saveDirectory else {
-                    throw ResourceError.rejected("local_checkpoint_menu_load_requires_confirmed_slot")
-                }
-                let localBytes = try directory.read(localSlot.fileName,
-                    limit: Title03LocalResearchCheckpoint.maximumBytes)
-                guard localBytes.sha256Hex == localSlot.sha256 else {
-                    throw ResourceError.rejected("local_checkpoint_menu_file_identity_mismatch")
-                }
-                let payload = try Title03LocalResearchCheckpoint.decode(localBytes)
-                guard try acceptsLocalMenuIdentity(payload, file: localSlot.fileName, digest: localBytes.sha256Hex),
-                      payload.resumeLocation.scriptLocation == localSlot.resumeLocation else {
-                    throw ResourceError.rejected("local_checkpoint_menu_payload_identity_mismatch")
-                }
-                title03LocalCheckpointMenuLoadRequest = localSlot
-                systemTaskExitRequested = true
-                phase = .finished
-                step.action = "local_checkpoint_menu_load_requested"
-                return
-            }
-            // Keep V5 disk task provenance separate from its eventual stop reason.
-            failedSaveRestore = true
             if let directory = saveDirectory,
                let source = saveSources[Data(asciiLower(name).utf8)] {
                 let diskBytes = try directory.read(source.name, limit: SaveEnvelope.maxFileBytes)
@@ -61,14 +35,9 @@ extension ScriptMachine {
                 }
                 bytes = diskBytes
                 template = source.verifyHeader ? saveHeaderTemplate : nil
-                selectedSlotSource = source
             }
         }
         if let bytes {
-                    if let selectedSlotSource, selectedSlotSource.legacyV5 {
-                        try inspectLegacySlot(step, bytes: bytes, template: template, selectedSlotSource: selectedSlotSource,
-                                              retainCandidate: retainCandidate)
-                    }
             try inspectSlot(&step, bytes: bytes, template: template, retainCandidate: retainCandidate)
         }
         let stopReason = savedExecutionCandidate == nil
@@ -84,6 +53,7 @@ extension ScriptMachine {
     }
 
     struct ResumeInput {
+        let slot: SaveEnvelope.SlotSections
         let cursor: SaveReaderCursor
         let state: Data
         let retainCandidate: Bool
@@ -109,13 +79,24 @@ extension ScriptMachine {
         let textures: [ScriptLocation: Data]
         let buttonSounds: [Int: [Int32: ScriptLocation]]
         let visualResources: [Int: ScriptStorage.SavedImageResource]
+        let theoraResources: [Int: ScriptStorage.SavedTheoraResource]
+        let unbackedClears: Set<Int>
     }
 
     private mutating func inspectSlot(_ step: inout ScriptStep, bytes: Data, template: Data?,
                                       retainCandidate: Bool) throws {
-        let inferred = inferSaveStateSeed ? try SaveEnvelope(bytes).slot?.transformed == true : false
+        guard let slot = try SaveEnvelope(bytes).slot else {
+            throw ResourceError.rejected("save_slot_required")
+        }
+        guard slot.headerVersion <= 10 || inspectSaveRestoreBoundary else {
+            throw ResourceError.rejected("save_restore_slot_version_unsupported")
+        }
+        let inferred = inferSaveStateSeed && slot.transformed
         let seed = try template.map { try SaveEnvelope.validatedSlotSeed(bytes, clearTemplate: $0) }
         let state = try SaveEnvelope.decodeSlotState(bytes, seed: seed, inferSeed: inferred)
+        if slot.headerVersion == 11, seed != nil, !inferred, pendingMemoryCheckpointRestore == nil {
+            verifiedDiskV11SHA256 = bytes.sha256Hex
+        }
         let cursor = try SaveReaderCursor(playbackState: state)
         guard inspectSaveRestoreBoundary else {
             guard cursor.routines.count <= maximumFrames else {
@@ -152,7 +133,7 @@ extension ScriptMachine {
         if inferred { saveResumeBoundary?.stateSeedInference = .inferred }
         if template != nil { saveResumeBoundary?.slotHeaderVerification = .verified }
 
-        let input = ResumeInput(cursor: cursor, state: state, retainCandidate: retainCandidate)
+        let input = ResumeInput(slot: slot, cursor: cursor, state: state, retainCandidate: retainCandidate)
         let positions = try resolveResumePositions(input, step: step)
         guard cursor.nextDecodedOffset < state.count else { return }
         let (display, offset) = try inspectSavedDisplay(input, step: &step)
@@ -171,6 +152,7 @@ extension ScriptMachine {
 
     private mutating func resolveResumePositions(_ input: ResumeInput, step: ScriptStep) throws -> ResumePositions {
         let cursor = input.cursor
+        let slot = input.slot
         let state = input.state
         var resumeInstruction: (program: ScriptProgram, index: Int, anchor: ScriptLocation)?
         var savedReturns: [(program: ScriptProgram, index: Int, anchor: ScriptLocation)] = []
@@ -197,7 +179,8 @@ extension ScriptMachine {
                     do {
                         let (position, instruction, returnProgram, returnAnchor, returnStatus, resolution) = try SaveReaderCursor.routineReturnPosition(
                             block, in: state, repository: &returnRepository,
-                            emptyLineText: try cursor.emptyLineText.utf16Text(in: state))
+                            emptyLineText: try cursor.emptyLineText.utf16Text(in: state),
+                            slotHeaderVersion: slot.headerVersion)
                         if let instruction {
                             savedReturns.append((returnProgram, instruction, returnAnchor))
                         }
@@ -217,7 +200,8 @@ extension ScriptMachine {
                 saveResumeBoundary?.routineReturnCandidates = returns
             }
             do {
-                let resolved = try cursor.resolveResumeInstruction(in: state, repository: &pinned)
+                let resolved = try cursor.resolveResumeInstruction(in: state, repository: &pinned,
+                                                                    slotHeaderVersion: slot.headerVersion)
                 let index = resolved.index
                 resumeInstruction = (resolved.program, index, resolved.location)
                 saveResumeBoundary?.instructionIndex = index
@@ -281,8 +265,10 @@ extension ScriptMachine {
 
     private mutating func decodeFrameBindings(_ input: ResumeInput, offset: Int) throws -> ResumeFrames {
         let cursor = input.cursor
+        let slot = input.slot
         let state = input.state
-        let arrays = try SaveVariableArrays.readCalVal(state: state, at: offset)
+        let arrays = try SaveVariableArrays.readCalVal(
+            state: state, at: offset, slotHeaderVersion: slot.headerVersion)
         let root = cursor.routines.count == 1 ? cursor.routines.first : nil
         let rootReferences = try Set((root?.resultObjectReferences ?? []).filter { $0.length != 0 }
             .map { Data(asciiLower(try $0.utf16Text(in: state)).utf8) })

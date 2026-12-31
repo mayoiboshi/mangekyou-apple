@@ -18,7 +18,7 @@ extension ScriptImageRecipe {
         }
     }
 
-    private static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
+    static func interpolationProgress(_ mode: UInt8, fraction: Float, strength: Int32?) -> Float? {
         switch mode {
         case 1: return fraction
         case 3, 4, 8:
@@ -57,14 +57,42 @@ extension ScriptImageRecipe {
                               selectedMember: Int32, time: Double,
                               savedLayerTimes: [Double]? = nil) -> [MotionKey]? {
         guard time >= 0 else { return nil }
+        let layerFlags = motionLayerFlags(container, selectedMember: selectedMember)
+        if let savedLayerTimes, layers.count > 2, layers[2].count == 4, savedLayerTimes.count > 2,
+           savedLayerTimes[2] >= Double(layers[2][2].time),
+           let clocks = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)], clocks.count > 2,
+           Self.auditedClickRotation(container: container, member: selectedMember, layerIndex: 2,
+                                     keys: layers[2], clock: clocks[2]) != nil {
+            // Saved layer clocks must already include the backward jump.
+            return nil
+        }
         return layers.enumerated().compactMap { entry -> MotionKey? in
             let (layerIndex, layer) = entry
+            if let layerFlags, layerFlags.indices.contains(layerIndex), layerFlags[layerIndex] == 0 {
+                return nil
+            }
             let time = savedLayerTimes.map { $0[layerIndex] } ?? time
+            let clockLayers = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)]
+            let clickClock = clockLayers.flatMap { $0.indices.contains(layerIndex) ? $0[layerIndex] : nil }
+            let clickCurve = Self.auditedClickRotation(container: container, member: selectedMember,
+                                                       layerIndex: layerIndex, keys: layer, clock: clickClock)
             let sampleTime: Double
             if savedLayerTimes != nil {
                 // Saved values already represent each layer's selected time;
                 // applying the global-clock loop candidate again would change them.
                 sampleTime = time
+            } else if container.sourceSHA256 == K07SepiaFilterProfile.containerSHA, selectedMember == 0,
+                      layerIndex == 1, layer.count == 4, let clock = clickClock, clock.count == 4,
+                      zip(layer, clock).allSatisfy({ $0.time == $1.time }),
+                      layer[0].type == 4, layer[0].offset == 2492, layer[0].time == 0,
+                      layer[1].type == 0, layer[1].offset == 2952, layer[1].time == 1000,
+                      clock[0].time_control_inputs == [0, 0, 0, 0],
+                      clock[1].time_control_inputs == [1, 0, 0, 0],
+                      clock[2].time_control_inputs == [0, 0, 0, 0],
+                      clock[3].time_control_inputs == [0, 0, 0, 0] {
+                // The retained ablayer21 recipe stores clock controls separately.
+                // At 1000 this character track jumps to key zero, carrying excess.
+                sampleTime = time < 1000 ? time : (time - 1000).truncatingRemainder(dividingBy: 1000)
             } else if layer.allSatisfy({ $0.time_control_inputs?.count == 4 }),
                let control = layer.first(where: { ($0.time_control_inputs?.first ?? 0) != 0 }),
                let inputs = control.time_control_inputs,
@@ -75,6 +103,12 @@ extension ScriptImageRecipe {
                 // +0xd4, and the jump carries excess time (0x57f7c7–0x57f8cf).
                 let period = Double(control.time) - Double(start)
                 sampleTime = time < Double(control.time) ? time : Double(start) + (time - Double(control.time)).truncatingRemainder(dividingBy: period)
+            } else if let clickCurve {
+                // The retained click recipe stores the raw clock in a separate table.
+                // Its third key jumps to key zero at 2000, carrying the excess.
+                let end = Double(layer[2].time)
+                sampleTime = time < end ? time : (time - end).truncatingRemainder(dividingBy: end)
+                _ = clickCurve // The complete key/clock identity was checked above.
             } else if Self.legacySaveMenuLoopDigests.contains(container.sourceSHA256),
                       layer.allSatisfy({ $0.time_control_inputs == nil }),
                       layer.first?.time == 0,
@@ -107,50 +141,37 @@ extension ScriptImageRecipe {
             guard low > 0 else { return nil }
             let index = low - 1
             var key = layer[index]
-            key.sampledNestedDrawStateIsLiteral = key.nested_literal_draw_state == true ||
-                (sampleTime == Double(key.time) && key.nested_literal_draw_state_at_key == true)
-            // The pinned title model's type-4 parent moves and scales together
-            // (key +0x17c = 0x3e). Rotation stays at -90 degrees about X.
-            if container.rangeSHA256 == "7156cb718e6377d36dcab1f6d60917c6f55863496d529a23b88af516faaa3631",
-               selectedMember == 0, key.offset == 230, key.time == 0, key.type == 4,
-               key.position_mode_input == 3, key.position_strength_input == 100,
-               key.nested_literal_draw_state_at_key == true, index + 1 < layer.count {
-                let next = layer[index + 1]
-                let fields = ["0x84","0x88","0x8c","0x90","0x94","0x98","0x9c","0xa0","0xa4","0xa8"]
-                if next.offset == 670, next.time == 2000, next.type == 4,
-                   fields.compactMap({ key.transform_fields?[$0] }) == [640,100,0,100,200,100,-90,0,0,0],
-                   fields.compactMap({ next.transform_fields?[$0] }) == [640,360,0,50,0,50,-90,0,0,0],
-                   let progress = Self.interpolationProgress(3, fraction: Float(sampleTime / 2000), strength: 100) {
-                    let xz = Double(1 - progress * 0.5)
-                    key.sampledTitleMeshScale = SIMD3(xz, Double(2 * (1 - progress)), xz)
+            key.auditedClickRotation = clickCurve != nil
+            if key.type == 4, let angle = key.transform_fields?["0xa4"] {
+                let next = index + 1 < layer.count ? layer[index + 1] : nil
+                let nextAngle = next?.transform_fields?["0xa4"]
+                if let clickCurve, index < 2, let next, let nextAngle {
+                    let fraction = Float(sampleTime - Double(key.time)) / Float(Int64(next.time) - Int64(key.time))
+                    if let progress = Self.interpolationProgress(clickCurve[index], fraction: fraction, strength: 100) {
+                        key.sampledRotationZ = Double(Float(angle) * (1 - progress) + Float(nextAngle) * progress)
+                    } else { key.rotationUnsupported = true }
+                } else if (-32768...32767).contains(angle),
+                          sampleTime == Double(key.time) || key.position_mode_input == 0 ||
+                          next == nil || nextAngle == angle {
+                    key.sampledRotationZ = Double(angle)
+                } else if angle != 0 || (nextAngle ?? 0) != 0 {
+                    // A missing curve cannot establish the intermediate angle.
+                    key.rotationUnsupported = true
                 }
             }
-            // This background interval has fixed geometry, color and opacity.
-            // Only the queue order interpolates toward the next key.
-            if container.rangeSHA256 == "7156cb718e6377d36dcab1f6d60917c6f55863496d529a23b88af516faaa3631",
-               selectedMember == 0, index + 1 < layer.count,
-               ((key.offset == 16319 && key.time == 14500 && layer[index + 1].offset == 16759 &&
-                 layer[index + 1].time == 20500 && key.transform_fields == layer[index + 1].transform_fields) ||
-                (key.offset == 16759 && key.time == 20500 && layer[index + 1].offset == 17199 &&
-                 layer[index + 1].time == 25500)), let start = key.transform_fields?["0xa8"],
-               let end = layer[index + 1].transform_fields?["0xa8"] {
-                let fraction = (sampleTime - Double(key.time)) / Double(layer[index + 1].time - key.time)
-                let sampled = Float(Double(start) + (Double(end) - Double(start)) * fraction)
-                // 0x4e0dee scales the queue key by 128 before truncation.
-                key.sampledRootDrawOrder = (Double(sampled) * 128).rounded(.towardZero) / 128
-            }
+            key.sampledNestedDrawStateIsLiteral = key.nested_literal_draw_state == true ||
+                (sampleTime == Double(key.time) && key.nested_literal_draw_state_at_key == true)
             if let input = key.type20_input {
                 let next = index < layer.count - 1 ? layer[index + 1] : nil
                 let fraction = next.map { Float((sampleTime - Double(key.time)) / Double($0.time - key.time)) } ?? 0
                 key.sampledType20Input = input.sampled(fraction: fraction, next: next?.type20_input)
             }
             if let mode = key.particle_raster_mode, mode.mode == 0 || mode.mode == 1,
-               let fields = key.transform_fields, let z = fields["0x8c"],
-               z == 0 || (key.type == 20 && mode.mode == 0 && mode.rotation_order == 0 && (-32768...32767).contains(z)),
+               let fields = key.transform_fields, fields["0x8c"] == 0,
                let pitch = fields["0x9c"], let yaw = fields["0xa0"],
                mode.rotation_order == nil && pitch == 0 && yaw == 0 ||
-                   mode.rotation_order == 0 && ((key.type == 20 && (key.blend == 7 || key.blend == 0) && mode.mode == 0) || (key.type == 4 && key.blend == 0)) &&
-                   (-3600...3600).contains(pitch) && (-3600...3600).contains(yaw),
+                   mode.rotation_order == 0 && key.type == 20 && key.blend == 7 && mode.mode == 0 &&
+                   (-360...360).contains(pitch) && (-360...360).contains(yaw),
                key.type == 20 || fields["0x98"] == 100,
                let anchor = key.literalAnchorRatio {
                 let next = index < layer.count - 1 ? layer[index + 1] : nil
@@ -166,13 +187,12 @@ extension ScriptImageRecipe {
                    let x = field("0x84", flag: 2), let y = field("0x88", flag: 2),
                    let sx = field("0x90", flag: 4), let sy = field("0x94", flag: 4),
                    let angle = field("0xa4", flag: 8),
-                   let sampledPitch = field("0x9c", flag: 8), let sampledYaw = field("0xa0", flag: 8),
                    let depth = field("0xa8", flag: 32).flatMap(Int64.init(exactly:)),
                    sx > 0, sy > 0 {
                     key.sampledParticlePose = .init(translation: SIMD2(x, y),
                         scale: SIMD2(Float(Double(sx) * 0.01), Float(Double(sy) * 0.01)),
                         anchor: SIMD2(Float(anchor.x), Float(anchor.y)), angle: angle, depth: depth,
-                        tilt: mode.rotation_order.map { _ in SIMD2(sampledPitch, sampledYaw) })
+                        tilt: mode.rotation_order.map { _ in SIMD2(Float(pitch), Float(yaw)) })
                 }
             }
             if let input = key.nested_motion_input, input.isLiteralTime {
@@ -210,6 +230,17 @@ extension ScriptImageRecipe {
                 // 0x50b9e4 followed by 0x50a840 with the default rounding mode.
                 let opacity = Float(start) * (1 - fraction) + Float(end) * fraction
                 key.sampledOpacity = UInt8(clamping: Int(opacity.rounded(.toNearestOrEven)))
+            } else if container.sourceSHA256 == "10841de559b1b3288f24798c4743302a898bfc49eb2aa08806e82715416d244a",
+                      key.offset == 804, key.opacity_mode_input == 4,
+                      let start = key.literal_opacity_input,
+                      let end = layer[index + 1].literal_opacity_input {
+                // Title 01 EXE ablayer18 @804 (0x4f1006 raw+0x3b=50 -> 0.5 -> exp 1.7; 0x4ef8fe/0x4a24e0 mode 4; 0x4a2b84 -> 0x403828 trunc(x+0.5f)).
+                let duration = Int64(layer[index + 1].time) - Int64(key.time)
+                let fraction = Float((sampleTime - Double(key.time)) / Double(duration))
+                if let progress = Self.interpolationProgress(4, fraction: fraction, strength: 50) {
+                    let opacity = Float(start) * (1 - progress) + Float(end) * progress
+                    key.sampledOpacity = UInt8(clamping: Int(opacity.rounded(.toNearestOrAwayFromZero)))
+                }
             }
             if let color = key.nested_color_curve, color.additive <= 0xffffff, color.multiplier <= 0xffffff {
                 if color.mode == 0 || (sampleTime == Double(key.time) && [1, 3, 4].contains(color.mode)) {
@@ -275,6 +306,11 @@ extension ScriptImageRecipe {
                 } else {
                     key.translationUnsupported = true
                 }
+            }
+            if key.type == 4, key.dual_texture_raw_inputs?.layout == "ablayer18",
+               selectedMember == 0, index + 1 < layer.count {
+                Self.sampleFirstTitleRaster(&key, next: layer[index + 1], source: container.sourceSHA256,
+                                            time: sampleTime)
             }
             if let mode = key.source_area_mode_input, let flag = key.source_area_interpolation_flag,
                let source = key.source_areas?.first, source.count == 4,

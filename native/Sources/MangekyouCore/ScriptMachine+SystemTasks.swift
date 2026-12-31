@@ -1,21 +1,46 @@
 import Foundation
 
-private final class LocalResearchCheckpointTransfer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var candidate: Data?
-    private var issue: String?
+// The host samples at the actual slot publication, after servicing real player
+// completions. Only the audio state from this observation is returned to the
+// suspended primary machine.
+package struct SystemSaveAudioObservation: Sendable {
+    package let machine: ScriptMachine
+    package let positions: [Int32: Int32]
+    package let seeks: [Int32: ScriptMachine.SavedStreamSeekSample]
+    package let pans: [Int32: ScriptMachine.SavedStreamPanSample]
+    package let volumes: [Int32: ScriptMachine.SavedDelayedVolumeSample]
+    package let repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample]
+    package let issue: String?
 
-    func store(candidate: Data?, issue: String?) {
-        lock.lock()
-        self.candidate = candidate
+    package init(machine: ScriptMachine, positions: [Int32: Int32] = [:],
+                 seeks: [Int32: ScriptMachine.SavedStreamSeekSample] = [:],
+                 pans: [Int32: ScriptMachine.SavedStreamPanSample] = [:],
+                 volumes: [Int32: ScriptMachine.SavedDelayedVolumeSample] = [:],
+                 repeats: [Int32: ScriptMachine.SavedFiniteRepeatSample] = [:], issue: String? = nil) {
+        self.machine = machine
+        self.positions = positions
+        self.seeks = seeks
+        self.pans = pans
+        self.volumes = volumes
+        self.repeats = repeats
         self.issue = issue
-        lock.unlock()
     }
+}
 
-    func snapshot() -> (candidate: Data?, issue: String?) {
+private final class SystemSaveAudioObservationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var observation: SystemSaveAudioObservation?
+
+    func store(_ value: SystemSaveAudioObservation) {
         lock.lock()
         defer { lock.unlock() }
-        return (candidate, issue)
+        observation = value
+    }
+
+    func load() -> SystemSaveAudioObservation? {
+        lock.lock()
+        defer { lock.unlock() }
+        return observation
     }
 }
 
@@ -52,7 +77,8 @@ extension ScriptMachine {
     }
 
     public mutating func restartAfterLinkedTitleReset(_ task: ScriptMachine,
-                                                     titleCheckpoint: ScriptMachine) throws {
+                                                 titleCheckpoint: ScriptMachine,
+                                                 firstStartup: ScriptMachine? = nil) throws {
         guard systemTaskEntryLabel.map(asciiLower) == "@@!reset", task.linkedTitleResetRequested,
               titleCheckpoint.canStartFromTitle else {
             throw ResourceError.rejected("confirmed_title_reset_requires_title_checkpoint")
@@ -60,6 +86,20 @@ extension ScriptMachine {
         var previous = self
         try previous.finishSystemLoadTask(task)
         var restored = titleCheckpoint
+        if usesFirstTitleWindow {
+            // The linked system task cannot own movie playback. Resume the
+            // primary VM at the original startup reset label so it can
+            // present the logo and restart BGM with new media handles.
+            guard let initial = firstStartup, initial.usesFirstTitleWindow, initial.phase == .ready,
+                  initial.program.document.source.relativePath == "data0.pack/startup.s",
+                  initial.program.document.source.sha256 == "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
+            else { throw ResourceError.rejected("first_startup_checkpoint_unavailable") }
+            let start = try initial.program.label("@@reset")
+            guard initial.program.ancestors[start].isEmpty else { throw ResourceError.rejected("restart_target_inside_control_block") }
+            restored = initial
+            restored.storage.frames = [ScriptFrame(returnIndex: nil, entryLabel: "@@reset")]
+            restored.transferControl(to: initial.program, at: start)
+        }
         // Restore the actual title wait and its caller context. Only copy
         // persistent data across the boundary, leaving scene handles behind.
         restored.systemDataSaveTarget = previous.systemDataSaveTarget
@@ -68,10 +108,24 @@ extension ScriptMachine {
         restored.storage.sessionSaveMetadata = previous.storage.sessionSaveMetadata
         restored.storage.sessionSaveThumbnails = previous.storage.sessionSaveThumbnails
         restored.storage.systemNameSlots = previous.storage.systemNameSlots
+        if previous.saveWriteHeaderVersion == 11 || usesFirstTitleWindow {
+            // Keep system scalars across a return to title, but retain title-local
+            // object handles and callback results from the title checkpoint.
+            for (key, binding) in previous.storage.system where key.first == 0x23 {
+                guard !binding.elements.isEmpty,
+                      binding.elements.allSatisfy({ $0.integer != nil }) ||
+                      binding.elements.allSatisfy({ $0.typeName == "string" }) else { continue }
+                restored.storage.system[key] = binding
+            }
+        } else {
+            restored.storage.system = previous.storage.system
+        }
         restored.storage.lineLogValues = previous.storage.lineLogValues
         restored.storage.fileLogValues = previous.storage.fileLogValues
         restored.storage.importedLabelHistory = previous.storage.importedLabelHistory
         restored.observedReadDialogueKeys = previous.observedReadDialogueKeys
+        restored.researchEngineField98WriteCount = previous.researchEngineField98WriteCount
+        restored.researchLastEngineField98Write = previous.researchLastEngineField98Write
         restored.storage.fontOverrides = previous.storage.fontOverrides
         restored.storage.configMessageOverrides = previous.storage.configMessageOverrides
         restored.storage.configMessageAlphaNeedsRendering = previous.storage.configMessageAlphaNeedsRendering
@@ -88,6 +142,7 @@ extension ScriptMachine {
         if let skipMode = try? previous.storage.read("#SkipMode").integer {
             try restored.storage.write("#SkipMode", .integer(skipMode))
         }
+        try restored.storage.validate()
         self = restored
     }
 
@@ -128,21 +183,37 @@ extension ScriptMachine {
 
     public struct ScreenCaptureRequest: Sendable {
         package enum Scene: String, Encodable, Sendable {
-            case suspendedPrimary, restoredCheckpoint, activeImageBinding, title03Effect
-        }
-        struct Binding: Sendable {
-            let slot: Int32
-            let path: String
+            case suspendedPrimary, restoredCheckpoint
         }
         public let priority: Int32
         package let scene: Scene
         package let location: ScriptLocation
         let handle: UInt64
-        var binding: Binding? = nil
+    }
 
-        package var imageBindingTarget: (handle: UInt64, slot: Int32)? {
-            binding.map { (handle, $0.slot) }
+    public struct TextInputRequest: Sendable {
+        public let initialText: String
+        public let title: String?
+        public let prompt: String
+        public let confirmLabel: String
+        public let cancelLabel: String?
+    }
+
+    public mutating func supplyTextInput(_ text: String, confirmed: Bool) throws {
+        guard phase == .waitingForTextInput, let request = textInputRequest else {
+            throw ResourceError.rejected("text_input_not_pending")
         }
+        guard confirmed || request.cancelLabel != nil, text.utf8.count <= 8192,
+              !text.contains(where: { $0.isNewline || $0 == "\0" }) else {
+            throw ResourceError.rejected("text_input_response_outside_profile")
+        }
+        var candidate = storage
+        candidate.clearResultBindings()
+        try candidate.resultInteger(confirmed ? 1 : 0)
+        try candidate.resultString(text)
+        storage = candidate
+        textInputRequest = nil
+        phase = .ready
     }
 
     public func systemTaskCaptureScene(for task: ScriptMachine) throws -> ScriptMachine {
@@ -175,7 +246,6 @@ extension ScriptMachine {
 
     public mutating func supplyScreenCapture(_ source: ScriptLocation, width: Int, height: Int) throws {
         guard phase == .waitingForScreenCapture, let request = screenCaptureRequest,
-              request.binding == nil,
               var image = storage.images[request.handle],
               width == 1280, height == 720, source.byteOffset == 0,
               (1...8 * 1024 * 1024).contains(source.byteLength) else {
@@ -198,6 +268,7 @@ extension ScriptMachine {
         image.layerClockRemainder = 0
         image.boundImages.removeAll()
         image.boundImageNames.removeAll()
+        image.clearedBoundImages.removeAll()
         image.extendedDefaultsPrepared = false
         image.extendedScalarValues.removeAll()
         image.hasExtendedContainerMetadata = false
@@ -206,85 +277,34 @@ extension ScriptMachine {
         phase = .ready
     }
 
-    package func activeScreenCaptureScene() throws -> ScriptMachine {
-        guard phase == .waitingForScreenCapture, let request = screenCaptureRequest,
-              request.scene == .activeImageBinding || request.scene == .title03Effect else {
-            throw ResourceError.rejected("active_screen_capture_not_pending")
-        }
-        var scene = self
-        scene.screenCaptureRequest = nil
-        scene.phase = .ready
-        return scene
-    }
-
-    package mutating func finishTitle03EffectCapture(_ png: Data?) throws {
-        guard phase == .waitingForScreenCapture, screenCaptureRequest?.scene == .title03Effect else {
-            throw ResourceError.rejected("title03_effect_capture_not_pending")
-        }
-        if let png {
-            guard (1...8 * 1024 * 1024).contains(png.count), InventoryScanner.signature(png) == "PNG" else {
-                throw ResourceError.rejected("invalid_title03_effect_capture")
-            }
-        }
-        replayEffectSurface = png
-        screenCaptureRequest = nil
-        phase = .ready
-    }
-
-    package mutating func supplyActiveImageBindingCapture(_ png: Data, width: Int, height: Int) throws {
-        guard phase == .waitingForScreenCapture, let request = screenCaptureRequest,
-              request.scene == .activeImageBinding, let binding = request.binding,
-              var image = storage.images[request.handle], width == 1280, height == 720,
-              (1...8 * 1024 * 1024).contains(png.count), InventoryScanner.signature(png) == "PNG" else {
-            throw ResourceError.rejected("invalid_active_scene_image_binding_capture")
-        }
-        let name = "active-scene-capture.png"
-        let digest = png.sha256Hex
-        let location = ScriptLocation(sourceFile: name, sourceSHA256: digest, byteOffset: 0,
-                                      byteLength: png.count, rangeSHA256: digest, lineNumber: 1)
-        let existing = storage.savedTextureData.filter { $0.key.sourceFile == name }
-        guard existing[location] != nil || (existing.count < 8 && png.count <= 32 * 1024 * 1024 -
-              existing.values.reduce(0, { $0 + $1.count })) else {
-            throw ResourceError.rejected("active_scene_image_binding_capture_limit")
-        }
-        storage.savedTextureData[location] = png
-        image.boundImages[binding.slot] = location
-        image.boundImageNames[binding.slot] = binding.path
-        storage.images[request.handle] = image
-        screenCaptureRequest = nil
-        phase = .ready
-    }
-
     public mutating func startSystemLoadTask() throws -> ScriptMachine {
+        try startSystemLoadTask(interactiveFirstMenu: false)
+    }
+
+    package mutating func startSystemLoadTask(interactiveFirstMenu: Bool) throws -> ScriptMachine {
         guard phase == .waitingForSystemTask, let request = systemTaskRequest,
               var taskRepository = repository else {
             throw ResourceError.rejected("pending_system_task_required")
         }
         let startup = try taskRepository.load("sysstartup.s")
+        // A single trip through all 15 save/load pages exceeds 15,000 steps.
+        // Keep that limit per dispatch in runSystemLoadTask. A live menu can
+        // service many user events under the primary player's lifetime cap.
+        let interactive = interactiveFirstMenu && usesFirstTitleWindow && !retainFullTrace &&
+            ["@@!save", "@@!load", "@@!config", "@@!log"].contains(asciiLower(request.entryLabel))
         var task = try ScriptMachine(program: startup, allowExperimental: true, entryLabel: request.entryLabel,
-            maximumSteps: 15_000, maximumFrames: maximumFrames, repository: taskRepository,
+            maximumSteps: interactive ? maximumSteps : 15_000, maximumFrames: maximumFrames, repository: taskRepository,
             configuration: storage.configuration, imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
             imageExtendedValues: imageExtendedValues, imageMotionNames: imageMotionNames,
+            imageMemoLines: imageMemoLines,
             imageLayerFlags: imageLayerFlags,
             imageLayerClockAdvance: imageLayerClockAdvance,
             saveTextureJPEGEncoder: saveTextureJPEGEncoder,
             retainFullTrace: retainFullTrace)
-        task.coverageSourceFile = coverageSourceFile
-        task.captureSourceVisits = captureSourceVisits
-        task.nativeCommandProfile = nativeCommandProfile
-        if let researchTGeneratorSeed {
-            let digest = try task.installResearchTGeneratorRandomTable(seed: researchTGeneratorSeed)
-            FileHandle.standardError.write(Data(
-                "research_system_task_tgenerator_table_seed=\(researchTGeneratorSeed) count=1024 sha256=\(digest)\n".utf8))
-        }
-        task.hasVerifiedUniformABMPCanvas = hasVerifiedUniformABMPCanvas
         task.storage.copyConfigurationValues(from: storage)
         task.storage.directSoundChannelCount = storage.directSoundChannelCount
         task.directSoundLockMilliseconds = directSoundLockMilliseconds
-        task.includeResearchSceneObjectInventory = includeResearchSceneObjectInventory
-        task.captureTitle03LocalResearchCheckpoint = captureTitle03LocalResearchCheckpoint
-        task.researchLocalCheckpointSystemDataSHA256 = researchLocalCheckpointSystemDataSHA256
-        task.localMenuPredecessor = localMenuPredecessor
+        task.storage.readOnlySystemBank = storage.readOnlySystemBank
         // FUN_006bca4c initializes these names in each native script thread;
         // the regular load menu also references _SelectSaveFilename.
         for (name, value) in [("_selectsavefilename", "SelectSaveData.svd"),
@@ -298,7 +318,13 @@ extension ScriptMachine {
         task.storage.linkedPrimaryInputMask = storage.systemInputMask
         task.storage.linkedPrimaryOutputMask = storage.systemOutputMask
         task.storage.linkedPrimaryFormCloseSaveFilename = storage.formCloseSaveFilename
+        // FileLog registration and lock state belong to the running host.
+        // Carry them into the system task alongside the current log values.
+        recordFileLogLifecycle("system_task_parent", state: storage)
+        task.storage.fileLogPaths = storage.fileLogPaths
+        task.storage.fileLogLocked = storage.fileLogLocked
         task.storage.fileLogValues = storage.fileLogValues
+        task.recordFileLogLifecycle("system_task_created", state: task.storage)
         task.storage.lineLogValues = storage.lineLogValues
         task.storage.syncDialogueLog(from: storage)
         if asciiLower(request.entryLabel) == "@@!log" {
@@ -309,24 +335,20 @@ extension ScriptMachine {
         task.storage.sessionSaveNames = storage.sessionSaveNames
         task.storage.sessionSaveMetadata = storage.sessionSaveMetadata
         task.storage.sessionSaveThumbnails = storage.sessionSaveThumbnails
-        task.storage.localResearchCheckpointMenuSlots = storage.localResearchCheckpointMenuSlots
-        if asciiLower(request.entryLabel) == "@@!quickload",
-           let key = task.localQuickSelection {
-            task.storage.selectedLocalResearchCheckpointMenuSlot = key
-        }
         task.storage.systemNameSlots = storage.systemNameSlots
         task.saveDirectory = saveDirectory
         task.inferSaveStateSeed = inferSaveStateSeed
         task.saveHeaderTemplate = saveHeaderTemplate
+        task.saveWriteHeaderVersion = saveWriteHeaderVersion
         task.systemDataSaveTarget = systemDataSaveTarget
         task.inspectSaveRestoreBoundary = inspectSaveRestoreBoundary
         task.listNameLocale = listNameLocale
         task.savedMotionUpdateThreshold = savedMotionUpdateThreshold
         task.researchVideoSaveProfiles = researchVideoSaveProfiles
         task.saveSources = saveSources
-        task.activeLegacyV5DonorSourceName = activeLegacyV5DonorSourceName
-        task.researchDirectSoundLockRangeCandidateEnabled = researchDirectSoundLockRangeCandidateEnabled
         task.retainExperimentalSaveCandidate = retainExperimentalSaveCandidate
+        task.allowResearchSkipFrameCandidate = allowResearchSkipFrameCandidate
+        task.allowResearchSkipTimeCandidate = allowResearchSkipTimeCandidate
         let taskID = UUID()
         task.systemLoadTaskID = taskID
         systemLoadRollback = (taskID, storage.system, storage.systemInputMask, storage.systemOutputMask, storage.systemPlayMode, storage.systemNameSlots)
@@ -342,7 +364,6 @@ extension ScriptMachine {
         var task = try startSystemLoadTask()
         // Reuse the direct load flow with a per-task path. The normal quick slot
         // and the primary thread's bindings keep their original names.
-        task.storage.selectedLocalResearchCheckpointMenuSlot = nil
         task.storage.global[Data("_selectsavefilename".utf8)] = .init(elements: [.string(slot)])
         return task
     }
@@ -351,10 +372,22 @@ extension ScriptMachine {
                                            streamPositions: [Int32: Int32] = [:],
                                            streamPans: [Int32: SavedStreamPanSample] = [:],
                                            streamVolumes: [Int32: SavedDelayedVolumeSample] = [:],
-                                           streamCurrentVolumes: [Int32: Int32] = [:],
                                            streamRepeats: [Int32: SavedFiniteRepeatSample] = [:],
                                            displaySurfaces: [Int: Data] = [:],
                                            thumbnail: Data? = nil) throws {
+        try runSystemLoadTask(&task, streamPositions: streamPositions, streamPans: streamPans,
+            streamVolumes: streamVolumes, streamRepeats: streamRepeats, displaySurfaces: displaySurfaces,
+            thumbnail: thumbnail, saveAudioSampler: nil)
+    }
+
+    package mutating func runSystemLoadTask(_ task: inout ScriptMachine,
+                                           streamPositions: [Int32: Int32] = [:],
+                                           streamPans: [Int32: SavedStreamPanSample] = [:],
+                                           streamVolumes: [Int32: SavedDelayedVolumeSample] = [:],
+                                           streamRepeats: [Int32: SavedFiniteRepeatSample] = [:],
+                                           displaySurfaces: [Int: Data] = [:],
+                                           thumbnail: Data? = nil,
+                                           saveAudioSampler: (@Sendable (ScriptMachine) -> SystemSaveAudioObservation)?) throws {
         guard phase == .waitingForSystemTask, task.storage.linkedPrimaryPlayMode != nil,
               let rollback = systemLoadRollback, task.systemLoadTaskID == rollback.id else {
             throw ResourceError.rejected("linked_system_task_required")
@@ -367,35 +400,33 @@ extension ScriptMachine {
         // The primary machine is suspended while the task uses the shared svar table.
         task.storage.system = storage.system
         let saveSnapshot = self
-        if ["@@!save", "@@!quicksave"].contains(asciiLower(systemTaskEntryLabel ?? "")) {
-            task.sourceCoveragePrimarySnapshotAtSaveStart = saveSnapshot.sourceCoverageSnapshotForSaveTask()
-        }
-        if includeResearchSceneObjectInventory {
-            task.saveWriterSourceSceneObjectInventory = saveSnapshot.researchSceneObjectInventory
-        }
-        let localCheckpointTransfer = LocalResearchCheckpointTransfer()
+        let audioObservation = SystemSaveAudioObservationBox()
         task.saveWriteHandler = { name, metadata, taskStorage, expectedSystemSHA256 in
             var writer = saveSnapshot
-            do {
-                let publication = try writer.publishSaveSlot(name, metadata: metadata, taskStorage: taskStorage,
-                    expectedSystemSHA256: expectedSystemSHA256, streamPositions: streamPositions, streamPans: streamPans,
-                    streamVolumes: streamVolumes, streamCurrentVolumes: streamCurrentVolumes,
-                    streamRepeats: streamRepeats,
-                    displaySurfaces: displaySurfaces, thumbnail: thumbnail)
-                localCheckpointTransfer.store(candidate: writer.title03LocalResearchCheckpointCandidate,
-                    issue: writer.title03LocalResearchCheckpointIssue)
-                return publication
-            } catch {
-                localCheckpointTransfer.store(candidate: writer.title03LocalResearchCheckpointCandidate,
-                    issue: writer.title03LocalResearchCheckpointIssue)
-                throw error
+            var positions = streamPositions
+            var seeks = [Int32: SavedStreamSeekSample]()
+            var pans = streamPans
+            var volumes = streamVolumes
+            var repeats = streamRepeats
+            if let saveAudioSampler {
+                let observed = saveAudioSampler(saveSnapshot)
+                audioObservation.store(observed)
+                if let issue = observed.issue { throw ResourceError.rejected(issue) }
+                writer.storage.soundChannels = observed.machine.storage.soundChannels
+                positions = observed.positions
+                seeks = observed.seeks
+                pans = observed.pans
+                volumes = observed.volumes
+                repeats = observed.repeats
             }
+            return try writer.publishSaveSlot(name, metadata: metadata, taskStorage: taskStorage,
+                expectedSystemSHA256: expectedSystemSHA256, streamPositions: positions, streamSeeks: seeks, streamPans: pans,
+                streamVolumes: volumes, streamRepeats: repeats,
+                displaySurfaces: displaySurfaces, thumbnail: thumbnail)
         }
         defer {
-            let localCheckpoint = localCheckpointTransfer.snapshot()
-            if localCheckpoint.candidate != nil || localCheckpoint.issue != nil {
-                title03LocalResearchCheckpointCandidate = localCheckpoint.candidate
-                title03LocalResearchCheckpointIssue = localCheckpoint.issue
+            if let observed = audioObservation.load() {
+                storage.soundChannels = observed.machine.storage.soundChannels
             }
             systemDataSaveTarget = task.systemDataSaveTarget
             storage.system = task.storage.system
@@ -415,5 +446,42 @@ extension ScriptMachine {
     public struct SystemTaskRequest: Sendable {
         public let entryLabel: String
         public let source: ScriptLocation
+    }
+}
+
+extension ScriptMachine {
+    package struct PersistentStateObservation: Encodable {
+        let variables: [String: String]
+        let fileLog: [String: Int32]
+        let labelLog: [String: Int32]
+        let flags: [String: Int32]
+        let readCount: Int
+        let extraAvailable: Bool
+        let streamSources: [String]
+    }
+
+    package func persistentStateObservation() throws -> PersistentStateObservation {
+        let encoder = JSONEncoder()
+        var variables: [String: String] = [:]
+        for (name, binding) in storage.system {
+            let values = binding.elements.map { value -> String in
+                switch value {
+                case .integer(let number): return "i" + String(number)
+                case .string(let text): return "s" + text
+                case .object: return "object"
+                }
+            }
+            variables[name.sha256Hex] = try encoder.encode(values).sha256Hex
+        }
+        var flags: [String: Int32] = [:]
+        for key in ["#spopenflag", "#k_clearflag", "#r_clearflag", "#kr_clearflag", "#m_clearflag", "#skipmode"] {
+            flags[key] = try? storage.read(key).integer
+        }
+        return PersistentStateObservation(variables: variables,
+            fileLog: Dictionary(uniqueKeysWithValues: storage.fileLogValues.map { ($0.key.sha256Hex, $0.value) }),
+            labelLog: Dictionary(uniqueKeysWithValues: storage.lineLogValues.map { ($0.key.sha256Hex, $0.value) }),
+            flags: flags, readCount: observedReadDialogueKeys.count,
+            extraAvailable: titleButtons.keys.contains { titleButtonTarget($0) == "@@!extra" },
+            streamSources: activeStreamPlaybackSnapshots.values.compactMap { $0.source?.sourceSHA256 }.sorted())
     }
 }

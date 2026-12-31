@@ -11,7 +11,7 @@ package func messageTextFont(name: String?, width: Int32, height: Int32) -> CTFo
     switch normalized {
     case "": family = "Hiragino Sans"
     case "MS 明朝", "ＭＳ 明朝": family = "HiraMinProN-W3"
-    case "MS ゴシック", "MS ｺﾞｼｯｸ", "ＭＳ ゴシック": family = "HiraKakuProN-W3"
+    case "MS ゴシック", "MS ｺﾞｼｯｸ", "ＭＳ ゴシック", "MS Gothic": family = "HiraKakuProN-W3"
     default: family = requested
     }
     return CTFontCreateWithName(family as CFString, size, &matrix)
@@ -24,8 +24,7 @@ extension ScriptStorage {
     }
 
     mutating func registerReplacement(key: String, value: String) throws {
-        guard !key.isEmpty, key.utf8.count <= 256, key.utf8.allSatisfy({ $0 < 128 }),
-              !value.isEmpty, value.utf8.count <= 8192 else {
+        guard supportsLiteralReplacementNeedle(key), value.utf8.count <= 8192 else {
             throw ResourceError.rejected("replacement_registration_outside_profile")
         }
         let normalized = Data(asciiLower(key).utf8)
@@ -36,7 +35,8 @@ extension ScriptStorage {
         replacementRules[normalized] = ReplacementRule(key: key,value: value)
     }
 
-    mutating func restoreReaderReplacements(_ cursor: SaveReaderCursor, in state: Data) throws {
+    mutating func restoreReaderReplacements(_ cursor: SaveReaderCursor, in state: Data,
+                                           slotHeaderVersion: Int32 = 10) throws {
         guard cursor.replaceEnableByte != 0 else { return }
         guard cursor.replacements.count <= 512 else {
             throw ResourceError.rejected("saved_reader_replacement_limit")
@@ -45,7 +45,7 @@ extension ScriptStorage {
         for rule in cursor.replacements {
             let key = try rule.firstText.utf16Text(in: state)
             let value = try rule.secondText.utf16Text(in: state)
-            guard rule.rawField == 0, key.hasPrefix("^"),
+            guard rule.rawField == 0, key.hasPrefix("^") || slotHeaderVersion == 11,
                   candidate.replacementRules[Data(asciiLower(key).utf8)] == nil else {
                 throw ResourceError.rejected("saved_reader_replacement_outside_profile")
             }
@@ -95,26 +95,11 @@ extension ScriptStorage {
         enum Output: Sendable, Equatable {
             case directive(name: String, operands: [Int32])
             case text(String)
-            case centeredText(String)
             case ruby(base: String, annotation: String)
         }
 
-        struct FontSelection {
-            let legacyJapanese: Bool
-            private(set) var slot: Int32 = 0
-            private var previousSlot: Int32 = 0
-
-            mutating func select(_ operands: [Int32]) {
-                let next = operands.first ?? previousSlot
-                guard !legacyJapanese || (0...7).contains(next) else { return }
-                // Title 3's setter at 0x5197ac retains the previous slot on every valid selection.
-                previousSlot = slot
-                slot = next
-            }
-        }
-
         /// Shared bounded adapter for script output and saved primary text.
-        static func parseOutput(_ text: String, legacyJapanese: Bool = false) throws -> [Output] {
+        static func parseOutput(_ text: String, firstFontPreview: Bool = false) throws -> [Output] {
             guard text.utf8.count <= 8192 else {
                 throw ResourceError.rejected("message_output_requires_bounded_directive_string")
             }
@@ -140,13 +125,6 @@ extension ScriptStorage {
                     continue
                 }
                 if fields.first == "pc", fields.count == 2 {
-                    if legacyJapanese {
-                        // 0x518b46 measures and centers the literal operand,
-                        // then feeds its characters back into the drawing queue.
-                        output.append(.centeredText(String(fields[1])))
-                        remaining = remaining[remaining.index(after: end)...]
-                        continue
-                    }
                     // 0x67a391 uses numeric conversion with U+005F fallback.
                     let code = ScriptExpression.integerTextCache(String(fields[1])) ?? 0x5f
                     guard let scalar = Unicode.Scalar(UInt16(truncatingIfNeeded: code)) else {
@@ -156,41 +134,35 @@ extension ScriptStorage {
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
-                if fields.first == "spd", fields.count <= 2 {
-                    // Title 3's 0x519229 sends an optional signed operand to
-                    // the per-message speed setter; omission restores the default.
-                    let speed = fields.count == 2 ? ScriptExpression.integerTextCache(String(fields[1])) ?? -1 : -1
-                    output.append(.directive(name: "spd", operands: [speed]))
+                if fields.count == 2, fields.first == "n",
+                   let advance = Int32(fields[1]), advance >= 0 {
+                    output.append(.directive(name: "n", operands: advance == 0 ? [] : [advance]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
-                if fields.count == 2, fields.first == "n",
-                   let advance = Int32(fields[1]), advance > 0 {
-                    output.append(.directive(name: "n", operands: [advance]))
+                if firstFontPreview, fields == ["p", "10", "-10"] || fields == ["p", "16", "3"] {
+                    output.append(.directive(name: "p", operands: fields[1] == "10" ? [10, -10] : [16, 3]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
                 if fields == ["p", "0", "0"] {
-                    // The configuration font preview uses only the zero-offset form.
                     output.append(.directive(name: "p", operands: [0, 0]))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
-                if legacyJapanese, fields == ["f"] {
-                    // 0x518f65 selects the previous font slot when the operand is absent.
+                if fields == ["f"] {
+                    // title-02: "[f,6]０[f]" closes a slot-scoped font run.
                     output.append(.directive(name: "f", operands: []))
                     remaining = remaining[remaining.index(after: end)...]
                     continue
                 }
+                if fields == ["spd"] || fields == ["spd", "0"] {
+                    // Fifth title 0x69f40e stores the explicit value; 0x69f41d restores -1.
+                    output.append(.directive(name: "spd", operands: [fields.count == 1 ? -1 : 0]))
+                    remaining = remaining[remaining.index(after: end)...]
+                    continue
+                }
                 guard let name = fields.first, let arity = arities[String(name)], fields.count == arity + 1 else {
-                    if legacyJapanese {
-                        let name = fields.first ?? ""
-                        let isIdentifier = !name.isEmpty && name.utf8.count <= 16 && name.utf8.allSatisfy {
-                            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 95
-                        }
-                        let tag = isIdentifier ? String(name) : "non_identifier"
-                        throw ResourceError.rejected("message_directive_outside_profile:tag=\(tag):operands=\(max(0, fields.count - 1))")
-                    }
                     throw ResourceError.rejected("message_directive_outside_profile")
                 }
                 let operands = try fields.dropFirst().map { operand -> Int32 in
@@ -211,8 +183,6 @@ extension ScriptStorage {
 
         var pendingOutput: [Output] = []
         var committedOutput: [Output] = []
-        var usesLegacyJapaneseOutput = false
-        var legacyRevealSpeed: Int32?
         // Preserve exact script syntax when available. Oversized or externally
         // reconstructed state remains usable for playback but not for writing.
         var pendingRawOutput: String? = ""
@@ -247,8 +217,7 @@ extension ScriptStorage {
             guard let displayed = committedRawOutput, let pending = pendingRawOutput,
                   displayed.utf8.count + pending.utf8.count <= 8192,
                   !(displayed + pending).unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }),
-                  let shown = try? Self.parseOutput(displayed, legacyJapanese: usesLegacyJapaneseOutput),
-                  let queued = try? Self.parseOutput(pending, legacyJapanese: usesLegacyJapaneseOutput),
+                  let shown = try? Self.parseOutput(displayed), let queued = try? Self.parseOutput(pending),
                   shown.count + queued.count <= 128,
                   normalized(shown) == normalized(committedOutput),
                   normalized(queued) == normalized(pendingOutput) else { return nil }
@@ -259,9 +228,6 @@ extension ScriptStorage {
             guard pendingOutput.count <= 1024 - committedOutput.count else {
                 throw ResourceError.rejected("message_committed_output_limit")
             }
-            for case .directive("spd", let operands) in pendingOutput {
-                legacyRevealSpeed = operands[0] >= 0 ? operands[0] : nil
-            }
             committedOutput.append(contentsOf: pendingOutput)
             pendingOutput.removeAll()
             if let shown = committedRawOutput, let queued = pendingRawOutput,
@@ -271,29 +237,6 @@ extension ScriptStorage {
                 committedRawOutput = nil
             }
             pendingRawOutput = ""
-        }
-
-        func legacyRevealTicks(defaultSpeed: Int32) throws -> Int64 {
-            var speed = legacyRevealSpeed ?? defaultSpeed
-            var ticks: Int64 = 0
-            // Title 3's 0x51791b charges the current speed before each
-            // queue token. Its byte scanner advances by a CP932 character
-            // for text, or by a complete bracket command.
-            for operation in pendingOutput {
-                switch operation {
-                case .text(let text):
-                    ticks += Int64(try legacyJapaneseCharacters(text).count) * Int64(speed)
-                case .centeredText(let text):
-                    // The alignment command takes one queue step before the literal characters.
-                    ticks += Int64(1 + (try legacyJapaneseCharacters(text).count)) * Int64(speed)
-                case .directive("spd", let operands):
-                    ticks += Int64(speed)
-                    speed = operands[0] >= 0 ? operands[0] : defaultSpeed
-                case .directive, .ruby:
-                    ticks += Int64(speed)
-                }
-            }
-            return ticks
         }
 
         /// The older pen query keeps its existing headless estimate.
@@ -328,7 +271,7 @@ extension ScriptStorage {
             let measuringArea = glyphAdvance != nil
             let initialSize: Int64 = measuringArea ? 32 : 24
             var width = initialSize, height = initialSize
-            var font = FontSelection(legacyJapanese: usesLegacyJapaneseOutput)
+            var fontSlot: Int32 = 0
             var horizontalPitch: Int64 = 0
             var verticalPitch: Int64 = 0
             var lineHeight: Int64 = 0
@@ -341,7 +284,7 @@ extension ScriptStorage {
             }
             func advanceForCharacter(_ character: Character) -> Int64 {
                 if let glyphAdvance {
-                    return glyphAdvance(character, font.slot, Int32(width), Int32(height))
+                    return glyphAdvance(character, fontSlot, Int32(width), Int32(height))
                 }
                 return character.unicodeScalars.allSatisfy(\.isASCII) ? max(1, width / 2) : width
             }
@@ -360,8 +303,8 @@ extension ScriptStorage {
                 case .directive("pi", let pitch) where pitch.count == 2:
                     horizontalPitch = Int64(pitch[0])
                     verticalPitch = Int64(pitch[1])
-                case .directive("f", let slots):
-                    font.select(slots)
+                case .directive("f", let slots) where slots.count == 1:
+                    fontSlot = slots[0]
                 case .directive("n", let operands):
                     if let advance = operands.first {
                         // 0x67a53d resets the pen X and adds the positive argument to Y.
@@ -374,14 +317,12 @@ extension ScriptStorage {
                 case .directive("i", let offset):
                     // 0x679761 adds to the horizontal pen and clamps it at zero.
                     x = max(0, x + Int64(offset[0]))
+                case .directive("p", let position) where position == [10, -10] || position == [16, 3]:
+                    x = Int64(position[0])
+                    y = Int64(position[1])
                 case .directive("p", let position) where position == [0, 0]:
                     break
-                case .text(let text), .centeredText(let text):
-                    if case .centeredText = operation {
-                        let availableWidth = limit ?? 0
-                        let measured = text.reduce(Int64(0)) { $0 + advanceForCharacter($1) + horizontalPitch }
-                        x = max(0, (availableWidth - measured) / 2)
-                    }
+                case .text(let text):
                     for character in text {
                         if character.isNewline {
                             newLine()
@@ -443,7 +384,6 @@ extension ScriptStorage {
         var backgroundBoundImages: [Int32: ScriptLocation] = [:]
         var backgroundBoundImageNames: [Int32: String] = [:]
         var backgroundMemberCount = 0
-        var backgroundIsTheora = false
         var backgroundSelectedMember: Int32?
         var backgroundMotionStartTick: Int64?
         var backgroundHasExtendedContainerMetadata = false
@@ -460,6 +400,11 @@ extension ScriptStorage {
         var kinsokuWordLength: Int32?
         var prohibitedLineStart = ""
         var prohibitedLineEnd = ""
+        var effectiveKinsokuWordLength: Int32? {
+            // 0x67be57 initializes the reserve to one. Keep the implicit
+            // reserve when an explicit table relies on it.
+            kinsokuWordLength ?? (prohibitedLineStart.isEmpty && prohibitedLineEnd.isEmpty ? nil : 1)
+        }
         var textBounds: [Int32]?
         var textMargins: [Int32]?
         var returnSpacing: (Int32, Int32)?
@@ -470,10 +415,6 @@ extension ScriptStorage {
         var outputMask: Int32?
         var drawChannel: Int32?
         var backgroundName: String?
-        var backgroundLegacySerializedResourceName: String?
-        // Original script location for the background's relative-path lookup.
-        // Saved payloads do not carry this caller context, so restored records leave it nil.
-        var backgroundResourceLoadLocation: ScriptLocation?
 
         mutating func selectNativeBackgroundMotion(_ index: Int32, at tick: Int64, rowFlags: [UInt8]?) {
             backgroundSelectedMember = index

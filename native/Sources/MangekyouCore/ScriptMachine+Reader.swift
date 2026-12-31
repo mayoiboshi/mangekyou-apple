@@ -10,7 +10,10 @@ extension ScriptMachine {
         if let anchor = program.labelProgressAnchors[pc],
            records[anchor].identifier?.hasPrefix("!") == true { return }
         let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
-        guard fields.count == 2, fields[0] == "\\subp" else {
+        let validSubp = fields.count == 2 && fields[0] == "\\subp"
+        let validSub = fields[0] == "\\sub" &&
+            (fields.count == 2 || (fields.count == 3 && (fields[2].isEmpty || asciiLower(String(fields[2])) == "self")))
+        guard validSubp || validSub else {
             throw ResourceError.rejected("blank_line_prefix_outside_profile")
         }
         let label = String(fields[1])
@@ -37,7 +40,9 @@ extension ScriptMachine {
             throw ResourceError.rejected("unsupported_record_\(record.kind.rawValue)")
         }
         let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
-        guard fields.count == 4, fields[0] == "\\subp", fields[2].isEmpty, fields[3].isEmpty,
+        guard fields.count == 4, (fields[0] == "\\subp" || fields[0] == "\\sub"),
+              fields[2].isEmpty || (fields[0] == "\\sub" && asciiLower(String(fields[2])) == "self"),
+              fields[3].isEmpty,
               let source = program.sources[Data(record.location.sourceFile.utf8)] else {
             throw ResourceError.rejected("text_prefix_outside_profile")
         }
@@ -51,7 +56,11 @@ extension ScriptMachine {
         }
         let first = lower
         while lower < source.scalars.count, source.scalars[lower].bytes.lowerBound < end { lower += 1 }
-        let text = source.string(first..<lower)
+        let translated: String?
+        if record.kind != .text { translated = nil }
+        else if step.storage.isTitle02 { translated = step.repository?.secondLocalization?.line(record.location) }
+        else { translated = step.repository?.catalog.firstChinese?.text(record.location) }
+        let text = translated ?? source.string(first..<lower)
         let label = String(fields[1])
         let destination = try program.label(label)
         guard text.utf8.count <= 8192, program.ancestors[destination].isEmpty,
@@ -65,9 +74,11 @@ extension ScriptMachine {
         step.action = "text_prefix_call_candidate"
     }
 
-    func applyLineTag(_ step: inout ScriptStep) throws {
+    mutating func applyLineTag(_ step: inout ScriptStep) throws {
         let record = step.record
-        guard let raw = step.record.command,
+        if step.storage.isTitle02, step.storage.replacementEnabled, let tag = record.command,
+           try applySecondRouteTag(&step, tag: tag) { return }
+        guard step.storage.replacementEnabled, let raw = record.command, record.fields.count <= 16,
               let rule = step.storage.replacementRules[Data(asciiLower("^" + raw).utf8)] else {
             throw ResourceError.rejected("unsupported_record_line_tag")
         }
@@ -88,26 +99,58 @@ extension ScriptMachine {
         }
         var strings = Array(repeating: "", count: 16)
         var integers = Array(repeating: Int32(0), count: 16)
-        let arguments: [String]
-        if packed {
-            // The replacement's fixed prefix and the tag's fields
-            // form one ParamStr slot, even for long character tags.
-            var tail = fields.dropFirst(3).map(String.init) + record.fields.map(\.raw)
-            while tail.last == "" { tail.removeLast() }
-            arguments = tail.isEmpty ? [] : [tail.joined(separator: ",")]
+        let arguments: [(text: String, parameterExpression: String?)]
+        let translated: [String]?
+        if step.storage.isTitle02 {
+            translated = asciiLower(raw) == "select" ? step.repository?.secondLocalization?.choices(record.location) : nil
+            if let translated, translated.count != record.fields.count {
+                throw ResourceError.rejected("second_selection_arity")
+            }
         } else {
-            guard record.fields.count <= strings.count,
-                  record.fields.allSatisfy({ $0.key == nil }) else {
-                throw ResourceError.rejected("line_tag_argument_outside_profile")
-            }
-            arguments = record.fields.map(\.value)
+            translated = step.repository?.catalog.firstChinese?.arguments(record)
         }
-        for (slot, text) in arguments.enumerated() {
-            guard text.utf8.count <= 8192 else {
+        if packed {
+            var tail = fields.dropFirst(3).map(String.init) + (translated ?? record.fields.map(\.raw))
+            while tail.last == "" { tail.removeLast() }
+            arguments = tail.isEmpty ? [] : [(tail.joined(separator: ","), nil)]
+        } else {
+            guard record.fields.allSatisfy({ $0.key == nil }) else {
                 throw ResourceError.rejected("line_tag_argument_outside_profile")
             }
-            strings[slot] = text
-            integers[slot] = ScriptExpression.integerTextCache(text) ?? 0
+            arguments = record.fields.enumerated().map { offset, field in
+                if let translated {
+                    return (translated[offset].replacingOccurrences(of: "\"", with: ""), nil)
+                }
+                let carriesStringParameter = field.raw.range(
+                    of: #"(?i)ParamStr\s*\[\s*[0-9]+\s*\]"#,
+                    options: .regularExpression) != nil
+                return (field.value, carriesStringParameter ? field.raw : nil)
+            }
+        }
+        for (slot, argument) in arguments.enumerated() {
+            guard argument.text.utf8.count <= 8192,
+                  (argument.parameterExpression?.utf8.count ?? 0) <= 8192 else {
+                throw ResourceError.rejected("line_tag_argument_outside_profile")
+            }
+            if let expression = argument.parameterExpression {
+                let value = try ScriptExpression.parseCallArgument(expression).readOnly(in: step.storage, rejectingMutation: "mutating_line_tag_parameter_outside_profile")
+                switch value {
+                case .string(let text):
+                    guard text.utf8.count <= 8192 else {
+                        throw ResourceError.rejected("line_tag_string_parameter_limit")
+                    }
+                    strings[slot] = text
+                    integers[slot] = ScriptExpression.integerTextCache(text) ?? 0
+                case .integer(let integer):
+                    strings[slot] = String(integer)
+                    integers[slot] = integer
+                case .object:
+                    throw ResourceError.rejected("line_tag_object_parameter_outside_profile")
+                }
+            } else {
+                strings[slot] = argument.text
+                integers[slot] = ScriptExpression.integerTextCache(argument.text) ?? 0
+            }
         }
         step.storage.frames.append(ScriptFrame(returnIndex: pc+1, returnProgram: program, entryLabel: String(fields[1]),
             parameterCount: Int32(arguments.count), integerParameters: integers, stringParameters: strings,

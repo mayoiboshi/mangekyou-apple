@@ -22,7 +22,8 @@ extension SaveVisualObjectEncoder {
 
     static func encodeButtonObjectPayload(handle: UInt64, storage: ScriptStorage,
                                           repository: ScriptRepository?,
-                                          jpegEncoder: (@Sendable (Data) throws -> Data)? = nil) throws -> Data {
+                                          jpegEncoder: (@Sendable (Data) throws -> Data)? = nil, jpegCache: SaveVisualJPEGCache? = nil,
+                                          identityChecks: SaveVisualResourceChecks? = nil) throws -> Data {
         guard storage.buttons.contains(handle),
               let baseWord = storage.savedObjectBaseWords[handle] else {
             throw ResourceError.rejected("save_button_object_identity_unavailable")
@@ -39,7 +40,7 @@ extension SaveVisualObjectEncoder {
         let resource = storage.buttonResources[handle]
         let resourceName = storage.buttonResourceNames[handle]
         let serializedName = try serializedResourceName(resourceName,
-            location: resource, repository: repository)
+            location: resource, repository: repository, checks: identityChecks)
         guard (resource == nil) == (resourceName == nil) else {
             throw ResourceError.rejected("save_button_resource_identity_unavailable")
         }
@@ -86,7 +87,7 @@ extension SaveVisualObjectEncoder {
                 throw ResourceError.rejected("save_button_texture_payload_unavailable")
             }
             let source = try Self.readTexture(location, storage: storage, repository: repository)
-            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder))
+            return .init(name: Self.nativeJPEGName(name), jpeg: try Self.jpegRepresentation(source, fallback: jpegEncoder, cache: jpegCache))
         }
         let buttonSounds = storage.buttonSounds[handle] ?? [:]
         let buttonSoundNames = storage.buttonSoundNames[handle] ?? [:]
@@ -100,7 +101,7 @@ extension SaveVisualObjectEncoder {
             guard let location = buttonSounds[slot] else {
                 throw ResourceError.rejected("save_button_sound_resource_unavailable")
             }
-            return try serializedResourceName(name, location: location, repository: repository)
+            return try serializedResourceName(name, location: location, repository: repository, checks: identityChecks)
         }
 
         let integers = storage.buttonUserIntegers[handle] ?? [:]
@@ -167,9 +168,11 @@ extension SaveVisualObjectEncoder {
         imageFixed[0x9f9] = (resource != nil || !imageLocations.isEmpty) ? 1 : 0
         imageFixed[0x9fa] = storage.enabledButtons.contains(handle) ? 1 : 0
 
-        let opaqueText = storage.unknownSavedButtonText.contains(handle) ? storage.savedButtonTextOpaque[handle] : nil
+        let retainedOpaqueText = storage.savedButtonTextOpaque[handle]
+        let opaqueText = retainedOpaqueText != nil && !storage.dirtySavedButtonText.contains(handle)
+            ? retainedOpaqueText : nil
         if storage.unknownSavedButtonText.contains(handle) {
-            guard !storage.enabledButtons.contains(handle), !storage.dirtySavedButtonText.contains(handle),
+            guard !storage.enabledButtons.contains(handle),
                   let opaqueText, opaqueText.fixedRecord.count == 189, opaqueText.strings.count == 5 else {
                 throw ResourceError.rejected("saved_button_text_unverified")
             }
@@ -221,6 +224,6 @@ extension SaveVisualObjectEncoder {
             userIntegers: (0..<8).map { integers[$0] ?? 0 },
             userStrings: (0..<8).map { userStrings[$0] ?? "" }, finalString: storage.visualAnchorNames[handle] ?? "")
         return try encodeButtonObjectPayload(baseRecordWord: baseWord, imageLibrary: library,
-            fixedRecord: buttonRecord, strings: strings, buttonTail: tail)
+            fixedRecord: buttonRecord, strings: strings, buttonTail: tail, v12TextTail: opaqueText?.v12Tail)
     }
 }

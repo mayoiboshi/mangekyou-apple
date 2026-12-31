@@ -1,46 +1,43 @@
 import Foundation
 
 extension ScriptMachine {
-    func skipped(_ range: Range<Int>) throws -> [ScriptSkippedSpan] {
+    func skipped(_ range: Range<Int>) throws -> ScriptSkippedSpan? {
         let records = program.document.records
-        guard !range.isEmpty else { return [] }
+        guard !range.isEmpty else { return nil }
         guard range.lowerBound >= 0, range.upperBound <= records.count else {
             throw ResourceError.rejected("invalid_script_skip_bounds")
         }
-        var spans: [ScriptSkippedSpan] = []
-        var index = range.lowerBound
-        while index < range.upperBound {
-            let first = records[index].location
-            let file = Data(first.sourceFile.utf8)
-            guard let source = program.sources[file], source.sha256 == first.sourceSHA256,
-                  spans.isEmpty || program.includesExpanded else {
-                throw ResourceError.rejected("cross_source_skip_outside_profile")
-            }
-            let groupStart = index
-            var end = first.byteOffset
-            var kinds: [String: Int] = [:]
-            while index < range.upperBound {
-                let skippedRecord = records[index]
-                let location = skippedRecord.location
-                guard Data(location.sourceFile.utf8) == file, location.sourceSHA256 == source.sha256 else { break }
-                guard location.byteOffset >= end else {
-                    throw ResourceError.rejected("repeated_source_skip_outside_profile")
-                }
-                end = location.byteOffset + location.byteLength
-                kinds[skippedRecord.kind.rawValue, default: 0] += 1
-                index += 1
-            }
-            spans.append(ScriptSkippedSpan(location: source.location(first.byteOffset..<end, line: first.lineNumber),
-                                           recordCount: index - groupStart, recordTypes: kinds))
+        let slice = records[range]
+        guard let first = slice.first?.location, let last = slice.last?.location else { return nil }
+        let start = first.byteOffset, end = last.byteOffset + last.byteLength
+        var kinds: [String: Int] = [:]
+        for r in slice { kinds[r.kind.rawValue,default: 0] += 1 }
+        let file = Data(first.sourceFile.utf8)
+        guard let source = program.sources[file], slice.allSatisfy({ Data($0.location.sourceFile.utf8) == file })
+        else { throw ResourceError.rejected("cross_source_skip_outside_profile") }
+        var previous = start
+        for record in slice {
+            guard record.location.byteOffset >= previous else { throw ResourceError.rejected("repeated_source_skip_outside_profile") }
+            previous = record.location.byteOffset+record.location.byteLength
         }
-        return spans
+        return ScriptSkippedSpan(location: source.location(start..<end,line: first.lineNumber),
+            recordCount: slice.count,recordTypes: kinds)
     }
 
     mutating func queryVariable(_ step: inout ScriptStep) throws {
         let record = step.record
         try record.arity(1)
-        guard case .name(let name) = try ScriptExpression.parse(record.field(0))
-        else { throw ResourceError.rejected("variable_exists_requires_bare_name") }
+        let name: String
+        switch try ScriptExpression.parse(record.field(0)) {
+        case .name(let base):
+            name = base
+        case .indexed(let base, .literal("0")) where step.storage.isTitle02:
+            // include_route.s:144 probes the first element before declaring
+            // both route arrays. Every live binding has at least one element.
+            name = base
+        default:
+            throw ResourceError.rejected("variable_exists_requires_bare_name")
+        }
         if step.storage.selectsPrimaryScriptSource, let restored = savedExecutionCandidate, isLinkedLogTask {
             // 0x6b157f queries the selected instance; 0x6b15a9 sets the caller's result.
             step.storage.clearResultBindings()
@@ -50,6 +47,29 @@ extension ScriptMachine {
             try step.storage.resultInteger(step.storage.lookupCategory(name))
             step.action = "variable_exists_category_candidate"
         }
+    }
+
+    mutating func calculateMedian(_ step: inout ScriptStep) throws {
+        let record = step.record
+        guard record.fields.count == 3 else {
+            throw ResourceError.rejected("sat_operand_count_outside_profile")
+        }
+        var operands: [Int32] = []
+        operands.reserveCapacity(3)
+        for slot in record.fields.indices {
+            let expression = try calculationExpression(record.field(slot))
+            let value = try expression.readOnly(in: step.storage, rejectingMutation: "mutating_sat_operand_outside_profile")
+            guard case .integer(let integer) = value else {
+                throw ResourceError.rejected("sat_integer_operand_required")
+            }
+            operands.append(integer)
+        }
+        // Static FUN_006e773c/type-0x16 computes the median of three
+        // integer operands, clears result bindings, then writes ResultInt.
+        // Binding this type-specific handler to every script context remains inferred.
+        step.storage.clearResultBindings()
+        try step.storage.resultInteger(operands.sorted()[1])
+        step.action = "sat_median_candidate"
     }
 
     mutating func evaluateCondition(_ step: inout ScriptStep, command: String) throws {
@@ -73,7 +93,9 @@ extension ScriptMachine {
                 evaluated = .integer(1)
                 continue
             }
-            let expression = try calculationExpression(raw)
+            let operand = candidate.isTitle02
+                ? SecondTitleProfile.condition(raw, command: command, site: record.location) : raw
+            let expression = try calculationExpression(operand)
             if command == "if", case .binary("=",_,_) = expression { throw ResourceError.rejected("assignment_condition_outside_profile") }
             // Carry an already verified sound reference through a
             // direct alias copy; never evaluate an index twice.
@@ -84,9 +106,10 @@ extension ScriptMachine {
             } else if case .binary("=", _, .name(let name)) = expression {
                 directName = asciiLower(name); directIndexed = nil
             } else { directName = nil; directIndexed = nil }
+            var observedImage: (text: String, handle: UInt64)?
             var observedSound: (index: Int32, handle: UInt64)?
             // Capturing a copy permits a single atomic command commit; not original-engine error behavior.
-            evaluated = try expression.evaluate(read: { name in
+            evaluated = try expression.evaluate(secondTitleComparisons: candidate.isTitle02, read: { name in
                 let value = try candidate.read(name)
                 if asciiLower(name) == directName, case .object(let handle) = value,
                    let index = candidate.recordedSoundAliasIndex(source: name, index: 0, handle: handle) {
@@ -95,6 +118,10 @@ extension ScriptMachine {
                 return value
             }, write: { name, value in
                 try candidate.write(name, value)
+                if let observedImage, value == .object(observedImage.handle) {
+                    try candidate.recordAliasReference(target: name, index: 0, text: observedImage.text,
+                                                       handle: observedImage.handle)
+                }
                 if let observedSound, value == .object(observedSound.handle) {
                     try candidate.recordSoundAliasReference(target: name, index: 0,
                         soundIndex: observedSound.index, handle: observedSound.handle)
@@ -102,6 +129,12 @@ extension ScriptMachine {
             }, readIndexed: { name, index in
                 let value = try candidate.readIndexed(name, index)
                 if asciiLower(name) == directIndexed, case .object(let handle) = value {
+                    if directIndexed == "imo_image", candidate.images[handle] != nil,
+                       candidate.frames.last?.locals[Data("imo_image".utf8)] == nil,
+                       candidate.global[Data("imo_image".utf8)] != nil,
+                       !candidate.globalObjectAliases.contains(Data("imo_image".utf8)) {
+                        observedImage = ("imo_image[\(index)]", handle)
+                    }
                     if directIndexed == "snd" { observedSound = (index, handle) }
                     else if let soundIndex = candidate.recordedSoundAliasIndex(source: name, index: index, handle: handle) {
                         observedSound = (soundIndex, handle)
@@ -128,14 +161,9 @@ extension ScriptMachine {
                 step.action = "if_exact_one_true"
             }
             else {
-                // Third-title else dispatch (0x54b78f) admits only a saved zero.
-                let thirdTitle = candidate.configuration?.summary?.source.sourceSHA256 == ScriptTable.thirdTitleConfigurationSHA256
-                let elseMarker = thirdTitle && value != 0 ? nil : block.conditionalElse
-                let destination = elseMarker ?? block.end
-                step.next = destination + 1
-                step.skip = try skipped((pc + 1)..<step.next)
-                step.action = "if_not_exact_one"
-                if elseMarker != nil {
+                let destination = block.conditionalElse ?? block.end
+                step.next = destination+1; step.skip = try skipped((pc+1)..<step.next); step.action = "if_not_exact_one"
+                if block.conditionalElse != nil {
                     candidate.frames[candidate.frames.count-1].controls.append(pc)
                     candidate.frames[candidate.frames.count-1].ifConditions[pc] = value
                 }

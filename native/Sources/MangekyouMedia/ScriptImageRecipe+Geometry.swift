@@ -70,7 +70,12 @@ extension ScriptImageRecipe {
                   let z = fields["0x8c"], acceptingTitleDepth || (state.sampledTranslationZ ?? Double(z)) == 0,
                   fields["0x98"] == 100,
                   fields["0x9c"] == 0, fields["0xa0"] == 0,
-                  fields["0xa4"] == 0, let order = fields["0xa8"],
+                  let rotation = fields["0xa4"],
+                  (Double(rotation) == 0 && state.sampledRotationZ == nil ||
+                   state.type == 4 && state.sampledRotationZ.map {
+                       $0.isFinite && $0.truncatingRemainder(dividingBy: 360) == 0
+                   } == true),
+                  !state.rotationUnsupported, let order = fields["0xa8"],
                   // Type 4 submits this field with the host depth at 0x58573d–0x585749.
                   (order == 0 || state.type == 4),
                   let x = fields["0x84"], let y = fields["0x88"],

@@ -292,121 +292,55 @@ public struct ResourceImage: Sendable {
                                           horizontal: horizontal, vertical: vertical, sourceFormat: "DPNG")
     }
 
-    private static func rasterCandidate(_ pixels: Data, width: Int, height: Int,
-                                        sourceFormat: String, candidateFormat: String) throws -> Self {
-        guard width > 0, height > 0, width <= 4096, height <= 4096,
-              width <= 4_194_304 / height, pixels.count == width * height * 4,
-              let provider = CGDataProvider(data: pixels as CFData),
-              let result = CGImage(width: width, height: height, bitsPerComponent: 8,
-                  bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
-            throw ResourceError.rejected("saved_image_filter_candidate_image_creation")
-        }
-        return Self(image: result, format: "\(sourceFormat)\(candidateFormat)",
-                    notes: ["filter_and_native_renderer_equivalence_not_tested"])
-    }
-
     private static func blurredRasterCandidate(_ bgra: Data, width: Int, height: Int,
                                                horizontal: Int, vertical: Int, sourceFormat: String) throws -> Self {
         let pixels = try BlurFilterCandidate.apply(bgra, width: width, height: height,
                                                    horizontal: horizontal, vertical: vertical)
-        return try rasterCandidate(pixels, width: width, height: height,
-                                   sourceFormat: sourceFormat, candidateFormat: "BlurCandidate")
-    }
-
-    package static func savedImageFilterRaster(_ data: Data, source: ScriptLocation,
-                                               descriptor: String) throws -> Self {
-        guard data.count <= 16 * 1024 * 1024, source.byteOffset == 0,
-              source.byteLength == data.count, source.rangeSHA256 == source.sourceSHA256,
-              data.sha256Hex == source.sourceSHA256 else {
-            throw ResourceError.rejected("saved_blur_resource_identity")
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let result = CGImage(width: width, height: height, bitsPerComponent: 8,
+                  bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+            throw ResourceError.rejected("blur_candidate_image_creation")
         }
-        guard !descriptor.isEmpty, descriptor.utf8.count <= 8192,
-              descriptor.unicodeScalars.allSatisfy({ (0x20...0x7e).contains($0.value) }) else {
-            throw ResourceError.rejected("saved_image_filter_descriptor_outside_profile")
-        }
-        let operations = descriptor.split(separator: "\\", omittingEmptySubsequences: false)
-        guard (1...8).contains(operations.count), operations.allSatisfy({ !$0.isEmpty }) else {
-            throw ResourceError.rejected("saved_image_filter_descriptor_outside_profile")
-        }
-
-        let sourceFormat: String
-        let width: Int
-        let height: Int
-        var pixels: Data
-        switch InventoryScanner.signature(data) {
-        case "DPNG":
-            let decoded = try straightDPNGBytes(data)
-            width = decoded.width
-            height = decoded.height
-            pixels = decoded.bgra
-            sourceFormat = "DPNG"
-        case "JPEG":
-            let image = try decodeStandard(data, identifier: "public.jpeg",
-                                           maximumDimension: 4_096, maximumPixels: 4_194_304)
-            width = image.width
-            height = image.height
-            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo),
-                let bytes = context.data else {
-                throw ResourceError.rejected("saved_blur_jpeg_bitmap_allocation")
-            }
-            context.setBlendMode(.copy)
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            pixels = Data(bytes: bytes, count: width * height * 4)
-            sourceFormat = "JPEG"
-        default:
-            throw ResourceError.rejected("saved_blur_source_format_unsupported")
-        }
-
-        var containsBlur = false
-        for operation in operations {
-            let fields = operation.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-            guard let kind = fields.first else {
-                throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
-            }
-            switch kind {
-            case "blur":
-                guard fields.count == 3,
-                      let horizontal = Int(fields[1]), let vertical = Int(fields[2]),
-                      (0...128).contains(horizontal), (0...128).contains(vertical) else {
-                    throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
-                }
-                pixels = try BlurFilterCandidate.apply(pixels, width: width, height: height,
-                                                       horizontal: horizontal, vertical: vertical)
-                containsBlur = true
-            case "chroma":
-                guard fields.count == 2, fields[1] == "-100" else {
-                    throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
-                }
-                pixels = try ChromaFilterCandidate.desaturate(pixels, width: width, height: height)
-            case "colorfill":
-                guard fields.count == 3, fields[1].hasPrefix("$"), fields[1].count == 9,
-                      let color = UInt32(fields[1].dropFirst(), radix: 16), fields[2] == "2" else {
-                    throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
-                }
-                pixels = try ChromaFilterCandidate.screenFill(pixels, width: width, height: height, color: color)
-            default:
-                throw ResourceError.rejected("saved_image_filter_operation_outside_profile")
-            }
-        }
-        let candidateFormat: String
-        if containsBlur {
-            candidateFormat = operations.count == 1 ? "BlurCandidate" : "BlurFilterChainCandidate"
-        } else {
-            candidateFormat = "ImageFilterChainCandidate"
-        }
-        return try rasterCandidate(pixels, width: width, height: height, sourceFormat: sourceFormat,
-                                   candidateFormat: candidateFormat)
+        return Self(image: result, format: "\(sourceFormat)BlurCandidate",
+                    notes: ["filter_and_native_renderer_equivalence_not_tested"])
     }
 
     package static func savedBlurRaster(_ data: Data, source: ScriptLocation, descriptor: String)
         throws -> (raster: Self, horizontal: Int, vertical: Int) {
-        let raster = try savedImageFilterRaster(data, source: source, descriptor: descriptor)
-        let blur = BlurFilterCandidate.parameters(descriptor)
-        return (raster, blur?.horizontal ?? 0, blur?.vertical ?? 0)
+        guard let blur = BlurFilterCandidate.parameters(descriptor) else {
+            throw ResourceError.rejected("saved_blur_descriptor_outside_profile")
+        }
+        guard data.count <= 16 * 1024 * 1024, source.byteOffset == 0, source.byteLength == data.count,
+              source.rangeSHA256 == source.sourceSHA256, data.sha256Hex == source.sourceSHA256 else {
+            throw ResourceError.rejected("saved_blur_resource_identity")
+        }
+        let raster: Self
+        switch InventoryScanner.signature(data) {
+        case "DPNG":
+            raster = try blurredStraightDPNGCandidate(data, horizontal: blur.horizontal, vertical: blur.vertical)
+        case "JPEG":
+            // The audited filter dispatch receives a decoded bitmap. A JPEG
+            // produces opaque BGRA through ImageIO and Core Graphics here.
+            let image = try decodeStandard(data, identifier: "public.jpeg",
+                                           maximumDimension: 4_096, maximumPixels: 4_194_304)
+            let width = image.width, height = image.height
+            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo),
+                  let bytes = context.data else {
+                throw ResourceError.rejected("saved_blur_jpeg_bitmap_allocation")
+            }
+            context.setBlendMode(.copy)
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            raster = try blurredRasterCandidate(Data(bytes: bytes, count: width * height * 4),
+                                                width: width, height: height, horizontal: blur.horizontal,
+                                                vertical: blur.vertical, sourceFormat: "JPEG")
+        default:
+            throw ResourceError.rejected("saved_blur_source_format_unsupported")
+        }
+        return (raster, blur.horizontal, blur.vertical)
     }
 
     /// Return an opaque PNG in the scene canvas's top-down BGRA lane order without drawing through a color-managed context.
@@ -457,18 +391,30 @@ public struct ResourceImage: Sendable {
             opacity: opacity, flipX: flipX, flipY: flipY, interpolation: interpolation, canvas: &canvas)
     }
 
+    package enum RasterBlend {
+        case normal, additive, linearLight
+    }
+
     /// Some compositors only need the canvas mutation, others also inspect coverage.
     @discardableResult
     package func drawRasterPreview(bounds: CGRect, opacity: UInt8,
                                    flipX: Bool = false, flipY: Bool = false,
-                                   interpolation: CGInterpolationQuality = .none, canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
+                                   interpolation: CGInterpolationQuality = .none,
+                                   projection: CGAffineTransform = .identity,
+                                   blend: RasterBlend = .normal,
+                                   canvas: inout [[SIMD4<UInt8>]]) throws -> Bool {
         let width = bounds.size.width
         let height = bounds.size.height
         guard width > 0, width <= 65_536, height > 0, height <= 65_536,
               bounds.origin.x.isFinite, bounds.origin.y.isFinite else {
             throw ResourceError.rejected("raster_preview_size_outside_profile")
         }
-        let clipped = bounds.intersection(CGRect(x: 0, y: 0, width: canvas.first?.count ?? 0, height: canvas.count))
+        let projectedBounds = bounds.applying(projection)
+        guard [projectedBounds.minX, projectedBounds.maxX, projectedBounds.minY, projectedBounds.maxY]
+            .allSatisfy(\.isFinite) else {
+            throw ResourceError.rejected("raster_preview_projection_bounds")
+        }
+        let clipped = projectedBounds.intersection(CGRect(x: 0, y: 0, width: canvas.first?.count ?? 0, height: canvas.count))
         guard opacity > 0, !clipped.isEmpty else { return false }
         let pixels = clipped.integral
         let left = Int(pixels.minX)
@@ -482,11 +428,13 @@ public struct ResourceImage: Sendable {
             let data = context.data else { throw ResourceError.rejected("raster_preview_context") }
         context.clear(CGRect(x: 0, y: 0, width: right - left, height: bottom - top))
         context.interpolationQuality = interpolation
-        context.setAlpha(CGFloat(opacity) / 255)
-        let x = bounds.minX - CGFloat(left)
-        let y = CGFloat(bottom) - bounds.maxY
-        context.translateBy(x: CGFloat(x + (flipX ? width : 0)), y: CGFloat(y + (flipY ? height : 0)))
-        context.scaleBy(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
+        // Linear light acts on the unattenuated source. Composite the result
+        // with the authored layer opacity after evaluating the blend.
+        context.setAlpha(blend == .linearLight ? 1 : CGFloat(opacity) / 255)
+        let imageToScene = CGAffineTransform(a: flipX ? -1 : 1, b: 0, c: 0, d: flipY ? 1 : -1,
+            tx: flipX ? bounds.maxX : bounds.minX, ty: flipY ? bounds.minY : bounds.maxY)
+        let sceneToBitmap = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: -CGFloat(left), ty: CGFloat(bottom))
+        context.concatenate(imageToScene.concatenating(projection).concatenating(sceneToBitmap))
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         let bytes = data.assumingMemoryBound(to: UInt8.self)
         var coveredPixels = false
@@ -498,7 +446,16 @@ public struct ResourceImage: Sendable {
                 coveredPixels = true
                 let target = canvas[y][x]
                 func channel(_ source: UInt8, _ destination: UInt8) -> UInt8 {
-                    UInt8(clamping: Int(source) + (Int(destination) * (255 - alpha) + 127) / 255)
+                    let s = Int(source), d = Int(destination)
+                    switch blend {
+                    case .normal: return UInt8(clamping: s + (d * (255 - alpha) + 127) / 255)
+                    case .additive: return UInt8(clamping: s + d)
+                    case .linearLight:
+                        let unassociated = (s * 255 + alpha / 2) / alpha
+                        let mixed = min(255, max(0, d + 2 * unassociated - 255))
+                        let weight = (alpha * Int(opacity) + 127) / 255
+                        return UInt8((mixed * weight + d * (255 - weight) + 127) / 255)
+                    }
                 }
                 canvas[y][x] = SIMD4(channel(bytes[i + 2], target.x), channel(bytes[i + 1], target.y),
                                      channel(bytes[i], target.z), 255)
@@ -561,7 +518,7 @@ public struct ResourceImage: Sendable {
         return Self(image: image, format: "ARGB", notes: ["argb_mode_\(mode)_color_and_alpha"])
     }
 
-    private static func decodeStandard(_ data: Data, identifier: String,
+    static func decodeStandard(_ data: Data, identifier: String,
                                        maximumDimension: Int64 = 16_000, maximumPixels: Int64 = 16_000_000) throws -> CGImage {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetCount(source) == 1,

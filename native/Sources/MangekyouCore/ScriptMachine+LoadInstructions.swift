@@ -4,6 +4,42 @@ extension ScriptMachine {
     mutating func loadScopedValue(_ step: inout ScriptStep, command: String) throws {
         let loadScope = try step.storage.requireTableScope()
         let record = step.record
+        if command == "l", isLinkedLogTask, usesFirstTitleWindow, record.location.sourceSHA256 == Self.firstLogLayout,
+           record.location.lineNumber == 80 {
+            return try loadBarResources(&step, firstLog: true)
+        }
+        if command == "l", loadScope.count == 1, let handle = loadScope.first,
+           step.storage.bars[handle] != nil {
+            let first = usesFirstTitleWindow && FirstTitleProfile.isSettingsBar(record.location)
+            let second = step.storage.isTitle02 && SecondTitleProfile.isSettingsBar(record.location)
+            if first || second { return try loadBarResources(&step, configuration: true) }
+        }
+        if command == "l", loadScope == [ScriptStorage.systemDataHandle] {
+            guard record.fields.count <= 1 else { throw ResourceError.rejected("unsupported_command_arity") }
+            var requested = ""
+            if !record.fields.isEmpty, !(try record.field(0)).isEmpty { requested = try step.callLabel() }
+            // Fifth-game 0x6dbacb uses the default file when the operand is empty.
+            let name = requested.isEmpty ? "SystemData.dat" : requested
+            if saveWriteHeaderVersion == 11, let target = systemDataSaveTarget {
+                guard Data(asciiLower(name).utf8) == Data(asciiLower(target.name).utf8),
+                      let directory = saveDirectory, let expected = target.sha256 else {
+                    throw ResourceError.rejected("system_data_source_not_pinned")
+                }
+                let committed = try SaveTransaction.withRecoveredDirectory(directory) { _ in
+                    let bytes = try directory.read(target.name, limit: SaveEnvelope.maxFileBytes)
+                    guard bytes.sha256Hex == expected else {
+                        throw ResourceError.rejected("system_data_changed_since_session_load")
+                    }
+                    return try SaveSystemData(data: bytes, headerTemplate: target.headerTemplate)
+                }
+                step.storage.readOnlySystemBank = .init(filename: target.name, bindings: try committed.scalarBindings(),
+                    fileLog: committed.fileLog.values, labelLog: committed.labelLog.values)
+            }
+            try step.storage.reloadReadOnlySystemBank(named: name)
+            try step.storage.resultInteger(1)
+            step.action = "system_data_pinned_reload"
+            return
+        }
         if command == "?v", loadScope.count == 1,
            let handle = loadScope.first, ScriptStorage.isDirectSoundHandle(handle) {
             try record.arity(0)
@@ -37,8 +73,15 @@ extension ScriptMachine {
                 saveResumeBoundary = nil
             }
             if usesMemory {
-                guard memoryCheckpoints[key] == nil else {
-                    throw ResourceError.rejected("memory_checkpoint_restore_unsupported")
+                if let snapshot = memoryCheckpoints[key] {
+                    guard snapshot.failedPublication, allowPrimarySave, step.storage.linkedPrimaryPlayMode == nil else {
+                        throw ResourceError.rejected("memory_checkpoint_restore_unsupported")
+                    }
+                    // A verified save that failed to publish has no stream to adopt.
+                    step.storage.clearResultBindings()
+                    try step.storage.resultInteger(0)
+                    step.action = "memory_checkpoint_restore_publication_failed"
+                    return
                 }
                 if let index = step.storage.serializedMemoryCheckpointIndex(named: name) {
                     memoryStream = step.storage.serializedMemoryCheckpoints[index].stream
@@ -81,9 +124,6 @@ extension ScriptMachine {
         if command == "?v", loadScope.count == 1,
            let stream = loadScope.first, ScriptStorage.isStreamHandle(stream) {
             try record.arity(0)
-            guard !step.storage.unknownStreamFieldsOnRestore else {
-                throw ResourceError.rejected("stream_volume_query_unavailable_after_partial_local_restore")
-            }
             // 0x6b537c reads the requested channel gain written by
             // 0x5a0882. Channel reset initializes it to 256.
             let volume = step.storage.soundChannels[stream]?.volume ?? 256
@@ -102,7 +142,11 @@ extension ScriptMachine {
             defer { step.repository = activeRepository }
             let logical = try activeRepository.catalog.resourcePath(path, currentSourceFile: record.location.sourceFile)
             let (reference, data) = try activeRepository.readResource(logical)
-            guard data.count >= 12, data.prefix(4) == Data("RIFF".utf8), data[8..<12] == Data("WAVE".utf8) else {
+            // Title 01 uWaveLoader dispatch (0x004e50b0) accepts both .wav (RIFF/WAVE at 0x4e4bc0)
+            // and .ogg (OggS Vorbis at 0x4e1a60), used by Misc\Sys_Cancel.ogg on dsnd[12].
+            let isWave = data.count >= 12 && data.prefix(4) == Data("RIFF".utf8) && data[8..<12] == Data("WAVE".utf8)
+            let isOgg = data.count >= 4 && data.prefix(4) == Data("OggS".utf8)
+            guard isWave || isOgg else {
                 throw ResourceError.rejected("direct_sound_requires_wave")
             }
             if allowAudioFileLogCandidate {
@@ -128,12 +172,28 @@ extension ScriptMachine {
            let stream = loadScope.first, ScriptStorage.isStreamHandle(stream) {
             try record.arity(1)
             let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_sound_operand_outside_profile")
-            guard case .string(let path) = value, var activeRepository = step.repository else {
+            guard case .string(let path) = value else {
+                throw ResourceError.rejected("sound_load_shape_outside_profile")
+            }
+            if path.isEmpty {
+                step.storage.ensureStreamChannel(stream)
+                step.storage.soundChannels[stream]?.resource = nil
+                step.storage.soundChannels[stream]?.playing = false
+                step.storage.soundChannels[stream]?.naturalCompletionStep = nil
+                step.storage.soundChannels[stream]?.requestedSourceName = ""
+                step.storage.soundChannels[stream]?.requestedSourceNameKnown = true
+                step.storage.soundChannels[stream]?.probedDurationMilliseconds = nil
+                step.storage.soundChannels[stream]?.seekRequest = nil
+                step.storage.soundChannels[stream]?.volumeControlToken = nil
+                step.storage.soundChannels[stream]?.panControlToken = nil
+                step.action = "sound_resource_clear_candidate"
+                return
+            }
+            guard var activeRepository = step.repository else {
                 throw ResourceError.rejected("sound_load_shape_outside_profile")
             }
             defer { step.repository = activeRepository }
             let logical = try activeRepository.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
-            step.resourceRequestPath = logical
             let (reference, data) = try activeRepository.readResource(logical)
             let location = try ScriptRepository.vorbisLocation(reference, data: data)
             if allowAudioFileLogCandidate {
@@ -144,9 +204,6 @@ extension ScriptMachine {
             // channel index directly, without a script-side reset.
             step.storage.ensureStreamChannel(stream)
             step.storage.soundChannels[stream]?.resource = location
-            // Ordinary script `l` reaches the mapped load helper
-            // with both V5 option bytes zero.
-            try step.storage.setStreamPlayOptions(stream, option491: 0, option495: 0)
             step.storage.soundChannels[stream]?.naturalCompletionStep = nil
             step.storage.soundChannels[stream]?.requestedSourceName = path
             step.storage.soundChannels[stream]?.requestedSourceNameKnown = true
@@ -159,12 +216,25 @@ extension ScriptMachine {
         }
         if command == "l", let handle = loadScope.first,
            loadScope.count == 1, step.storage.movies[handle] != nil {
-            try record.arity(2)
+            guard (1...3).contains(record.fields.count) else {
+                throw ResourceError.rejected("theora_load_shape_outside_profile")
+            }
             func operand(_ slot: Int) throws -> ScriptValue {
                 try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_movie_operand_outside_profile")
             }
-            guard var channel = step.storage.movies[handle], channel.initialized,
-                  case .string(let path) = try operand(0), try operand(1).integer == 1,
+            let arg1 = record.fields.count >= 2 ? try operand(1).integer : nil
+            let arg2 = record.fields.count >= 3 ? try operand(2).integer : nil
+            let arg1Valid = record.fields.count < 2 || arg1 == 0 || arg1 == 1
+            let arg2Valid = record.fields.count < 3 || arg2 != nil
+            if step.storage.isTitle02 {
+                // This edition uses the third operand only as a trailing zero.
+                guard step.storage.movies[handle]?.initialized == true, arg1 == 1,
+                      SecondTitleProfile.movieHasDefaultMode(record.location) ? arg2 == 0 : record.fields.count == 2 else {
+                    throw ResourceError.rejected("theora_load_mode_outside_profile")
+                }
+            }
+            guard var channel = step.storage.movies[handle],
+                  case .string(let path) = try operand(0), arg1Valid, arg2Valid,
                   var activeRepository = step.repository else {
                 throw ResourceError.rejected("theora_load_shape_outside_profile")
             }
@@ -172,8 +242,23 @@ extension ScriptMachine {
             let logical = try activeRepository.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
             let movie = try activeRepository.movieLocation(logical)
             step.resourceLocation = movie.location
+            channel.initialized = true
             channel.resource = movie.location
+            channel.resourceName = path
             channel.size = movie.size
+            channel.naturalSize = movie.size
+            channel.currentTimeTicks = 0
+            channel.playing = false
+            channel.loop = false
+            channel.pendingLoop = false
+            channel.remainingTicks = nil
+            channel.durationTicks = nil
+            channel.volume = 256
+            channel.inputMask = 0xff
+            channel.outputMask = 0xff
+            channel.blendMode = 0
+            channel.videoOnly = (arg1 ?? 0) == 0
+            channel.field125 = (arg2 ?? 0) == 1
             step.storage.movies[handle] = channel
             step.action = "theora_resource_load_candidate"
             return
@@ -197,7 +282,6 @@ extension ScriptMachine {
             guard var activeRepository = step.repository else { throw ResourceError.rejected("module_catalog_required") }
             defer { step.repository = activeRepository }
             let logical = try activeRepository.catalog.resourcePath(string,currentSourceFile: record.location.sourceFile)
-            step.resourceRequestPath = logical
             pendingModuleCandidates = try activeRepository.catalog.variants(for: logical)
             let (reference,data) = try activeRepository.readResource(logical)
             step.resourceLocation = ScriptLocation(sourceFile: reference.sourceFile,sourceSHA256: reference.sourceSHA256,

@@ -18,24 +18,6 @@ struct ImageMemberRecipe: Decodable, Sendable {
         let length: Int
         let sha256: String
     }
-    struct MeshReference: Decodable, Sendable {
-        let offset: Int
-        let length: Int
-        let sha256: String
-
-        func checkedBytes(_ data: Data) throws -> Data {
-            guard offset >= 0, offset <= data.count, length > 0, length <= data.count - offset else {
-                throw ResourceError.rejected("title_model_member_bounds")
-            }
-            let member = data.subdata(in: offset..<(offset + length))
-            guard member.sha256Hex == sha256 else { throw ResourceError.rejected("title_model_member_identity") }
-            return member
-        }
-    }
-    struct MeshBinding: Decodable, Sendable {
-        let reference: MeshReference
-        let default_textures: [Int: MeshReference]
-    }
     struct DirectNestedMotion: Decodable, Sendable {
         let container_sha256: String
         let offset: Int
@@ -46,7 +28,6 @@ struct ImageMemberRecipe: Decodable, Sendable {
         let timelines: [Int: [[ScriptImageRecipe.MotionKey]]]
         let canvas: MotionCanvasInputs?
         let image_anchor_words: [UInt32]?
-        let model_slots: [Int: MeshBinding]?
         let nested_slots: [Int: DirectNestedMotion]?
 
         func boundPayload(_ parent: Data, location: ScriptLocation) throws -> Data {
@@ -64,21 +45,7 @@ struct ImageMemberRecipe: Decodable, Sendable {
                 offset == 536 && length == 33564 &&
                 sha256 == "72a5a31367f6dc79502788d5137b9910f0b17dbdd4d47411b2d9f0090f5b102b" &&
                 parent[parent.startIndex + 455] == 6
-            let titleChildOffset = (container_sha256 == "7156cb718e6377d36dcab1f6d60917c6f55863496d529a23b88af516faaa3631" &&
-                [2277, 1210316, 1479332, 1882561, 5974014].contains(offset)) ||
-                (container_sha256 == "f97f2a1fd646cb345654048c0b6e8af4975488c72308ea2d78b331b4e938a996" &&
-                [1980, 1456226, 1722712, 5332151].contains(offset))
-            let legacyTitleChild = titleChildOffset &&
-                parent[parent.startIndex + offset - 81] == 6 &&
-                parent.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset - 4, as: UInt32.self)) } == length
-            let titleModelPair = (container_sha256 == "564aa009b8359d71ffe98c94188decedd184cafed8a335e99831140da7e02ca3" &&
-                length == 1207273 && sha256 == "a70b1d393ee66339b4da7cf9c7e7584f3167000e9066ecd929ec4e2667177526") ||
-                (container_sha256 == "733d71984ea70f2f56c358e404e925f8d836672e46833fd431864fa048b6f6f4" &&
-                length == 1453381 && sha256 == "32d706acb2f8d9792724fbc78675c3ac72996438d965b69e5c2315008b2377f6")
-            let legacyTitleModel = titleModelPair && offset == 615 &&
-                parent[parent.startIndex + offset - 81] == 6 &&
-                parent.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset - 4, as: UInt32.self)) } == length
-            guard directHeader || auditedLegacyParticle || auditedLegacyScreenParticle || legacyTitleChild || legacyTitleModel else {
+            guard directHeader || auditedLegacyParticle || auditedLegacyScreenParticle else {
                 throw ResourceError.rejected("nested_motion_child_unresolved")
             }
             let bytes = parent.subdata(in: offset..<offset + length)
@@ -100,6 +67,7 @@ struct ImageMemberRecipe: Decodable, Sendable {
             return tick
         }
     }
+    let second_title_scene: SecondTitleScene?
     let imoavi_frame_references: [FrameReference]?
     let motion_canvas_inputs: MotionCanvasInputs?
     struct MotionDurationInputs: Decodable, Sendable { let duration: Int32; let loop_start: Int32 }
@@ -121,6 +89,7 @@ struct ImageMemberRecipe: Decodable, Sendable {
     let partial_motion_timelines: [Int: [[ScriptImageRecipe.MotionKey]]]?
     let direct_nested_motion_slots: [Int: DirectNestedMotion]?
     let extended_scalar_values: [Int: Int32]?
+    let memo_lines: [String]?
     let container_sha256: String
     let offset: Int
     let length: Int

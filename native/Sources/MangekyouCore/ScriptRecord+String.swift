@@ -36,28 +36,24 @@ extension ScriptRecord {
     }
 
     func substitutePattern(to candidate: inout ScriptStorage) throws -> String {
-        let action: String
+        guard (2...3).contains(fields.count) else {
+            throw ResourceError.rejected("unsupported_command_arity")
+        }
         let output: String
-        let thirdTitleSource = self.location.sourceFile == "data7.pack/avg/include_route.s" &&
-            self.location.sourceSHA256 == "d1f03256401919b550e745fd47f164b1c3143a54bce83a6d8b6a14065c16b47c" &&
-            self.location.lineNumber == 336
-            || self.location.sourceFile == "data7.pack/misc/misc.s" &&
-            self.location.sourceSHA256 == "743b2854ac257f2bf66f68b59d618fd35d79a18521fff25c12deb4fbaf514784" &&
-            [297, 299, 301].contains(self.location.lineNumber)
-        if self.fields.count == 2, thirdTitleSource {
-            // The pinned third-title helpers use four exact two-operand sed forms.
-            output = try ScriptRegexSubstitution.replaceThirdTitleSed(
-                input: callLabel(1, in: candidate), expression: callLabel(0, in: candidate))
+        if fields.count == 2 {
+            let expression = try callLabel(0, in: candidate)
+            let input = try callLabel(1, in: candidate)
+            output = try ScriptRegexSubstitution.replaceExpression(expression, input: input)
         } else {
-            try arity(3)
-            output = try ScriptRegexSubstitution.replace(input: callLabel(0, in: candidate),
-                pattern: callLabel(1, in: candidate), with: callLabel(2, in: candidate))
+            let input = try callLabel(0, in: candidate)
+            let pattern = try callLabel(1, in: candidate)
+            let replacement = try callLabel(2, in: candidate)
+            output = try ScriptRegexSubstitution.replace(input: input, pattern: pattern,
+                                                           with: replacement)
         }
         candidate.clearResultBindings()
         try candidate.resultString(output)
-        action = thirdTitleSource ? "third_title_regex_substitution_candidate"
-                                  : "bounded_regex_substitution_candidate"
-        return action
+        return "bounded_regex_substitution_candidate"
     }
 
     func convertCharacters(to candidate: inout ScriptStorage) throws -> String {
@@ -69,7 +65,7 @@ extension ScriptRecord {
         return "zenc_empty_input_candidate"
     }
 
-    func replaceOrSplit(_ command: String, to candidate: inout ScriptStorage) throws -> String {
+    func replaceOrSplit(_ command: String, to candidate: inout ScriptStorage, saveWriteHeaderVersion: Int32) throws -> String {
         let action: String
         let numericDivide = command == "div" && self.fields.count == 5
         if !numericDivide, command != "rep" || self.fields.count != 3 { try arity(2) }
@@ -91,7 +87,9 @@ extension ScriptRecord {
                     throw ResourceError.rejected("divide_options_outside_profile")
                 }
             }
-            let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide)
+            // 0x6d7d05 uses the same quote-aware split mode in the fifth title.
+            let fields = ScriptStringList.splitUnquoted(input, separator: separator, stripSpacing: numericDivide,
+                                                       honorQuotes: saveWriteHeaderVersion == 11)
             guard fields.count <= 16 else {
                 throw ResourceError.rejected("divide_field_limit")
             }
@@ -191,13 +189,24 @@ extension ScriptRecord {
         }
         var text = try callLabel(0, in: candidate)
         // 0x696a8c copies its input before applying registered rules.
-        for key in candidate.replacementOrder {
-            guard let rule = candidate.replacementRules[key] else { continue }
-            text = try scriptLiteralReplace(text, needle: rule.key, replacement: rule.value)
+        if candidate.replacementEnabled {
+            for key in candidate.replacementOrder {
+                guard let rule = candidate.replacementRules[key] else { continue }
+                text = try scriptLiteralReplace(text, needle: rule.key, replacement: rule.value)
+            }
         }
         candidate.clearResultBindings()
         try candidate.resultString(text)
         return "registered_literal_replacement_candidate"
+    }
+
+    func stringLength(to candidate: inout ScriptStorage) throws -> String {
+        try arity(1)
+        let text = try callLabel(0, in: candidate)
+        // Fifth title 0x6d7b89–0x6d7ba2 reads the UTF-16 string length.
+        candidate.clearResultBindings()
+        try candidate.resultInteger(Int32(text.utf16.count))
+        return "string_utf16_length"
     }
 
     func trimString(to candidate: inout ScriptStorage) throws -> String {
@@ -213,45 +222,15 @@ extension ScriptRecord {
         return "trim_string_candidate"
     }
 
-    func stringLength(_ command: String, to candidate: inout ScriptStorage) throws -> String {
-        let action: String
-        let legacyJapanese = candidate.configuration?.summary?.source.sourceSHA256
-            == ScriptTable.thirdTitleConfigurationSHA256
-        guard command != "len" || legacyJapanese else {
-            throw ResourceError.rejected("unsupported_command")
-        }
-        try arity(command == "len" ? 1 : 3)
+    func copyString(to candidate: inout ScriptStorage) throws -> String {
+        try arity(3)
         func copyOperand(_ slot: Int) throws -> ScriptValue {
             try readOperand(slot, in: candidate, rejectingMutation: "mutating_string_copy_operand")
         }
-        guard case .string(let text) = try copyOperand(0), text.utf8.count <= 8192 else {
-            throw ResourceError.rejected("string_copy_operand_outside_profile")
-        }
-        if command == "len" {
-            // Title 3's 0x4847cc advances across each CP932 lead/trail pair
-            // and increments the character count once.
-            let count = try legacyJapaneseCharacters(text).count
-            candidate.clearResultBindings()
-            try candidate.resultInteger(Int32(count))
-            action = "legacy_string_length_candidate"
-            return action
-        }
-        guard let start = try copyOperand(1).integer, start > 0,
+        guard case .string(let text) = try copyOperand(0), text.utf8.count <= 8192,
+              let start = try copyOperand(1).integer, start > 0,
               let count = try copyOperand(2).integer, count >= 0 else {
             throw ResourceError.rejected("string_copy_operand_outside_profile")
-        }
-        if legacyJapanese {
-            // The same lead-byte scan in title 3's 0x484814 makes
-            // copy positions and lengths one-based character counts.
-            let characters = try legacyJapaneseCharacters(text)
-            let begin = characters.index(characters.startIndex, offsetBy: Int(start) - 1,
-                                         limitedBy: characters.endIndex) ?? characters.endIndex
-            let end = characters.index(begin, offsetBy: Int(count),
-                                       limitedBy: characters.endIndex) ?? characters.endIndex
-            candidate.clearResultBindings()
-            try candidate.resultString(String(characters[begin..<end]))
-            action = "legacy_string_copy_candidate"
-            return action
         }
         // The script uses one-based positions. Preserve UTF-16 indexing
         // and stop if a range cuts a surrogate pair.
@@ -265,8 +244,7 @@ extension ScriptRecord {
         }
         candidate.clearResultBindings()
         try candidate.resultString(result)
-        action = "string_copy_candidate"
-        return action
+        return "string_copy_candidate"
     }
 
     func findString(to candidate: inout ScriptStorage) throws -> String {

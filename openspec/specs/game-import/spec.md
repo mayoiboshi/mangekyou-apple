@@ -2,7 +2,7 @@
 
 ## Purpose
 
-在 macOS 和 iPad 上为第四作建立本机运行输入。证据为基准提交 `ba8e391` 的 [macOS 导入入口](../../../native/Sources/MangekyouApp/MangekyouApp.swift)、[iPad 宿主](../../../native/iPad/FourthTitle.swift) 与 [README](../../../README.md) 的静态行为描述。真实资源导入为 `not_tested`。
+在 macOS 和 iPad 上为第四作建立本机运行输入。证据为基准提交 `ba8e391` 的 [macOS 导入入口](../../../native/macOS/MangekyouMac.swift)、[iPad 宿主](../../../native/iPad/FourthTitle.swift) 与 [README](../../../README.md) 的静态行为描述。真实资源导入为 `not_tested`。
 
 ## Requirements
 

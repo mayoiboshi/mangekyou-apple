@@ -8,6 +8,7 @@ extension ScriptMachine {
         imageMemberLookup: (@Sendable (ScriptLocation, String) throws -> (offset: Int, length: Int, sha256: String)?)?,
         imageExtendedValues: (@Sendable (ScriptLocation) -> [Int: Int32]?)?,
         imageMotionNames: (@Sendable (ScriptLocation) -> [String]?)?,
+        imageMemoLines: (@Sendable (ScriptLocation) -> [String]?)? = nil,
         imageLayerFlags: (@Sendable (ScriptLocation, Int32) -> [UInt8]?)? = nil,
         imageLayerClockAdvance: (@Sendable (ScriptLocation, Int32, [Int32], [Int32], Float)
             -> (times: [Int32], auxiliary: [Int32])?)? = nil,
@@ -23,7 +24,8 @@ extension ScriptMachine {
         var machine = try ScriptMachine(program: program, allowExperimental: true, maximumSteps: maximumSteps,
                                         maximumFrames: maximumFrames, repository: repository, imageLoader: imageLoader,
                                         imageMemberLookup: imageMemberLookup, imageExtendedValues: imageExtendedValues,
-                                        imageMotionNames: imageMotionNames, imageLayerFlags: imageLayerFlags,
+                                        imageMotionNames: imageMotionNames, imageMemoLines: imageMemoLines,
+                                        imageLayerFlags: imageLayerFlags,
                                         imageLayerClockAdvance: imageLayerClockAdvance,
                                         saveTextureJPEGEncoder: saveTextureJPEGEncoder,
                                         retainFullTrace: retainFullTrace)
@@ -52,8 +54,7 @@ extension ScriptMachine {
 
     static func probeSavedCalculations(program: ScriptProgram, index: Int,
                                        storage: ScriptStorage, repository: ScriptRepository? = nil,
-                                       savedWait: Int32? = nil, savedClickInitial: Int32? = nil,
-                                       savedStopLabel: String? = nil, drawPreview: (() throws -> SavedDisplayDraw)? = nil,
+                                       savedWait: Int32? = nil, savedStopLabel: String? = nil, drawPreview: (() throws -> SavedDisplayDraw)? = nil,
                                        drawScene: ((ScriptMachine, SavedScenePass) throws -> (SavedDisplayDraw, Data?))? = nil,
                                        frozenLayerPreview: Bool = false,
                                        eventSampleTicks: Int32? = nil,
@@ -64,6 +65,7 @@ extension ScriptMachine {
                                        imageMemberLookup: (@Sendable (ScriptLocation, String) throws -> (offset: Int, length: Int, sha256: String)?)? = nil,
                                        imageExtendedValues: (@Sendable (ScriptLocation) -> [Int: Int32]?)? = nil,
                                        imageMotionNames: (@Sendable (ScriptLocation) -> [String]?)? = nil,
+                                       imageMemoLines: (@Sendable (ScriptLocation) -> [String]?)? = nil,
                                        imageLayerFlags: (@Sendable (ScriptLocation, Int32) -> [UInt8]?)? = nil,
                                        imageLayerClockAdvance: (@Sendable (ScriptLocation, Int32, [Int32], [Int32], Float)
                                            -> (times: [Int32], auxiliary: [Int32])?)? = nil) throws -> SavedCalculationContinuation? {
@@ -71,10 +73,10 @@ extension ScriptMachine {
         guard (1...maximumReplaySteps).contains(limit) else { throw ResourceError.rejected("saved_replay_step_limit") }
         guard let probe = try makeSavedExecutionMachine(
             program: program, index: index, storage: storage, repository: repository,
-            wait: savedWait, clickInitial: savedClickInitial, stopLabel: savedStopLabel,
-            maximumSteps: limit, retainFullTrace: !compact,
+            wait: savedWait, stopLabel: savedStopLabel, maximumSteps: limit, retainFullTrace: !compact,
             imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
             imageExtendedValues: imageExtendedValues, imageMotionNames: imageMotionNames,
+            imageMemoLines: imageMemoLines,
             imageLayerFlags: imageLayerFlags, imageLayerClockAdvance: imageLayerClockAdvance
         ) else { return nil }
 

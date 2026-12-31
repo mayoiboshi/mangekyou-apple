@@ -18,6 +18,14 @@ extension ScriptMachine {
                 storage.frames.count, callDepthProbeMinimum ?? storage.frames.count)
     }
 
+    func labelReadFrame(in probe: LabelHistoryProbe) -> LabelHistoryProbe.Frame? {
+        if let direct = probe.frames.first(where: {
+            $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
+                $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
+        }) { return direct }
+        return storage.isTitle02 ? secondLabelReadFrame(in: probe) : nil
+    }
+
     package var labelHistoryProbe: LabelHistoryProbe {
         var contexts: [(Int, ScriptProgram, Int)] = [(storage.frames.count - 1, program, pc)]
         if storage.frames.count > 1 {
@@ -48,13 +56,24 @@ extension ScriptMachine {
             var withMarker: Bool?, withoutMarker: Bool?
             var candidateStatus: Int32?
             var storedLine: Int32?
+            var storedLineWithoutMarker: Int32?
+            var keyWithMarkerSHA256: String?
+            var keyWithoutMarkerSHA256: String?
             let relative = anchor.flatMap { script.candidateLabelRelativeLine(anchor: $0, position: position) }
             if readerEligible, let label, let path {
                 let base = asciiLower(path.replacingOccurrences(of: "/", with: "\\"))
-                let value = storage.lineLogValues[Data(asciiLower(base + "@@" + label).utf8)]
+                let markedKey = Data(asciiLower(base + "@@" + label).utf8)
+                let plainKey = Data(asciiLower(base + label).utf8)
+                let value = storage.lineLogValues[markedKey]
+                let plainValue = storage.lineLogValues[plainKey]
                 storedLine = value
+                storedLineWithoutMarker = plainValue
                 withMarker = value != nil
-                withoutMarker = storage.lineLogValues[Data(asciiLower(base + label).utf8)] != nil
+                withoutMarker = plainValue != nil
+                if researchLabelLogLineageEnabled {
+                    keyWithMarkerSHA256 = markedKey.sha256Hex
+                    keyWithoutMarkerSHA256 = plainKey.sha256Hex
+                }
                 if let relative, relative >= 0, let line = Int32(exactly: relative) {
                     candidateStatus = (value ?? -1) > line ? 1 : 0
                 }
@@ -65,45 +84,11 @@ extension ScriptMachine {
                 readerEligibleLabel: readerEligible, uniqueLabel: unique,
                 logicalPathAvailable: path != nil, keyMatchWithMarker: withMarker,
                 keyMatchWithoutMarker: withoutMarker, candidateReadStatus: candidateStatus,
-                candidateStoredLine: storedLine, relativeLine: relative)
+                candidateStoredLine: storedLine, candidateStoredLineWithoutMarker: storedLineWithoutMarker,
+                keyWithMarkerSHA256: keyWithMarkerSHA256, keyWithoutMarkerSHA256: keyWithoutMarkerSHA256,
+                relativeLine: relative)
         }
         return LabelHistoryProbe(frames: frames)
-    }
-
-    func thirdTitleCallerLabelStatus(_ probe: LabelHistoryProbe) -> (value: Int32, action: String)? {
-        // 0x550968 excludes internal @@! labels. At 0x550a71–0x550b18,
-        // TImoReader checks caller labels belonging to the current reader file.
-        // Here the lexical caller anchor is in the reader's root, before the
-        // caller's position in the expanded stream. Counting the exact lines
-        // contributed by includes is unnecessary when the key is absent:
-        // the native -1 lookup cannot be greater than that nonnegative offset.
-        guard probe.frames.count == storage.frames.count, let current = probe.frames.first,
-              !current.eligibleLabel, probe.frames.allSatisfy({ $0.programSource == current.programSource }),
-              let caller = probe.frames.dropFirst().first(where: \.eligibleLabel),
-              let label = caller.nearestLabel, label.sourceFile == current.programSource.sourceFile,
-              label.sourceSHA256 == current.programSource.sourceSHA256,
-              caller.uniqueLabel, caller.logicalPathAvailable else { return nil }
-        guard caller.keyMatchWithoutMarker == false else { return nil }
-        if caller.keyMatchWithMarker == false { return (0, "label_read_status_legacy_caller_missing_key") }
-        // The blank-line callback runs after the reader selects its caller's
-        // line. Compare the saved value in that reader's expanded coordinates.
-        guard let stored = caller.candidateStoredLine, storage.frames.indices.contains(caller.depth + 1),
-              let line = caller.relativeLine, line >= 0 else { return nil }
-        let child = storage.frames[caller.depth + 1]
-        guard child.completedLineReturnCandidate, let script = child.returnProgram,
-              let next = child.returnIndex, next > 0, script.document.records.indices.contains(next - 1),
-              script.document.records[next - 1].kind == .empty,
-              script.document.records[next - 1].lineCount == 1 else { return nil }
-        let simple = script.labelHistorySimpleSpans[next - 1]
-        if simple {
-            guard caller.position.sourceSHA256 == label.sourceSHA256,
-                  caller.position.sourceFile.utf8.elementsEqual(label.sourceFile.utf8),
-                  line == caller.position.lineNumber - label.lineNumber else { return nil }
-        } else {
-            guard allowLabelHistoryCandidate, script.includesExpanded else { return nil }
-        }
-        return (Int(stored) > line ? 1 : 0, simple ? "label_read_status_legacy_blank_line" :
-                "label_read_status_legacy_expanded_blank_line")
     }
 
     package var labelHistoryStorageShape: [String: Int] {
@@ -117,11 +102,12 @@ extension ScriptMachine {
 
     public var summary: ScriptMachineSummary {
         let records = program.document.records
-        return ScriptMachineSummary(status: phase == .stopped ? .unsupported : .inferred,phase: phase,
+        var result = ScriptMachineSummary(status: phase == .stopped ? .unsupported : .inferred,phase: phase,
             steps: executedSteps,currentLocation: pc < records.count ? records[pc].location : nil,
             stopReason: stopReason,saveWriteIssue: lastSaveWriteIssue,
-            legacyV5LivePrefixCandidateObservation: legacyV5LivePrefixCandidateObservation,
             unboundScalarNameSHA256: unboundScalarNameSHA256,
+            unboundScalarLookupKind: unboundScalarLookupKind,
+            unboundScalarLookupIndex: unboundScalarLookupIndex,
             displayConfigurationHostStatus: storage.configDisplayNeedsHostUpdate ? .unsupported :
                 (storage.configDisplayHostApplied ? .verified : .notTested),
             displayRefreshRequested: storage.configDisplayRefreshRequested,
@@ -129,10 +115,7 @@ extension ScriptMachine {
             variableCounts: ["system":storage.system.count,"global":storage.global.count,
                 "all_local_frames":storage.frames.reduce(0) { $0+$1.locals.count }],
             moduleSnapshotCount: repository?.loadedModuleCount ?? 0,moduleSnapshotBytes: repository?.snapshotBytes ?? 0,
-            sourceSnapshotCount: repository?.sourceSnapshotCount ?? 0,
-            nativeCommandProfile: nativeCommandProfile == .title03 ? "title03_exe_sha256_match" : "shared_series_default",
-            nativeCommandCandidateCounts: nativeCommandCandidateCounts,
-            tableObjectCount: storage.tables.count,
+            sourceSnapshotCount: repository?.sourceSnapshotCount ?? 0,tableObjectCount: storage.tables.count,
             tableEntryCount: storage.tables.values.reduce(0) { $0+$1.count },
             tableSnapshots: storage.tables.keys.sorted().compactMap { storage.tables[$0]?.summary },
             listObjectCount: storage.lists.count,listLineCount: storage.lists.values.reduce(0) { $0+($1.summary?.lineCount ?? 0) },
@@ -144,26 +127,14 @@ extension ScriptMachine {
             sourceCoverage: coverageSourceFile.map { name in
                 ScriptSourceCoverage(sourceFile: name,
                     entries: sourceCoverage.values.sorted { $0.firstStep < $1.firstStep },
-                    truncated: sourceCoverageTruncated,
-                    commandHitProbes: sourceCoverageCommandHitProbes,
-                    commandHitProbesTruncated: sourceCoverageCommandHitProbesTruncated,
-                    executedMutationTokenCounts: sourceCoverageExecutedMutationTokenCounts,
-                    executedMutationTokenCountsBySource: sourceCoverageExecutedMutationTokenCountsBySource,
-                    executedMutationTokenCountsBySourceTruncated: sourceCoverageExecutedMutationTokenCountsBySourceTruncated,
-                    mutationActionScopeCounts: sourceCoverageMutationActionScopeCounts.map { key, count in
-                        ScriptSourceCoverageMutationCount(sourceFile: key.sourceFile, sourceSHA256: key.sourceSHA256,
-                            command: key.command,
-                            action: key.action, scopeKinds: key.scopeKinds, executions: count)
-                    }.sorted { left, right in
-                        if left.sourceFile != right.sourceFile { return left.sourceFile < right.sourceFile }
-                        if left.command != right.command { return left.command < right.command }
-                        if left.action != right.action { return left.action < right.action }
-                        return left.scopeKinds.joined(separator: "+") < right.scopeKinds.joined(separator: "+")
-                    },
-                    mutationActionScopeCountsTruncated: sourceCoverageMutationActionScopeCountsTruncated,
-                    focusedCommandAttempts: sourceCoverageFocusedCommandSummaries(),
-                    primarySnapshotAtSaveStart: sourceCoveragePrimarySnapshotAtSaveStart)
+                    truncated: sourceCoverageTruncated)
             })
+        if researchLabelLogLineageEnabled {
+            result.researchLabelLogLineageDiagnostics = ResearchLineLogLineageDiagnostics(
+                eventLimit: Self.researchLineLogLineageEventLimit,
+                events: researchLabelLogLineageEvents, eventsOmitted: researchLabelLogLineageEventsOmitted)
+        }
+        return result
     }
 
     package var displayConfigurationHostRequest: DisplayConfigurationHostRequest? {
@@ -190,6 +161,10 @@ extension ScriptMachine {
             guard refreshed else { throw ResourceError.rejected("display_configuration_refresh_unconfirmed") }
             storage.configDisplayRefreshRequested = false
         }
+        updateDisplayHostStatus()
+    }
+
+    mutating func updateDisplayHostStatus() {
         let pendingKeys = storage.configDisplayOverrides.keys.contains {
             !storage.configDisplayHostAppliedKeys.contains($0)
         }

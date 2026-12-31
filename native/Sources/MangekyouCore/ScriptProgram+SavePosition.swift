@@ -2,13 +2,18 @@ import Foundation
 
 extension ScriptProgram {
     public func sourcePosition(for cursor: SaveReaderCursor, anchor: ScriptLocation) throws -> ScriptLocation {
+        try sourcePosition(for: cursor, anchor: anchor, slotHeaderVersion: 10)
+    }
+
+    package func sourcePosition(for cursor: SaveReaderCursor, anchor: ScriptLocation,
+                                slotHeaderVersion: Int32) throws -> ScriptLocation {
         guard document.records.contains(where: { $0.kind == .label && $0.location == anchor }) else {
             throw ResourceError.rejected("save_reader_anchor_not_label")
         }
         guard let source = sources[Data(anchor.sourceFile.utf8)] else {
             throw ResourceError.rejected("save_reader_source_unavailable")
         }
-        return try cursor.resolveSourcePosition(anchor: anchor, source: source)
+        return try cursor.resolveSourcePosition(anchor: anchor, source: source, slotHeaderVersion: slotHeaderVersion)
     }
 
     public func commandAtSavePosition(_ position: ScriptLocation) throws -> ScriptLocation {
@@ -84,7 +89,7 @@ extension ScriptProgram {
         try savedWaitSuccessor(position, command: "wait")
     }
 
-    func savedWaitSuccessor(_ position: ScriptLocation, command: String) throws -> Int {
+    private func savedWaitSuccessor(_ position: ScriptLocation, command: String) throws -> Int {
         let records = document.records
         let waits = records.indices.filter {
             let record = records[$0]
@@ -99,6 +104,18 @@ extension ScriptProgram {
                   ![.layout, .comment].contains(records[$0].kind)
               }), records[next].location.sourceFile.utf8.elementsEqual(position.sourceFile.utf8) else {
             throw ResourceError.rejected(command == "clk" ? "save_click_wait_successor_unresolved" : "save_timed_wait_successor_unresolved")
+        }
+        // A stop at the end of the true arm still owns the layout before
+        // the else marker. Keep the precise post-stop program counter so
+        // restoration can verify the active condition in its original arm.
+        let continuation = waits[0] + 1
+        if command == "stop", continuation < next, records[continuation].kind == .layout,
+           let start = startsByMarker[next], blocks[start]?.conditionalElse == next,
+           ancestors[continuation].last == start, ancestors[continuation] == ancestors[waits[0]],
+           records[continuation].location.sourceSHA256 == position.sourceSHA256,
+           records[continuation].location.sourceFile == position.sourceFile,
+           records[continuation].location.byteOffset == position.byteOffset {
+            return continuation
         }
         return next
     }

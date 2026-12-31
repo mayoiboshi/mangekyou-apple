@@ -14,11 +14,11 @@ extension ScriptMachine {
         case "init":
             step.action = try record.resetBindings(to: &step.storage)
         case "var", "gvar", "svar":
-            step.action = try record.declareBindings(command, to: &step.storage, nativeCommandProfile: nativeCommandProfile)
+            step.action = try record.declareBindings(command, to: &step.storage)
         case "scp":
             try selectScope(&step)
         case "col":
-            step.action = try record.setColor(to: &step.storage, nativeCommandProfile: nativeCommandProfile)
+            step.action = try record.setColor(to: &step.storage)
         case "pri":
             step.action = try record.setPriority(to: &step.storage)
         case "?pri":
@@ -45,17 +45,21 @@ extension ScriptMachine {
             step.action = try record.configureLineBreaking(command, to: &step.storage)
         case "ap", "as":
             step.action = try record.configureMessageAppearance(command, to: &step.storage)
+        case "cc" where entryScope == [ScriptStorage.imagePoolHandle]:
+            try clearImagePool(&step)
         case "cc":
             try clearLog(&step)
         case "?mc":
             step.action = try record.queryMessageOutput(to: &step.storage)
         case "mc":
             step.action = try record.flushMessageOutput(to: &step.storage)
-        case "o" where entryScope != [ScriptStorage.dialogueLogHandle]:
-            step.action = try record.outputMessage(to: &step.storage)
+        case "o" where entryScope == [ScriptStorage.dialogueLogHandle]:
+            try initializeObject(&step, command: command)
+        case "o", "n":
+            step.action = try record.outputMessage(command, to: &step.storage, chinese: step.repository?.catalog.firstChinese)
         case "?in", "?out", "dc", "bg", "in", "out", "ps":
             step.action = try record.configureDrawing(command, to: &step.storage)
-        case "fdi", "fdm", "fdp":
+        case "fdi", "fdo", "fdm", "fdp":
             try configureFade(&step, command: command)
         case "c":
             try captureEffect(&step)
@@ -81,7 +85,7 @@ extension ScriptMachine {
             try storeScopedValue(&step, command: command)
         case "?k2":
             try queryLabelRead(&step)
-        case "?md":
+        case "?md" where step.storage.isTitle02:
             try queryMovieDecoder(&step)
         case "?mcw", "?ap":
             try queryAutoPlay(&step, command: command)
@@ -137,8 +141,8 @@ extension ScriptMachine {
             try resumeCallback(&step)
         case "?wh":
             try queryDimensions(&step)
-        case "mp", "?mp":
-            try readPointer(&step)
+        case "?mp", "mp":
+            try queryPointer(&step)
         case "?swp":
             try queryWindowPosition(&step)
         case "mm", "tf", "bm", "alg", "alg2":
@@ -147,12 +151,8 @@ extension ScriptMachine {
             step.action = try record.queryPlacementOrPlayback(to: &step.storage)
         case "d":
             try removeObject(&step)
-        case "l2",
-             "l" where step.storage.configuration?.summary?.source.sourceSHA256 ==
-                ScriptTable.thirdTitleConfigurationSHA256 &&
-                entryScope.count == 1 &&
-                entryScope.first.map({ step.storage.bars[$0] != nil }) == true:
-            try loadBarResources(&step, command: command)
+        case "l2":
+            try loadBarResources(&step)
         case "e":
             try updateEnabledOrExit(&step)
         case "skp":
@@ -167,22 +167,20 @@ extension ScriptMachine {
             step.action = try record.updateMIFlag(command, to: &step.storage)
         case "mv", "vt":
             step.action = try record.configureBar(command, to: &step.storage)
-        case "pm":
-            try configurePlaybackMode(&step)
         case "vtn", "v", "vi", "pan":
-            step.action = try record.setVolumeOrValue(command, to: &step.storage, nativeCommandProfile: nativeCommandProfile, listNameLocale: listNameLocale)
+            step.action = try record.setVolumeOrValue(command, to: &step.storage, listNameLocale: listNameLocale)
         case "ss":
             step.action = try record.setMovieSize(to: &step.storage)
-        case "wim":
-            try setImageSpeed(&step)
         case "sp", "pp":
-            step.action = try record.applyPlaybackParameters(command, to: &step.storage, nativeCommandProfile: nativeCommandProfile)
+            step.action = try record.applyPlaybackParameters(command, to: &step.storage)
         case "?t":
             step.action = try record.queryTimerInterval(to: &step.storage)
         case "?tt":
             step.action = try record.queryDuration(to: &step.storage)
         case "p4":
             try placeExtended(&step)
+        case "?p4" where step.storage.isTitle02:
+            try queryExtendedPlacement(&step)
         case "p2":
             try placeScaled(&step)
         case "p", "m":
@@ -199,8 +197,7 @@ extension ScriptMachine {
             step.action = try record.queryCollection(command, to: &step.storage)
         case "ad":
             try appendList(&step)
-        case "i", "a",
-             "o" where entryScope == [ScriptStorage.dialogueLogHandle]:
+        case "i", "a":
             try initializeObject(&step, command: command)
         case "stid":
             step.action = try record.parseInteger(to: &step.storage)
@@ -221,17 +218,19 @@ extension ScriptMachine {
         case "zenc":
             step.action = try record.convertCharacters(to: &step.storage)
         case "rep", "div":
-            step.action = try record.replaceOrSplit(command, to: &step.storage)
+            step.action = try record.replaceOrSplit(command, to: &step.storage, saveWriteHeaderVersion: saveWriteHeaderVersion)
         case "efn", "efe", "cfe":
             step.action = try record.transformFileName(command, to: &step.storage)
         case "brep":
             step.action = try record.replaceTableKeys(to: &step.storage)
         case "?r":
             step.action = try record.replaceRegisteredKeys(to: &step.storage)
+        case "len":
+            step.action = try record.stringLength(to: &step.storage)
         case "trim":
             step.action = try record.trimString(to: &step.storage)
-        case "len", "copy", "cpy":
-            step.action = try record.stringLength(command, to: &step.storage)
+        case "copy", "cpy":
+            step.action = try record.copyString(to: &step.storage)
         case "pos":
             step.action = try record.findString(to: &step.storage)
         case "bpos":
@@ -265,7 +264,7 @@ extension ScriptMachine {
         case "vtv", "vtm":
             step.action = try record.setVoiceOption(command, to: &step.storage)
         case "tab":
-            step.action = try record.setDrawOrder(to: &step.storage, nativeCommandProfile: nativeCommandProfile)
+            step.action = try record.setDrawOrder(to: &step.storage)
         case "ui":
             step.action = try record.writeUserInteger(to: &step.storage)
         case "?ui":
@@ -278,6 +277,8 @@ extension ScriptMachine {
             try queryMemberName(&step)
         case "midx":
             try selectMember(&step)
+        case "mem":
+            try loadImageMemo(&step)
         case "exv":
             try writeExtendedValue(&step)
         case "exr":
@@ -290,6 +291,17 @@ extension ScriptMachine {
             try requestText(&step)
         case "?vtn":
             try queryVolumeType(&step)
+        case "?mv":
+            let scope = try step.storage.requireTableScope()
+            guard isLinkedLogTask, usesFirstTitleWindow, record.location.sourceSHA256 == Self.firstLogScript,
+                  record.location.lineNumber == 78, scope.count == 1,
+                  let id = scope.first, let bar = step.storage.bars[id] else {
+                throw ResourceError.rejected("bar_maximum_query_outside_profile")
+            }
+            try record.arity(0)
+            step.storage.clearResultBindings()
+            try step.storage.resultInteger(bar.maximum)
+            step.action = "first_log_bar_maximum"
         case "?vi":
             try queryBarValue(&step)
         case "l", "?v":
@@ -298,6 +310,8 @@ extension ScriptMachine {
             step.action = try record.formatString(to: &step.storage)
         case "vexs":
             try queryVariable(&step)
+        case "sat":
+            try calculateMedian(&step)
         case "cal", "if":
             try evaluateCondition(&step, command: command)
         case "case":

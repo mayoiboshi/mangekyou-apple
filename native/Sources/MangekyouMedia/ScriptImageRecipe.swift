@@ -13,11 +13,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     private final class DimensionsCache: @unchecked Sendable {
         final class Entry {
             let dimensions: (Int, Int, Int)
-            let uniformABMPCanvas: Bool
 
-            init(_ dimensions: (Int, Int, Int), uniformABMPCanvas: Bool = false) {
+            init(_ dimensions: (Int, Int, Int)) {
                 self.dimensions = dimensions
-                self.uniformABMPCanvas = uniformABMPCanvas
             }
         }
 
@@ -133,6 +131,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let blend: Int32?
         let sampling: UInt8?
         let type1_color_inputs: [UInt32]?
+        let type4_color_inputs: [UInt32]?
         let type11_color_inputs: [Int32]?
         public let texture_numbers: [Int32]?
         public let source_areas: [[Int32]]?
@@ -161,8 +160,6 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let nested_motion_input: NestedMotionInput?
         let nested_literal_draw_state: Bool?
         let nested_literal_draw_state_at_key: Bool?
-        var sampledRootDrawOrder: Double?
-        var sampledTitleMeshScale: SIMD3<Double>?
         var sampledNestedDrawStateIsLiteral = false
         struct NestedColorCurve: Decodable, Sendable {
             let mode: UInt8
@@ -181,6 +178,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         var sampledNestedMotionTick: Int32?
         var sampledTranslation: (x: Double, y: Double)?
         var sampledTranslationZ: Double?
+        package var sampledRotationZ: Double?
+        var auditedClickRotation = false
+        var rotationUnsupported = false
         var sampledMaskScale: SIMD2<Double>?
         var translationUnsupported = false
         var sampledOpacity: UInt8?
@@ -188,7 +188,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         public internal(set) var sampledFirstSourceArea: [Float]?
 
         enum CodingKeys: String, CodingKey {
-            case time, type, offset, texture_numbers, source_areas, transform_fields, blend, sampling, type1_color_inputs, type11_color_inputs, dual_texture_raw_inputs
+            case time, type, offset, texture_numbers, source_areas, transform_fields, blend, sampling, type1_color_inputs, type4_color_inputs, type11_color_inputs, dual_texture_raw_inputs
             case literal_opacity_input, opacity_mode_input, source_area_mode_input, source_area_interpolation_flag
             case source_area_strength_input
             case anchor_ratio_inputs, position_mode_input, position_strength_input
@@ -453,8 +453,15 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func choiceButtonPayload(_ data: Data, hovered: Bool) throws -> Data {
+        try choiceButtonPayload(data, textureSlot: hovered ? 1 : 0)
+    }
+
+    public func choiceButtonPayload(_ data: Data, textureSlot: Int32) throws -> Data {
+        guard textureSlot == 0 || textureSlot == 1 else {
+            throw ResourceError.rejected("choice_button_texture_slot_unmapped")
+        }
         let members = entriesByContainer[ImageMemberRecipe.digest(data)] ?? []
-        let name = hovered ? "選択肢_on.png" : "選択肢_off.png"
+        let name = textureSlot == 1 ? "選択肢_on.png" : "選択肢_off.png"
         let matches = members.filter { $0.name == name && $0.format == "PNG" }
         guard matches.count == 1, let member = matches.first else {
             throw ResourceError.rejected("choice_button_raster_recipe_missing")
@@ -505,17 +512,12 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let digest = ImageMemberRecipe.digest(data)
         let key = digest as NSString
         if let entry = dimensionsCache.entries.object(forKey: key) { return entry.dimensions }
-        let entry = try decodeDimensions(data, digest: digest)
-        dimensionsCache.entries.setObject(entry, forKey: key, cost: 128)
-        return entry.dimensions
+        let dimensions = try decodeDimensions(data, digest: digest)
+        dimensionsCache.entries.setObject(DimensionsCache.Entry(dimensions), forKey: key, cost: 128)
+        return dimensions
     }
 
-    package func hasVerifiedUniformABMPCanvas(_ container: ScriptLocation) -> Bool {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return false }
-        return dimensionsCache.entries.object(forKey: container.sourceSHA256 as NSString)?.uniformABMPCanvas == true
-    }
-
-    private func decodeDimensions(_ data: Data, digest: String) throws -> DimensionsCache.Entry {
+    private func decodeDimensions(_ data: Data, digest: String) throws -> (Int, Int, Int) {
         if data.starts(with: Data("abmp12".utf8)) {
             let members = entriesByContainer[digest] ?? []
             guard (1...128).contains(members.count) else {
@@ -528,10 +530,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                       let names = member.motion_name_candidates, !names.isEmpty else {
                     throw ResourceError.rejected("abmp_motion_recipe_required")
                 }
-                return .init((0, 0, 0))
+                return (0,0,0)
             }
             var width = 0, height = 0, pixels = 0
-            var minimumWidth = Int.max, minimumHeight = Int.max
             for member in members {
                 let payload = try member.payload(data)
                 let dimensions: (Int, Int)
@@ -571,26 +572,20 @@ public struct ScriptImageRecipe: Decodable, Sendable {
                 }
                 width = max(width, dimensions.0)
                 height = max(height, dimensions.1)
-                minimumWidth = min(minimumWidth, dimensions.0)
-                minimumHeight = min(minimumHeight, dimensions.1)
                 pixels += dimensions.0 * dimensions.1
                 guard pixels <= 64*1024*1024 else { throw ResourceError.rejected("abmp_image_pixel_budget") }
             }
-            let canvases = members.compactMap(\.motion_canvas_inputs)
-            let uniformABMPCanvas = minimumWidth == width && minimumHeight == height &&
-                !canvases.isEmpty && canvases.allSatisfy { $0.width == width && $0.height == height } &&
-                members.allSatisfy { $0.format == "PNG" } && texturesByContainer[digest]?[0] != nil
-            return .init((width, height, members.count), uniformABMPCanvas: uniformABMPCanvas)
+            return (width,height,members.count)
         }
         if data.starts(with: Data("OggS".utf8)) {
             let (width, height) = try ScriptMovieHeader.theoraDimensions(data)
             guard (1...8192).contains(width), (1...8192).contains(height) else {
                 throw ResourceError.rejected("theora_image_dimensions")
             }
-            return .init((width, height, 1))
+            return (width, height, 1)
         }
         let decoded = try ResourceImage.decode(data)
-        return .init((decoded.image.width, decoded.image.height, 1))
+        return (decoded.image.width, decoded.image.height, 1)
     }
 
     public func memberLocation(_ container: ScriptLocation, named name: String) throws -> ScriptLocation? {
@@ -638,6 +633,11 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         entriesByContainer[container.sourceSHA256]?.first { $0.motion_name_candidates != nil }?.motion_name_candidates
     }
 
+    public func memoLines(_ container: ScriptLocation) -> [String]? {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        return entriesByContainer[container.sourceSHA256]?.first { $0.memo_lines != nil }?.memo_lines
+    }
+
     public func motionLayerFlags(_ container: ScriptLocation, selectedMember: Int32) -> [UInt8]? {
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
               let values = entriesByContainer[container.sourceSHA256]?.first(where: {
@@ -648,7 +648,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     /// Restricted storage-clock candidate for the native per-layer time routine.
-    /// Only literal mode 0 and mode 1 with zero variable lookups are admitted.
+    /// Supports mode 0, literal mode 1, and a held mode 8 sound cue.
     public func advanceSavedLayerClockCandidate(_ container: ScriptLocation, selectedMember: Int32,
                                                  layerTimes: [Int32], auxiliary: [Int32], delta: Float)
         -> (times: [Int32], auxiliary: [Int32])? {
@@ -684,29 +684,41 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             let active = layer.lastIndex(where: { Float($0.time) <= next }) ?? 0
             guard layer.indices.contains(active) else { return nil }
             let activeControl = layer[active].time_control_inputs ?? []
-            if activeControl == [0, 0, 0, 0] {
-                let crossed = layer.enumerated().filter { $0.offset > active && Float($0.element.time) <= next }
-                guard crossed.allSatisfy({ $0.element.time_control_inputs == [0, 0, 0, 0] }) else { return nil }
+            // Fifth-title 0x59ee58 calls the sound routine for mode 8 only
+            // when the selected action or key changes. A held cue does not
+            // alter either stored clock. This clock API does not dispatch cues.
+            let heldSoundCue = activeControl.first == 8 &&
+                active == (layer.lastIndex(where: { Float($0.time) <= current }) ?? 0)
+            // 0x59efed reads only the control byte at +0xd0. For mode zero
+            // it stores the selected key and goes directly to the next layer.
+            // Unused parameters (e.g. K07's +0xd4 = 1) do not cause a jump.
+            if activeControl.first == 0 || heldSoundCue {
                 times[index] = min(next, endTime)
                 continue
             }
             // The native control-1 branch uses a literal target index when the
-            // remaining control operands are zero, then carries excess time once.
+            // remaining control operands are zero; Title 01 0x004e64a3 holds
+            // targetTime without carrying excess time when targetIndex == active.
             guard activeControl.count == 4, activeControl[0] == 1,
                   activeControl[2] == 0, activeControl[3] == 0,
                   layer.indices.contains(Int(activeControl[1])) else { return nil }
-            let target = layer[Int(activeControl[1])]
+            let targetIndex = Int(activeControl[1])
+            let target = layer[targetIndex]
             let controlTime = Float(layer[active].time)
             let targetTime = Float(target.time)
+            if targetIndex == active {
+                times[index] = targetTime
+                continue
+            }
             guard targetTime < controlTime,
                   layer[..<active].filter({ Float($0.time) > targetTime }).allSatisfy({
-                      $0.time_control_inputs == [0, 0, 0, 0]
+                      $0.time_control_inputs?.first == 0
                   }) else { return nil }
             let destination = Double(targetTime) + (Double(next) - Double(controlTime))
             guard destination >= 0, destination < Double(controlTime),
                   destination <= Double(exactLimit),
                   layer.filter({ Float($0.time) > targetTime && Double($0.time) <= destination })
-                      .allSatisfy({ $0.time_control_inputs == [0, 0, 0, 0] }) else { return nil }
+                      .allSatisfy({ $0.time_control_inputs?.first == 0 }) else { return nil }
             times[index] = Float(destination)
         }
         return (times.map { Int32(bitPattern: $0.bitPattern) },

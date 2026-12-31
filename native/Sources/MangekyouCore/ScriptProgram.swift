@@ -167,60 +167,47 @@ public struct ScriptProgram: Sendable {
         return matches[0]
     }
 
-    // The reader replaces each include directive with the lines of its child.
-    // Accept sibling includes in a single label span when their source records
-    // are ordered and no included label or nested directive changes the anchor.
+    // A single, label-free include may be expanded into the reader's lines.
+    // This is a research candidate, not a verified reader position.
     func candidateLabelRelativeLine(anchor: Int, position: Int) -> Int? {
         let records = document.records
         guard records.indices.contains(anchor), records.indices.contains(position), anchor <= position else { return nil }
-        let base = records[anchor].location
-        let location = records[position].location
+        // The precomputed span proves this segment has no includes or
+        // foreign-source records, so the full scan below cannot change it.
         if labelProgressAnchors[position] == anchor && labelHistorySimpleSpans[position] {
-            let relative = location.lineNumber - base.lineNumber
+            let relative = records[position].location.lineNumber - records[anchor].location.lineNumber
             return relative >= 0 ? relative : nil
         }
-        guard includesExpanded, labelProgressAnchors[position] == anchor else { return nil }
-
-        func sameSource(_ lhs: ScriptLocation, _ rhs: ScriptLocation) -> Bool {
-            lhs.sourceSHA256 == rhs.sourceSHA256 && lhs.sourceFile.utf8.elementsEqual(rhs.sourceFile.utf8)
+        let span = records[anchor...position]
+        let base = records[anchor].location, location = records[position].location
+        let includes = span.filter { $0.kind == .include }
+        let foreign = span.filter {
+            $0.location.sourceFile != base.sourceFile || $0.location.sourceSHA256 != base.sourceSHA256
         }
-        var includeLine: Int?
-        var lastChildLine: ScriptLocation?
-        var replacementDelta = 0
-        for record in records[anchor...position] where record.kind != .layout && record.kind != .bom {
-            let line = record.location
-            if sameSource(line, base) {
-                guard line.lineNumber >= base.lineNumber else { return nil }
-                if let opening = includeLine {
-                    guard line.lineNumber > opening else { return nil }
-                    replacementDelta += (lastChildLine?.lineNumber ?? 0) - 1
-                    includeLine = nil
-                    lastChildLine = nil
-                }
-                if record.kind == .include { includeLine = line.lineNumber }
-            } else {
-                guard includeLine != nil, record.kind != .include, record.kind != .label else { return nil }
-                if let previous = lastChildLine {
-                    guard sameSource(line, previous),
-                          (previous.lineNumber...previous.lineNumber + 1).contains(line.lineNumber) else { return nil }
-                } else {
-                    guard line.lineNumber == 1 else { return nil }
-                }
-                lastChildLine = line
-            }
+        let sameSource = location.sourceFile == base.sourceFile && location.sourceSHA256 == base.sourceSHA256
+        let physical = location.lineNumber - base.lineNumber
+        if sameSource, physical < 0 { return nil }
+        if includes.isEmpty && foreign.isEmpty { return physical }
+        guard includes.count == 1, includes[0].location.sourceFile == base.sourceFile,
+              includes[0].location.sourceSHA256 == base.sourceSHA256,
+              !foreign.contains(where: { $0.kind == .include || $0.kind == .label }) else { return nil }
+        let sources = Set(foreign.map { $0.location.sourceFile + "\u{0}" + $0.location.sourceSHA256 })
+        guard sources.count <= 1 else { return nil }
+        if !sameSource {
+            guard sources.count == 1, location.lineNumber > 0,
+                  includes[0].location.lineNumber > base.lineNumber else { return nil }
+            return includes[0].location.lineNumber - base.lineNumber - 1 + location.lineNumber
         }
-        let relative: Int
-        if sameSource(location, base) {
-            if let opening = includeLine {
-                guard location.lineNumber > opening else { return nil }
-                replacementDelta += (lastChildLine?.lineNumber ?? 0) - 1
-            }
-            relative = location.lineNumber - base.lineNumber + replacementDelta
-        } else {
-            guard let opening = includeLine, let lastChildLine, sameSource(location, lastChildLine),
-                  location.lineNumber == lastChildLine.lineNumber else { return nil }
-            relative = opening - base.lineNumber + replacementDelta + location.lineNumber - 1
+        var lines = 0, lastLine: Int?
+        for record in foreign where record.kind != .bom && record.kind != .layout {
+            let line = record.location.lineNumber
+            guard line > 0, lastLine == nil || line >= lastLine! else { return nil }
+            if let lastLine, line <= lastLine { continue }
+            let count = record.kind == .empty ? record.lineCount : 1
+            guard count > 0, line <= 100_000 - count + 1 else { return nil }
+            lines += count
+            lastLine = line + count - 1
         }
-        return relative >= 0 ? relative : nil
+        return physical - 1 + lines
     }
 }

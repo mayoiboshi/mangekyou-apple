@@ -96,11 +96,17 @@ extension ScriptMachine {
     static func stageSavedFrameControls(program: ScriptProgram, index: Int, anchor: ScriptLocation,
                                         blocks: [SaveReaderCursor.ControlBlock], state: Data,
                                         repository: inout ScriptRepository?, storage: inout ScriptStorage,
-                                        frameIndex: Int) throws {
+                                        frameIndex: Int, slotHeaderVersion: Int32 = 10) throws {
         guard program.ancestors.indices.contains(index) else {
             throw ResourceError.rejected("saved_active_control_stack_shape")
         }
-        if blocks.isEmpty {
+        // Fifth-game slots can carry an empty root frame descriptor even
+        // when the pinned source position has no active control blocks.
+        let hasEmptyRoot = slotHeaderVersion == 11 && frameIndex == 0 &&
+            blocks.count == 1 && blocks[0].rawState == 1 &&
+            blocks[0].rawValueAt38 == 0 && blocks[0].rawValueAt3C == 0 &&
+            blocks[0].stringReferences.allSatisfy { $0.length == 0 }
+        if blocks.isEmpty || hasEmptyRoot {
             guard program.ancestors[index].isEmpty else {
                 throw ResourceError.rejected("saved_active_control_stack_shape")
             }
@@ -112,7 +118,7 @@ extension ScriptMachine {
         var positions: [Int: ScriptLocation] = [:]
         for block in blocks {
             let (position, _, _, resolvedAnchor, _, _) = try SaveReaderCursor.routineReturnPosition(
-                block, in: state, repository: &pinned)
+                block, in: state, repository: &pinned, slotHeaderVersion: slotHeaderVersion)
             guard resolvedAnchor == anchor else {
                 throw ResourceError.rejected("saved_active_control_anchor_not_matched")
             }
@@ -161,16 +167,14 @@ extension ScriptMachine {
            returnIndex > 0, records[returnIndex - 1].kind == .empty,
            caller.ancestors[returnIndex] == storage.frames.last?.controls,
            caller.ancestors[returnIndex - 1] == storage.frames.last?.controls,
-           let prefix = storage.noWordLineText, prefix.hasPrefix("\\subp,@@") {
-            let fields = prefix.split(separator: ",", omittingEmptySubsequences: false)
+           let prefix = storage.noWordLineText, let label = SaveReaderCursor.blankLinePrefixLabel(prefix) {
             let blankIndex = returnIndex - 1
             let internalLabel = caller.labelProgressAnchors[blankIndex].flatMap {
                 records[$0].identifier
             }?.hasPrefix("!") == true
-            guard fields.count == 2, !internalLabel else {
+            guard !internalLabel else {
                 throw ResourceError.rejected("saved_blank_call_prefix_not_matched")
             }
-            let label = String(fields[1])
             let labelKey = Data(asciiLower(label).utf8)
             guard !storage.frames.contains(where: {
                 $0.entryLabel.map { Data(asciiLower($0).utf8) == labelKey } ?? false
@@ -315,7 +319,7 @@ extension ScriptMachine {
             }
         } else {
             for (slot, raw) in arguments.enumerated() where !raw.isEmpty {
-                let expression = try ScriptExpression.parse(raw)
+                let expression = try ScriptExpression.parseCallArgument(raw)
                 switch expression {
                 case .literal, .string, .unary("-", .literal), .unary("+", .literal):
                     break
@@ -342,7 +346,7 @@ extension ScriptMachine {
         }
         let callerStorage = storage
         for (slot, raw) in objectArgumentExpressions.enumerated() where !raw.isEmpty {
-            let expression = try ScriptExpression.parse(raw)
+            let expression = try ScriptExpression.parseCallArgument(raw)
             guard let value = try? expression.evaluate(read: { try callerStorage.read($0) },
                 write: { _, _ in throw ResourceError.rejected("saved_call_argument_not_literal") },
                 readIndexed: { try callerStorage.readIndexed($0, $1) }) else { continue }

@@ -21,7 +21,6 @@ extension ScriptMachine {
             step.storage.buttonActionSelectionUnknown.remove(handle)
             step.storage.buttonImages.removeValue(forKey: handle)
             step.storage.buttonResourceNames.removeValue(forKey: handle)
-            step.storage.buttonResourceNameSources.removeValue(forKey: handle)
             step.storage.buttonImageNames.removeValue(forKey: handle)
             step.action = "button_empty_path_release_candidate"
             return
@@ -33,11 +32,9 @@ extension ScriptMachine {
             // remains not_tested.
             step.storage.messages[handle]?.background = nil
             step.storage.messages[handle]?.backgroundName = nil
-            step.storage.messages[handle]?.backgroundResourceLoadLocation = nil
             step.storage.messages[handle]?.backgroundBoundImages.removeAll()
             step.storage.messages[handle]?.backgroundBoundImageNames.removeAll()
             step.storage.messages[handle]?.backgroundMemberCount = 0
-            step.storage.messages[handle]?.backgroundIsTheora = false
             step.storage.messages[handle]?.backgroundSelectedMember = nil
             step.storage.messages[handle]?.backgroundMotionStartTick = nil
             step.storage.messages[handle]?.backgroundHasExtendedContainerMetadata = false
@@ -54,12 +51,12 @@ extension ScriptMachine {
             // The nil filename branch at 0x5ad775 releases the image payload.
             image.resource = nil
             image.resourceName = nil
-            image.legacySerializedResourceName = nil
             image.isTheoraResource = false
             image.standaloneVideoDuration = nil
             image.resourceLoadLocation = nil
             image.boundImages.removeAll()
             image.boundImageNames.removeAll()
+            image.clearedBoundImages.removeAll()
             image.hasExtendedContainerMetadata = false
             image.extendedDefaultsPrepared = false
             image.extendedScalarValues.removeAll()
@@ -95,8 +92,8 @@ extension ScriptMachine {
             return
         }
         let logical = try activeRepository.catalog.resourcePath(path,currentSourceFile: record.location.sourceFile)
-        step.resourceRequestPath = logical
         let (reference, data) = try activeRepository.readResource(logical)
+        step.researchResourceLogicalPath = logical
         let resourceLocation = ScriptLocation(sourceFile: reference.sourceFile,sourceSHA256: reference.sourceSHA256,
             byteOffset: 0,byteLength: data.count,rangeSHA256: data.sha256Hex,lineNumber: 1)
         step.resourceLocation = resourceLocation
@@ -116,7 +113,6 @@ extension ScriptMachine {
         if step.storage.buttons.contains(handle) {
             step.storage.buttonResources[handle] = step.resourceLocation
             step.storage.buttonResourceNames[handle] = path
-            step.storage.buttonResourceNameSources[handle] = record.location.sourceFile
             step.storage.buttonResourceMemberCounts[handle] = memberCount
             if data.starts(with: Data("abmp12".utf8)) {
                 step.storage.buttonHasExtendedContainerMetadata.insert(handle)
@@ -135,42 +131,25 @@ extension ScriptMachine {
                 step.storage.buttonLayerAuxiliaryFlags[handle] = Array(repeating: 1, count: 256)
             }
             step.action = "button_resource_load_candidate"
-        } else if var message = step.storage.messages[handle] {
+        } else if step.storage.messages[handle] != nil {
             // This local candidate binds the resolved catalog resource.
-            // The fixed-EXE relationship between the message reload
-            // path and image-action initialization remains inferred.
-            message.background = step.resourceLocation
-            message.backgroundName = path
-            message.backgroundResourceLoadLocation = record.location
-            message.backgroundBoundImages.removeAll()
-            message.backgroundBoundImageNames.removeAll()
-            message.backgroundMemberCount = memberCount
-            message.backgroundIsTheora = data.starts(with: Data("OggS".utf8))
-            message.backgroundSelectedMember = nil
-            message.backgroundMotionStartTick = nil
-            message.backgroundHasExtendedContainerMetadata = data.starts(with: Data("abmp12".utf8))
-            message.backgroundLayerAuxiliaryFlags = Array(repeating: 1, count: 256)
-            message.backgroundSavedLayerTimeSnapshot = nil
-            message.backgroundMotionElapsedBeforeSpeedChange = 0
-            message.backgroundRestoredMotionThreshold = nil
-            message.backgroundRestoredMotionRemainder = 0
-            message.backgroundExtendedDefaultsPrepared = false
-            var inferredSingleActionDefault = false
-            if message.backgroundHasExtendedContainerMetadata, let resourceLocation = step.resourceLocation,
-               imageMotionNames?(resourceLocation)?.count == 1,
-               let rowFlags = imageLayerFlags?(resourceLocation, 0),
-               !rowFlags.isEmpty, rowFlags.count <= 256,
-               rowFlags.allSatisfy({ $0 <= 1 }) {
-                // Hypothesis: a message-owned V5 scene shares TImage's
-                // action-zero initialization for one-motion ABMP resources.
-                message.selectNativeBackgroundMotion(0, at: step.storage.visualTicks,
-                                                     rowFlags: rowFlags)
-                inferredSingleActionDefault = true
-            }
-            step.storage.messages[handle] = message
-            step.action = inferredSingleActionDefault
-                ? "message_background_single_action_zero_inferred"
-                : "message_background_load_candidate"
+            // The fixed-EXE relationship between its message image reload
+            // path and the inspected command dispatcher remains not_tested.
+            step.storage.messages[handle]?.background = step.resourceLocation
+            step.storage.messages[handle]?.backgroundName = path
+            step.storage.messages[handle]?.backgroundBoundImages.removeAll()
+            step.storage.messages[handle]?.backgroundBoundImageNames.removeAll()
+            step.storage.messages[handle]?.backgroundMemberCount = memberCount
+            step.storage.messages[handle]?.backgroundSelectedMember = nil
+            step.storage.messages[handle]?.backgroundMotionStartTick = nil
+            step.storage.messages[handle]?.backgroundHasExtendedContainerMetadata = data.starts(with: Data("abmp12".utf8))
+            step.storage.messages[handle]?.backgroundLayerAuxiliaryFlags = Array(repeating: 1, count: 256)
+            step.storage.messages[handle]?.backgroundSavedLayerTimeSnapshot = nil
+            step.storage.messages[handle]?.backgroundMotionElapsedBeforeSpeedChange = 0
+            step.storage.messages[handle]?.backgroundRestoredMotionThreshold = nil
+            step.storage.messages[handle]?.backgroundRestoredMotionRemainder = 0
+            step.storage.messages[handle]?.backgroundExtendedDefaultsPrepared = false
+            step.action = "message_background_load_candidate"
         } else {
             guard var image = step.storage.images[handle] else {
                 throw ResourceError.rejected("image_load_requires_image_scope")
@@ -179,8 +158,6 @@ extension ScriptMachine {
             image.extendedScalarValues.removeAll()
             image.resource = step.resourceLocation
             image.resourceName = path
-            // The serialized name belongs to the previous restored payload.
-            image.legacySerializedResourceName = nil
             let theoraDimensions = data.starts(with: Data("OggS".utf8))
                 ? try? ScriptMovieHeader.theoraDimensions(data) : nil
             if let theoraDimensions {
@@ -188,17 +165,30 @@ extension ScriptMachine {
                     throw ResourceError.rejected("theora_image_header_dimensions_mismatch")
                 }
             }
+            let wasTheora = image.isTheoraResource
             image.isTheoraResource = theoraDimensions != nil
             image.standaloneVideoDuration = theoraDimensions != nil && path.lowercased().hasSuffix(".ogv")
-                ? try? ScriptMovieHeader.standaloneTheoraDuration(data) : nil
+                ? try? ScriptMovieHeader.standaloneTheoraDuration(data,
+                    allowsVorbis: saveWriteHeaderVersion == 11) : nil
+            if image.isTheoraResource || wasTheora {
+                image.hasIndependentActionClock = saveWriteHeaderVersion == 11 &&
+                    image.canUseStandaloneVideoClock &&
+                    image.researchVideoProfile(in: researchVideoSaveProfiles) == nil
+            }
             image.resourceLoadLocation = record.location
             image.boundImages.removeAll()
             image.boundImageNames.removeAll()
+            image.clearedBoundImages.removeAll()
             // A decoded standalone image has no ABMP extended data table.
+            let wasMotionContainer = image.hasExtendedContainerMetadata
             image.hasExtendedContainerMetadata = data.starts(with: Data("abmp12".utf8))
-            image.uniformABMPCanvasSHA256 = nativeCommandProfile == .title03 &&
-                image.hasExtendedContainerMetadata && hasVerifiedUniformABMPCanvas?(resourceLocation) == true
-                ? reference.sourceSHA256 : nil
+            if image.hasExtendedContainerMetadata && !wasMotionContainer {
+                // The native motion manager initializes +0x440 to 1.0
+                // (0x59dd5e). A static image's zero speed must not freeze the
+                // newly loaded motion. The host wave multiplier remains separate.
+                image.animationSpeed = nil
+                image.hasIndependentActionClock = false
+            }
             image.width = motionOnly ? nil : width
             image.height = motionOnly ? nil : height
             image.memberCount = memberCount
@@ -227,6 +217,7 @@ extension ScriptMachine {
                 image.layerClockRemainder = 0
             }
             step.storage.images[handle] = image
+            if k07ChromaAuditHandle == handle { recordK07ChromaBoundary("image_load", image: image) }
             step.action = "image_load_candidate"
         }
         return

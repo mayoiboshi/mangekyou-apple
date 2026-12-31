@@ -12,7 +12,13 @@ extension ScriptRecord {
             throw ResourceError.rejected("message_geometry_requires_message_scope")
         }
         let shortBounds = command == "ts" && self.fields.count == 2
-        try arity(command == "ts" && !shortBounds ? 4 : 2)
+        if command == "ts" {
+            guard [2, 4].contains(self.fields.count) else {
+                throw ResourceError.rejected("unsupported_command_arity")
+            }
+        } else {
+            try arity(2)
+        }
         let values: [Int32] = try self.fields.indices.map { slot in
             let value = try readOperand(slot, in: candidate, rejectingMutation: "mutating_message_operand_outside_profile")
             guard let integer = value.integer else {
@@ -20,19 +26,33 @@ extension ScriptRecord {
             }
             return integer
         }
-        if button && shortBounds {
-            if candidate.unknownSavedButtonText.contains(handle) {
+        if button {
+            if candidate.savedButtonTextOpaque[handle] != nil {
                 candidate.dirtySavedButtonText.insert(handle)
             }
-            // The missing third slot at 0x6c9209 selects the
-            // zero-origin form with two far endpoints.
-            candidate.buttonTextBounds[handle] = [
-                min(0, values[0]), min(0, values[1]),
-                min(4096, max(0, values[0])), min(4096, max(0, values[1]))
-            ]
+            if shortBounds {
+                // The missing third slot at 0x6c9209 selects the
+                // zero-origin form with two far endpoints.
+                candidate.buttonTextBounds[handle] = [
+                    min(0, values[0]), min(0, values[1]),
+                    min(4096, max(0, values[0])), min(4096, max(0, values[1]))
+                ]
+            } else {
+                guard values[2] >= values[0], values[3] >= values[1] else {
+                    return "button_reversed_text_bounds_ignored_candidate"
+                }
+                candidate.buttonTextBounds[handle] = [
+                    values[0], values[1],
+                    Int32(min(Int64(values[2]), Int64(values[0]) + 4096)),
+                    Int32(min(Int64(values[3]), Int64(values[1]) + 4096))
+                ]
+            }
             candidate.buttonText[handle] = .init()
             action = "button_text_bounds_candidate"
             return action
+        }
+        guard var message = candidate.messages[handle] else {
+            throw ResourceError.rejected("message_geometry_requires_message_scope")
         }
         if command == "ts" {
             // 0x67bc00 rejects reversed bounds. 0x67bc12–0x67bc39
@@ -40,45 +60,24 @@ extension ScriptRecord {
             // 0x6c9209 uses zero origins when the third operand is absent.
             let endpoints = shortBounds ? [0, 0] + values : values
             guard endpoints[2] >= endpoints[0], endpoints[3] >= endpoints[1] else {
-                action = button ? "button_reversed_text_bounds_ignored_candidate"
-                    : "message_reversed_text_bounds_ignored_candidate"
+                action = "message_reversed_text_bounds_ignored_candidate"
                 return action
             }
             let bounds = [endpoints[0], endpoints[1],
                           Int32(min(Int64(endpoints[2]), Int64(endpoints[0]) + 4096)),
                           Int32(min(Int64(endpoints[3]), Int64(endpoints[1]) + 4096))]
-            if button {
-                // Title 3's 0x559af4 passes all four endpoints to
-                // 0x51ac18, which keeps the origin and caps the span.
-                if bounds != candidate.buttonTextBounds[handle] {
-                    if candidate.unknownSavedButtonText.contains(handle) {
-                        candidate.dirtySavedButtonText.insert(handle)
-                    }
-                    candidate.buttonTextBounds[handle] = bounds
-                    candidate.buttonText[handle] = .init()
-                }
-                action = "button_text_bounds_candidate"
-                return action
-            }
-            guard var message = candidate.messages[handle] else {
-                throw ResourceError.rejected("message_geometry_requires_message_scope")
-            }
             if bounds != message.textBounds {
                 message.clearOutput()
             }
             message.textBounds = bounds
-            candidate.messages[handle] = message
             action = "message_text_bounds_candidate"
         } else {
             // 0x67bccc writes both margins and forces the surface refresh.
-            guard var message = candidate.messages[handle] else {
-                throw ResourceError.rejected("message_geometry_requires_message_scope")
-            }
             message.textMargins = values
             message.clearOutput()
-            candidate.messages[handle] = message
             action = "message_text_margins_candidate"
         }
+        candidate.messages[handle] = message
         return action
     }
 
@@ -173,7 +172,17 @@ extension ScriptRecord {
             default: message.prohibitedLineEnd = string
             }
         case "kwl":
-            guard let length = value.integer else {
+            // inferred title-02: misc/value.s:21 declares #KinsokuWordLength as
+            // svar,str and :22 assigns 3, so the read value here is text "3"
+            // (write converts integer to its decimal string). Accept the same
+            // numeric-text cache the neighboring spacing path uses.
+            let length: Int32?
+            switch value {
+            case .integer(let integer): length = integer
+            case .string(let text): length = ScriptExpression.integerTextCache(text)
+            default: length = nil
+            }
+            guard let length else {
                 throw ResourceError.rejected("message_layout_requires_integer")
             }
             message.kinsokuWordLength = length // 0x6c90a3
@@ -191,7 +200,7 @@ extension ScriptRecord {
             }
             message.returnSpacing = (first, second) // 0x6791c4
         }
-        if candidate.unknownSavedButtonText.contains(handle) {
+        if candidate.savedButtonTextOpaque[handle] != nil {
             candidate.dirtySavedButtonText.insert(handle)
         }
         if candidate.buttonText[handle] != nil { candidate.buttonText[handle] = message }
@@ -249,14 +258,20 @@ extension ScriptRecord {
         // 0x6c954b calls 0x678b00, which drains the pending queue.
         // Keep the committed operations available for the rendering host.
         try message.commitOutput()
-        if candidate.buttonText[handle] != nil { candidate.buttonText[handle] = message }
+        if candidate.buttonText[handle] != nil {
+            if candidate.savedButtonTextOpaque[handle] != nil {
+                candidate.dirtySavedButtonText.insert(handle)
+            }
+            candidate.buttonText[handle] = message
+        }
         else { candidate.messages[handle] = message }
         return "message_flush_output_candidate"
     }
 
-    func outputMessage(to candidate: inout ScriptStorage) throws -> String {
+    func outputMessage(_ command: String, to candidate: inout ScriptStorage,
+                       chinese: FirstChinesePatch? = nil) throws -> String {
         let action: String
-        try arity(1)
+        try arity(command == "n" ? 0 : 1)
         let scope = try candidate.requireTableScope()
         guard scope.count == 1, let handle = scope.first, candidate.messages[handle] != nil || candidate.buttonTextBounds[handle] != nil else {
             throw ResourceError.rejected("message_output_requires_message_scope")
@@ -264,9 +279,16 @@ extension ScriptRecord {
         guard !candidate.unknownSavedButtonText.contains(handle) else {
             throw ResourceError.rejected("saved_button_text_unverified")
         }
-        let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_message_operand_outside_profile")
-        guard case .string(let text) = value, text.utf8.count <= 8192 else {
-            throw ResourceError.rejected("message_output_requires_bounded_directive_string")
+        let text: String
+        if command == "n" {
+            // Fifth title 0x6f84b6 formats the missing operand as [n,0].
+            text = "[n,0]"
+        } else {
+            let value = try readOperand(0, in: candidate, rejectingMutation: "mutating_message_operand_outside_profile")
+            guard case .string(let output) = value, output.utf8.count <= 8192 else {
+                throw ResourceError.rejected("message_output_requires_bounded_directive_string")
+            }
+            text = chinese?.output(output, at: location) ?? output
         }
         // A blank save display field contributes no operations to the preview queue.
         if text.isEmpty {
@@ -276,30 +298,25 @@ extension ScriptRecord {
         // 0x6c9778 forwards the string to 0x6782a8. The renderer at
         // 0x6794ee distinguishes text from bracketed directives.
         // Queue the supported text and directives for the future host.
-        let legacyJapanese = candidate.configuration?.summary?.source.sourceSHA256
-            == ScriptTable.thirdTitleConfigurationSHA256
-        let output = try ScriptStorage.MessageObject.parseOutput(text, legacyJapanese: legacyJapanese)
+        let firstPreview = FirstTitleProfile.isFontPreview(text, at: location)
+        let output = try ScriptStorage.MessageObject.parseOutput(text, firstFontPreview: firstPreview)
         // Preserve each output batch in script order for headless replay.
         // The original renderer drains output at 0x6789e8.
         guard var message = candidate.messages[handle] else {
             guard output.count <= 128 - (candidate.buttonText[handle]?.pendingOutput.count ?? 0) else {
                 throw ResourceError.rejected("message_pending_output_limit")
             }
+            if candidate.savedButtonTextOpaque[handle] != nil {
+                candidate.dirtySavedButtonText.insert(handle)
+            }
             candidate.buttonText[handle, default: .init()].enqueueOutput(text, parsed: output)
-            candidate.buttonText[handle]?.usesLegacyJapaneseOutput = legacyJapanese
             action = "button_queue_output_candidate"
             return action
         }
-        message.usesLegacyJapaneseOutput = legacyJapanese
         guard output.count <= 128 - message.pendingOutput.count else {
             throw ResourceError.rejected("message_pending_directive_limit")
         }
         message.enqueueOutput(text, parsed: output)
-        if message.legacyRevealSpeed == 0 {
-            // Title 3's 0x517527 selects immediate queue drain
-            // when the speed is already zero on submission.
-            try message.commitOutput()
-        }
         candidate.messages[handle] = message
         action = "message_queue_output_candidate"
         return action

@@ -29,7 +29,7 @@ public struct SaveEnvelope: Encodable {
         fileprivate init(_ bytes: UnsafeRawBufferPointer) throws {
             headerVerification = Section(offset: 12 + 16, length: 40)
             headerVersion = Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: 68, as: Int32.self))
-            guard (0...10).contains(headerVersion) else {
+            guard (0...11).contains(headerVersion) else {
                 throw ResourceError.rejected("unsupported_slot_header_version")
             }
             transformed = bytes[72] != 0
@@ -139,11 +139,13 @@ public struct SaveEnvelope: Encodable {
         let payload = data[start..<(start + slot.state.length)]
         guard slot.transformed else { return Data(payload) }
         guard let seed else { throw ResourceError.rejected("state_seed_required") }
-        return transformState(Data(payload), seed: seed, encoding: false)
+        return transformState(Data(payload), seed: seed, encoding: false, plaintextFeedback: slot.headerVersion == 11)
     }
 
-    private static func transformState(_ input: Data, seed: UInt32, encoding: Bool) -> Data {
+    private static func transformState(_ input: Data, seed: UInt32, encoding: Bool, plaintextFeedback: Bool = false) -> Data {
         var output = input
+        // Earlier formats feed back the ciphertext. Version 11 feeds back the plaintext.
+        let feedbackUsesOutput = encoding != plaintextFeedback
         output.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
             var low: UInt32 = 0xa73c5f9d
             var high = low
@@ -156,8 +158,8 @@ public struct SaveEnvelope: Encodable {
                 let inputHigh = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + 4, as: UInt32.self))
                 let first = inputLow ^ low
                 let second = inputHigh ^ high
-                previousLow = encoding ? first : inputLow
-                previousHigh = encoding ? second : inputHigh
+                previousLow = feedbackUsesOutput ? first : inputLow
+                previousHigh = feedbackUsesOutput ? second : inputHigh
                 bytes.storeBytes(of: first.littleEndian, toByteOffset: offset, as: UInt32.self)
                 bytes.storeBytes(of: second.littleEndian, toByteOffset: offset + 4, as: UInt32.self)
             }
@@ -165,7 +167,7 @@ public struct SaveEnvelope: Encodable {
         return output
     }
 
-    static func seedFromFirstWord(stored: UInt32, clear: UInt32, length: Int) -> UInt32 {
+    private static func seedFromFirstWord(stored: UInt32, clear: UInt32, length: Int) -> UInt32 {
         let initial = stored ^ clear ^ (UInt32(0xa73c5f9d) &+ 0xce24f523) ^ 0xfec9753e
         return initial &- UInt32(length)
     }
@@ -178,7 +180,8 @@ public struct SaveEnvelope: Encodable {
         }
         let start = data.startIndex + slot.headerVerification.offset
         let stored = data[start..<(start + slot.headerVerification.length)]
-        var clear = transformState(Data(stored.prefix(32)), seed: seed, encoding: false)
+        var clear = transformState(Data(stored.prefix(32)), seed: seed, encoding: false,
+                                   plaintextFeedback: slot.headerVersion == 11)
         clear.append(contentsOf: stored.suffix(8))
         guard clear == clearTemplate else {
             throw ResourceError.rejected("save_header_verification_mismatch")
@@ -200,17 +203,35 @@ public struct SaveEnvelope: Encodable {
         return seed
     }
 
-    /// File range mapped from PE VA 0x6908a4 for the pinned fourth-game executable.
-    package static func slotHeaderTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
+    package struct SlotHeaderProfile: Sendable {
+        package let template: Data
+        package let version: Int32
+    }
+
+    /// File offsets mapped from PE VAs 0x6908a4 and 0x6b6f50 in the pinned executables.
+    package static func slotHeaderProfile(from directory: SafeDirectory, executable: String) throws -> SlotHeaderProfile {
         let binary = try directory.read(executable, limit: 64 * 1024 * 1024)
-        if binary.sha256Hex == "b79bc6069d2021c1fcfbcf649bd0b4cc9bbbfafae6ba13af9b7e057f0f6d1f37" {
-            return try SaveLegacySlot.headerTemplate(from: binary)
-        }
-        guard binary.sha256Hex == "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5" else {
+        let offset: Int
+        let version: Int32
+        switch binary.sha256Hex {
+        case SecondTitleProfile.executableSHA256:
+            return .init(template: SecondTitleProfile.slotMarker, version: 10)
+        case "ad02b1115887b8e5b453d4b5760077e8b63e153bba1161e1704209cf3db5cda5":
+            offset = 2_686_116
+            version = 10
+        case "769b434e98c99ae559a143014fdfad84a1a0a51c9f6e9c54e6945beaace4fa10":
+            offset = 2_843_472
+            version = 11
+        case "ebf4d5b0b5d0ec55058007bf865657ded915680a5df39984411253cac7615719":
+            return .init(template: binary.subdata(in: 0x105d90..<(0x105d90 + 32)) + Data(repeating: 0, count: 8), version: 10)
+        default:
             throw ResourceError.rejected("save_header_template_exe_identity")
         }
-        let offset = 2_686_116
-        return binary.subdata(in: offset..<(offset + 40))
+        return .init(template: binary.subdata(in: offset..<(offset + 40)), version: version)
+    }
+
+    package static func slotHeaderTemplate(from directory: SafeDirectory, executable: String) throws -> Data {
+        try slotHeaderProfile(from: directory, executable: executable).template
     }
 
     private static func payloadChecksum(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
@@ -245,7 +266,11 @@ public struct SaveEnvelope: Encodable {
     package static func encodeSlot(state: Data, metadata: [String], thumbnail: Data,
                                    savedDays: Double, seed: UInt32? = nil,
                                    headerVerification: Data? = nil, packedCodec: UInt32? = nil,
-                                   clearHeaderTemplate: Data? = nil, headerSeed: UInt32? = nil) throws -> Data {
+                                   clearHeaderTemplate: Data? = nil, headerSeed: UInt32? = nil,
+                                   headerVersion: Int32 = 10) throws -> Data {
+        guard (10...11).contains(headerVersion) else {
+            throw ResourceError.rejected("unsupported_slot_header_version")
+        }
         guard metadata.count == 8, savedDays.isFinite, (0..<2_958_466).contains(savedDays),
               state.count <= maxFileBytes, thumbnail.count <= maxFileBytes else {
             throw ResourceError.rejected("save_slot_encoding_bounds")
@@ -260,17 +285,19 @@ public struct SaveEnvelope: Encodable {
         }
         var payload = Data(repeating: 0, count: 138)
         payload.replaceSubrange(0..<10, with: "IMOSAVE110".utf8)
+        let plaintextFeedback = headerVersion == 11
         if let headerVerification {
             guard headerVerification.count == 40 else {
                 throw ResourceError.rejected("save_header_verification_size")
             }
             payload.replaceSubrange(16..<56, with: headerVerification)
         } else if let clearHeaderTemplate, let verificationSeed {
-            var stored = transformState(Data(clearHeaderTemplate.prefix(32)), seed: verificationSeed, encoding: true)
+            var stored = transformState(Data(clearHeaderTemplate.prefix(32)), seed: verificationSeed,
+                                        encoding: true, plaintextFeedback: plaintextFeedback)
             stored.append(contentsOf: clearHeaderTemplate.suffix(8))
             payload.replaceSubrange(16..<56, with: stored)
         }
-        payload[56] = 10
+        withUnsafeBytes(of: headerVersion.littleEndian) { payload.replaceSubrange(56..<60, with: $0) }
         if seed != nil { payload[60] = 1 }
         if let packedCodec {
             payload[61] = 1
@@ -296,7 +323,9 @@ public struct SaveEnvelope: Encodable {
         case 1: packedState = try SaveRunLength.encodeLiterals(state)
         default: throw ResourceError.rejected("unsupported_save_slot_codec")
         }
-        let storedState = seed.map { transformState(packedState, seed: $0, encoding: true) } ?? packedState
+        let storedState = seed.map {
+            transformState(packedState, seed: $0, encoding: true, plaintextFeedback: plaintextFeedback)
+        } ?? packedState
         guard payload.count + 20 + storedState.count + thumbnail.count <= maxFileBytes else {
             throw ResourceError.rejected("save_envelope_size")
         }
@@ -348,8 +377,8 @@ public struct SaveEnvelope: Encodable {
         return result
     }
 
-    package static func wrapPayload(_ payload: Data, usesLegacyChecksum: Bool = false) -> Data {
-        let checksum = payload.withUnsafeBytes { usesLegacyChecksum ? legacyChecksum($0) : payloadChecksum($0) }
+    package static func wrapPayload(_ payload: Data) -> Data {
+        let checksum = payload.withUnsafeBytes { payloadChecksum($0) }
         var result = Data()
         for field: UInt32 in [0xfd324d4e, checksum, UInt32(payload.count)] {
             withUnsafeBytes(of: field.littleEndian) { result.append(contentsOf: $0) }
@@ -358,53 +387,32 @@ public struct SaveEnvelope: Encodable {
         return result
     }
 
-    private static func legacyChecksum(_ bytes: UnsafeRawBufferPointer) -> UInt32 {
-        // 0x483d94 sums four UInt16 lanes independently, then xors
-        // the two pairs. The reader and writer use the same block loop.
-        var lanes = [UInt16](repeating: 0, count: 4)
-        var salt: UInt16 = 0
-        for offset in stride(from: 0, to: bytes.count & ~7, by: 8) {
-            salt &+= 0x0307
-            for lane in lanes.indices {
-                let word = UInt16(littleEndian: bytes.loadUnaligned(fromByteOffset: offset + lane * 2, as: UInt16.self))
-                lanes[lane] &+= word ^ salt
-            }
-        }
-        return UInt32(lanes[0] ^ lanes[2]) | (UInt32(lanes[1] ^ lanes[3]) << 16)
-    }
-
     public init(_ data: Data) throws {
-        try self.init(data, legacySystem: false)
-    }
-
-    init(_ data: Data, legacySystem: Bool) throws {
+        guard (12...Self.maxFileBytes).contains(data.count) else {
+            throw ResourceError.rejected("save_envelope_size")
+        }
         (payloadLength, kind, slot) = try data.withUnsafeBytes { bytes in
-            let payload = try Self.validatedPayload(bytes, usesLegacyChecksum: legacySystem)
-            let length = payload.count
-            if payload.starts(with: "IMOSYSDATA12".utf8) { return (length, "system", nil) }
-            guard !legacySystem else {
-                throw ResourceError.rejected("legacy_system_envelope_required")
+            func word(_ offset: Int) -> UInt32 {
+                UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
             }
+            guard word(0) == 0xfd324d4e else {
+                throw ResourceError.rejected("save_envelope_magic")
+            }
+            let length = Int(word(8))
+            guard length == bytes.count - 12 else {
+                throw ResourceError.rejected("save_envelope_length")
+            }
+            let payloadBytes = UnsafeRawBufferPointer(rebasing: bytes[12...])
+            guard Self.payloadChecksum(payloadBytes) == word(4) else {
+                throw ResourceError.rejected("save_envelope_checksum")
+            }
+            let payload = bytes.dropFirst(12)
+            if payload.starts(with: "IMOSYSDATA12".utf8) { return (length, "system", nil) }
             if payload.starts(with: "IMOSAVE110\0".utf8) {
                 guard length >= 138 else { return (length, "truncated_slot_header", nil) }
                 return (length, "slot", try SlotSections(bytes))
             }
             return (length, "unknown", nil)
         }
-    }
-
-    static func validatedPayload(_ bytes: UnsafeRawBufferPointer, usesLegacyChecksum: Bool) throws -> UnsafeRawBufferPointer {
-        guard (12...maxFileBytes).contains(bytes.count) else {
-            throw ResourceError.rejected("save_envelope_size")
-        }
-        func word(_ offset: Int) -> UInt32 {
-            UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-        }
-        guard word(0) == 0xfd324d4e else { throw ResourceError.rejected("save_envelope_magic") }
-        guard Int(word(8)) == bytes.count - 12 else { throw ResourceError.rejected("save_envelope_length") }
-        let payload = UnsafeRawBufferPointer(rebasing: bytes[12...])
-        let checksum = usesLegacyChecksum ? legacyChecksum(payload) : payloadChecksum(payload)
-        guard checksum == word(4) else { throw ResourceError.rejected("save_envelope_checksum") }
-        return payload
     }
 }

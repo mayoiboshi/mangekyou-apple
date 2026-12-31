@@ -44,14 +44,6 @@ extension ScriptMachine {
         "c92a80445f881fd2434e3bb9477b7df29a3947e1b2f14a04670c3ab8af6f6b81": 256
     ]
 
-    private static let title03ConfigurationBarTracks: [String: Int32] = [
-        "f1f63822d96d87e4210836f2f1441faa2fdd4bdcb6f38f183211272df5b9199a": 480,
-        "729b08c3d4230cb64b55890a45a53a7e628d2c82cde43b9bbdd5ae9273d8985b": 256
-    ]
-
-    private static let title03ConfigurationBarKnob =
-        "1bf2d1cd0df639fdcc2a18ff0e8c5ff1e5884b14d9f1cc37bd39c5b9280a49e5"
-
     private static let configurationBarCallbacks: Set<String> = [
         "@@!autospeed", "@@!bgmvolume", "@@!mastervolume", "@@!movievolume",
         "@@!sevolume", "@@!syssevolume", "@@!windowalpha", "@@!textspeed", "@@!voicevolume"
@@ -73,21 +65,21 @@ extension ScriptMachine {
     }
 
     public var soundmodeBarControls: [SoundmodeBarControl] {
-        let isTitle03 = nativeCommandProfile == .title03 &&
-            storage.configuration?.summary?.source.sourceSHA256 == ScriptTable.thirdTitleConfigurationSHA256
-        let configTracks = isTitle03 ? Self.title03ConfigurationBarTracks : Self.configurationBarTracks
-        let configKnob = isTitle03 ? Self.title03ConfigurationBarKnob : Self.configurationBarKnob
-        return unrenderedBarSnapshots.compactMap { bar in
+        unrenderedBarSnapshots.compactMap { bar in
             guard let callback = bar.callbackName, let size = bar.hitTrackSize,
                   bar.placementSet, bar.placement.count >= 3,
                   size.x > 0, size.y > 0,
                   bar.resources.count == 3, let track = bar.resources[1],
                   bar.maximum > 0 else { return nil }
             let knob = bar.resources[0]
-            let isConfiguration = knob?.sourceSHA256 == configKnob &&
-                configTracks[track.sourceSHA256] == size.x && size.y == 32 &&
-                Self.configurationBarCallbacks.contains(asciiLower(callback)) &&
-                (!isTitle03 || (bar.resourceLoadMode == 0 && bar.resources[2] == nil))
+            let standard = knob?.sourceSHA256 == Self.configurationBarKnob &&
+                Self.configurationBarTracks[track.sourceSHA256] == size.x
+            let first = knob?.sourceSHA256 == FirstTitleProfile.configKnob &&
+                FirstTitleProfile.configTracks[track.sourceSHA256] == size.x &&
+                bar.resourceLoadMode == 0 && bar.resources[2] == nil && bar.maximum == 20 && usesFirstTitleWindow
+            let second = storage.isTitle02 && SecondTitleProfile.isSettingsTrack(knob: knob, track: track, size: size)
+            let isConfiguration = (standard || first || second) && size.y == 32 &&
+                Self.configurationBarCallbacks.contains(asciiLower(callback))
             guard isConfiguration || SoundmodeBarPointerCandidate.supports(callback: callback,
                 trackSHA256: track.sourceSHA256, trackSize: size) else { return nil }
             return .init(handle: bar.handle, callbackName: asciiLower(callback),
@@ -126,6 +118,7 @@ extension ScriptMachine {
         public let maximum: Int32
         public let locked: Bool
         public let knobOffset: Int32
+        package var railHeight: Int32 { track.sourceSHA256 == ScriptMachine.firstLogTrack ? 550 : Self.trackHeight }
     }
 
     public var dialogueLogScrollbar: DialogueLogScrollbar? {
@@ -133,11 +126,12 @@ extension ScriptMachine {
               let bar = storage.bars[handle], bar.enabled, bar.resourceLoadMode == 1,
               bar.userStrings[0].map(asciiLower) == "@@!bar", bar.resources.count == 3,
               let knob = bar.resources[0], let track = bar.resources[1], bar.resources[2] == nil,
-              knob.sourceSHA256 == "f4f238be53e65eddc88edea69066997baae63ca63ca4f0c409cd4010685dbc0f",
-              track.sourceSHA256 == "49a4d1956f6081a3942a2c1bbe78e5f273f7994613c29546e03f6cd28c17c879",
+              (knob.sourceSHA256 == "f4f238be53e65eddc88edea69066997baae63ca63ca4f0c409cd4010685dbc0f" &&
+               track.sourceSHA256 == "49a4d1956f6081a3942a2c1bbe78e5f273f7994613c29546e03f6cd28c17c879") ||
+              (usesFirstTitleWindow && knob.sourceSHA256 == Self.firstLogKnob && track.sourceSHA256 == Self.firstLogTrack),
               let placement = bar.placementSet ? bar.placement : bar.dialogueLogPlacement,
               let geometry = BarPointerGeometry(knobLength: DialogueLogScrollbar.knobHeight,
-                                                trackLength: DialogueLogScrollbar.trackHeight, maximum: bar.maximum),
+                                                trackLength: track.sourceSHA256 == Self.firstLogTrack ? 550 : DialogueLogScrollbar.trackHeight, maximum: bar.maximum),
               let ratio = BarMotionSampling.animationTime(start: bar.transitionStart, target: bar.value,
                   maximum: bar.maximum, duration: max(0, bar.transition), remaining: bar.transitionRemaining,
                   animationDuration: 1, easing: .power) else { return nil }
@@ -154,7 +148,7 @@ extension ScriptMachine {
         }
         guard !scrollbar.locked, scrollbar.maximum > 0,
               let geometry = BarPointerGeometry(knobLength: DialogueLogScrollbar.knobHeight,
-                                                trackLength: DialogueLogScrollbar.trackHeight, maximum: scrollbar.maximum),
+                                                trackLength: scrollbar.railHeight, maximum: scrollbar.maximum),
               let value = geometry.value(pointer: y, origin: scrollbar.y, rounding: .nearestEven),
               value != scrollbar.value else { return false }
         try dispatchStopCallback()
@@ -193,7 +187,6 @@ extension ScriptMachine {
         let operations = message.committedOutput.map { operation in
             switch operation {
             case .text(let value): return "text_length:\(value.utf16.count)"
-            case .centeredText(let value): return "centered_text_length:\(value.utf16.count)"
             case .ruby(let base, let annotation): return "ruby_lengths:\(base.utf16.count),\(annotation.utf16.count)"
             case .directive(let name, let operands): return name + ":" + operands.map(String.init).joined(separator: ",")
             }

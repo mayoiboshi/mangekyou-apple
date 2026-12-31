@@ -15,7 +15,7 @@ extension ScriptRecord {
         return "integer_binding_reset_candidate"
     }
 
-    func declareBindings(_ command: String, to candidate: inout ScriptStorage, nativeCommandProfile: ScriptMachine.NativeCommandProfile) throws -> String {
+    func declareBindings(_ command: String, to candidate: inout ScriptStorage) throws -> String {
         guard (2...129).contains(self.fields.count) else { throw ResourceError.rejected("declaration_field_count_limit") }
         let type = asciiLower(try field(0))
         var created = 0
@@ -24,8 +24,7 @@ extension ScriptRecord {
             // 0x6b1b91 passes declaration fields as names, before
             // the name/index parser at 0x69fb64.
             if ScriptStorage.isDecimalDeclarationName(spelling,category: command,type: type) {
-                if try candidate.declare(spelling,category: command,type: type,
-                    title03ButtonDefaults: nativeCommandProfile == .title03) { created += 1 }
+                if try candidate.declare(spelling,category: command,type: type) { created += 1 }
                 continue
             }
             let declaration = try ScriptExpression.parse(spelling), name: String, count: Int, isArray: Bool
@@ -38,18 +37,7 @@ extension ScriptRecord {
                 name = raw; count = max(1,Int(integer)); isArray = true
             default: throw ResourceError.rejected("non_scalar_declaration_name")
             }
-            if try candidate.declare(name,category: command,type: type,count: count,explicitArray: isArray,
-                title03ButtonDefaults: nativeCommandProfile == .title03) {
-                created += 1
-                if command == "gvar", type == "obj" {
-                    let key = Data(asciiLower(name).utf8)
-                    if isArray, count == 1 {
-                        candidate.legacySingletonGlobalObjectAliasArrayDeclarations[key] = location
-                    } else {
-                        candidate.legacySingletonGlobalObjectAliasArrayDeclarations.removeValue(forKey: key)
-                    }
-                }
-            }
+            if try candidate.declare(name,category: command,type: type,count: count,explicitArray: isArray) { created += 1 }
         }
         return created == 0 ? "preserve_existing_declaration_candidate" : "declare_\(type)_candidate"
     }

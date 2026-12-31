@@ -10,53 +10,14 @@ package struct FileLogPatternSnapshot: Encodable, Sendable {
 }
 
 extension ScriptStorage {
-    var registeredFileLogPaths: [String] {
-        legacyFileLogPathSlots?.filter { !$0.isEmpty } ?? fileLogPaths
-    }
-
-    var legacyFileLogRegistration: SaveLegacyEngineState.FileLogRegistration? {
-        guard let slots = legacyFileLogPathSlots, let locked = fileLogLocked else { return nil }
-        return .init(locked: locked, slots: slots)
-    }
-
-    mutating func resetFileLogRegistration(legacySlots: Bool) {
-        fileLogPaths.removeAll()
-        if legacySlots || legacyFileLogPathSlots != nil {
-            legacyFileLogPathSlots = Array(repeating: "", count: SaveLegacyEngineState.FileLogRegistration.slotCount)
-        }
-        fileLogLocked = false
-    }
-
     mutating func addFileLogPath(_ path: String) throws {
-        let normalized = asciiLower(path)
-        if let slots = legacyFileLogPathSlots {
-            // 0x54e387 finds the first vacant slot, including when the path
-            // occurs elsewhere. 0x54e3d4 copies into ShortString[63].
-            guard !normalized.isEmpty, let index = slots.firstIndex(of: "") else { return }
-            let limit = SaveLegacyEngineState.FileLogRegistration.slotSize - 1
-            let bytes = try encodeScriptCP932(normalized).prefix(limit)
-            guard let stored = String(data: bytes, encoding: scriptCP932Encoding),
-                  try encodeScriptCP932(stored) == bytes else {
-                throw ResourceError.rejected("legacy_file_log_path_byte_boundary")
-            }
-            legacyFileLogPathSlots?[index] = stored
-            return
-        }
-        let key = Data(normalized.utf8)
+        let normalized = asciiLower(path), key = Data(normalized.utf8)
         guard !fileLogPaths.contains(where: { Data($0.utf8) == key }) else { return }
         guard fileLogPaths.count < 512 else { throw ResourceError.rejected("file_log_path_limit") }
         fileLogPaths.append(normalized)
     }
 
     mutating func removeFileLogPath(_ path: String) {
-        if let slots = legacyFileLogPathSlots {
-            // 0x54e419 compares the operand and clears every matching slot.
-            let key = Data(path.utf8)
-            for index in slots.indices where Data(slots[index].utf8) == key {
-                legacyFileLogPathSlots?[index] = ""
-            }
-            return
-        }
         let key = Data(asciiLower(path).utf8)
         if let index = fileLogPaths.firstIndex(where: { Data($0.utf8) == key }) {
             fileLogPaths.remove(at: index)
@@ -70,7 +31,7 @@ extension ScriptStorage {
     }
 
     func fileLogPatternSnapshot() -> FileLogPatternSnapshot {
-        let needles = registeredFileLogPaths.map { Array($0.utf16) }
+        let needles = fileLogPaths.map { Array($0.utf16) }
         var matchedPatterns = Set<Int>(), matchedEntries = 0, scanned = 0, comparisons = 0
         var truncated = false
         let deadline = ContinuousClock.now.advanced(by: .seconds(1))
@@ -100,13 +61,12 @@ extension ScriptStorage {
     @discardableResult mutating func recordImageFileLogCandidate(_ logicalPath: String) throws -> ImageFileLogOutcome {
         let name = asciiLower(logicalPath.replacingOccurrences(of: "/", with: "\\"))
         guard !name.isEmpty, !name.hasPrefix("$$$") else { return .filtered }
-        let paths = registeredFileLogPaths
-        guard !paths.isEmpty else { return .noPaths }
+        guard !fileLogPaths.isEmpty else { return .noPaths }
         guard let locked = fileLogLocked else { throw ResourceError.rejected("file_log_lock_unknown") }
         guard !locked else { return .locked }
         // 0x5b1784 contains two UTF-16 backslashes before the path.
         let haystack = Array(("\\\\" + name).utf16)
-        let matches = paths.contains { path in
+        let matches = fileLogPaths.contains { path in
             let needle = Array(path.utf16)
             guard !needle.isEmpty, needle.count <= haystack.count else { return false }
             return (0...(haystack.count - needle.count)).contains { offset in
@@ -162,33 +122,15 @@ extension ScriptStorage {
         sessionSaveThumbnails.removeValue(forKey: key)
     }
 
-    mutating func recordSessionSaveSlot(name: String, bytes: Data, legacyHeaderTemplate: Data? = nil) throws {
-        guard try SafeDirectory.components(name).count == 1 else {
+    mutating func recordSessionSaveSlot(name: String, bytes: Data) throws {
+        guard try SafeDirectory.components(name).count == 1,
+              let slot = try SaveEnvelope(bytes).slot else {
             throw ResourceError.rejected("saved_session_slot_invalid")
-        }
-        let metadata: [String]
-        let savedLocalTime: DateComponents?
-        let thumbnail: SaveEnvelope.SlotSections.Section
-        if let legacyHeaderTemplate, legacyHeaderTemplate.count == 32 {
-            let slot = try SaveLegacySlot(data: bytes, headerTemplate: legacyHeaderTemplate)
-            guard slot.summary.version == 5 else {
-                throw ResourceError.rejected("saved_session_legacy_slot_version")
-            }
-            metadata = slot.metadata + [""]
-            savedLocalTime = slot.summary.savedLocalTime
-            thumbnail = slot.summary.thumbnail
-        } else {
-            let envelope = try SaveEnvelope(bytes)
-            guard let slot = envelope.slot else {
-                throw ResourceError.rejected("saved_session_slot_invalid")
-            }
-            metadata = try SaveEnvelope.readSlotMetadata(bytes)
-            savedLocalTime = slot.savedLocalTime
-            thumbnail = slot.thumbnail
         }
         let key = Data(asciiLower(name).utf8)
         sessionSaveNames.insert(key)
-        sessionSaveMetadata[key] = (metadata, savedLocalTime)
+        sessionSaveMetadata[key] = (try SaveEnvelope.readSlotMetadata(bytes), slot.savedLocalTime)
+        let thumbnail = slot.thumbnail
         guard thumbnail.length > 0, thumbnail.offset >= 0, thumbnail.offset <= bytes.count,
               thumbnail.length <= bytes.count - thumbnail.offset else {
             sessionSaveThumbnails.removeValue(forKey: key)
@@ -211,6 +153,24 @@ extension ScriptStorage {
             throw ResourceError.rejected("save_name_outside_profile")
         }
         return sessionSaveNames.contains(Data(asciiLower(name).utf8))
+    }
+
+    struct ReadOnlySystemBank: Sendable {
+        let filename: String
+        let bindings: [Data: ScriptBinding]
+        let fileLog: [Data: Int32]
+        let labelLog: [Data: Int32]
+    }
+
+    mutating func reloadReadOnlySystemBank(named name: String) throws {
+        guard let bank = readOnlySystemBank,
+              Data(asciiLower(name).utf8) == Data(asciiLower(bank.filename).utf8) else {
+            throw ResourceError.rejected("system_data_source_not_pinned")
+        }
+        system = bank.bindings
+        fileLogValues = bank.fileLog
+        lineLogValues = bank.labelLog
+        importedLabelHistory = true
     }
 
     mutating func copyConfigurationValues(from source: Self) {
@@ -236,9 +196,8 @@ extension ScriptStorage {
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "timer",
                   case .objectText(let elements) = record.values, elements.count == 1,
-                  elements.allSatisfy({ element in
-                      element.reference.isEmpty && element.timerPayload?.isInactiveWithoutCallback == true
-                  }) else { continue }
+                  arrays.hasOwnedObjectReferences(record),
+                  elements[0].timerPayload?.isInactiveWithoutCallback == true else { continue }
             let name = record.textFields[0]
             guard try staged.declare(name, category: "gvar", type: "timer", count: elements.count),
                   let binding = staged.global[Data(asciiLower(name).utf8)],
@@ -266,7 +225,7 @@ extension ScriptStorage {
         for record in arrays.records {
             guard asciiLower(record.textFields[1]) == "timer",
                   case .objectText(let elements) = record.values, elements.count == 1,
-                  let element = elements.first, element.reference.isEmpty,
+                  arrays.hasOwnedObjectReferences(record), let element = elements.first,
                   let timer = element.timerPayload, timer.enabledByte != 0 else { continue }
             guard timer.isSupportedEnabledCallbackTimer, let program,
                   timer.callbackStrings.count == 2 else {

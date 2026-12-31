@@ -1,0 +1,25 @@
+--- a/ScriptMachine+Navigation.swift
++++ b/ScriptMachine+Navigation.swift
+@@ -147,2 +147,3 @@
+     package enum DialogueLogNavigation: String, Sendable {
++        case voice
+         case up, down, pageUp = "page-up", pageDown = "page-down"
+@@ -155,2 +155,3 @@
+             case .pageDown: 0x22
++            case .voice: 0x2000D
+             }
+--- a/ScriptMachine+SystemTasks.swift
++++ b/ScriptMachine+SystemTasks.swift
+@@ -294,4 +294,6 @@
+             ["@@!save", "@@!load", "@@!config", "@@!log"].contains(asciiLower(request.entryLabel))
++        // Preserve the first title's interactive budget when building the fifth desktop player.
++        let fifthLog = !usesFirstTitleWindow && asciiLower(request.entryLabel) == "@@!log"
+         var task = try ScriptMachine(program: startup, allowExperimental: true, entryLabel: request.entryLabel,
+-            maximumSteps: interactive ? maximumSteps : 15_000, maximumFrames: maximumFrames, repository: taskRepository,
++            maximumSteps: interactive ? maximumSteps : (fifthLog ? 262_144 : 15_000), maximumFrames: maximumFrames, repository: taskRepository,
+             configuration: storage.configuration, imageLoader: imageLoader, imageMemberLookup: imageMemberLookup,
+@@ -442,3 +444,3 @@
+         }
+-        try task.run(stepQuota: 15_000)
++        try task.run(stepQuota: task.isLinkedLogTask && !usesFirstTitleWindow ? 32_768 : 15_000)
+     }

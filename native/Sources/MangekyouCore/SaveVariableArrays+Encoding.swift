@@ -3,10 +3,7 @@ import Foundation
 extension SaveVariableArrays {
     /// Rebuild a standalone CalVal section with live scalars and inline text objects.
     /// Keep opaque fields from the supplied template. Refuse unsupported live objects.
-    package static let visualPayloadTypes: Set<String> = ["img", "simg", "btn", "sbtn", "msg"]
-    package static let routineResultBindingKeys: Set<Data> = Set([
-        "resultint", "resultstr", "resultobj", "resultclkint", "resultsubint", "resultsubstr"
-    ].map { Data($0.utf8) })
+    package static let visualPayloadTypes: Set<String> = ["img", "simg", "btn", "sbtn", "msg", "theora"]
 
     static func generatedBindingType(_ key: Data, in storage: ScriptStorage,
                                     objectPayloads: [UInt64: Data] = [:]) -> (kind: UInt8, objectType: String)? {
@@ -33,13 +30,15 @@ extension SaveVariableArrays {
         if handles.allSatisfy({ storage.images[$0] != nil }),
            let first = storage.visualObjectTypes[handles[0]], ["img", "simg"].contains(first),
            handles.allSatisfy({ storage.visualObjectTypes[$0] == first }) { return (2, first) }
+        if handles.count == 1, storage.movies[handles[0]] != nil { return (2, "theora") }
         return nil
     }
 
     static func encodeCalValValues(template: Data, storage: ScriptStorage,
                                    newBindingKeys: Set<Data> = [],
-                                   objectPayloads: [UInt64: Data] = [:]) throws -> Data {
-        let arrays = try readCalVal(state: template, at: 0)
+                                   objectPayloads: [UInt64: Data] = [:],
+                                   slotHeaderVersion: Int32 = 10) throws -> Data {
+        let arrays = try readCalVal(state: template, at: 0, slotHeaderVersion: slotHeaderVersion)
         guard arrays.nextDecodedOffset == template.count, template.count <= SaveEnvelope.maxFileBytes else {
             throw ResourceError.rejected("save_scalar_template_boundary")
         }
@@ -121,6 +120,7 @@ extension SaveVariableArrays {
                     let objectType = asciiLower(record.textFields[1])
                     supported = !elements.isEmpty && elements.allSatisfy {
                         (objectType == "timer" && $0.timerPayload != nil) ||
+                        (objectType == "theora" && $0.reference.isEmpty && $0.theoraPayload != nil) ||
                         ((objectType == "list" || objectType == "table") && $0.reference.isEmpty && $0.payload != nil)
                     }
                 default: supported = false
@@ -171,6 +171,7 @@ extension SaveVariableArrays {
                 }
                 guard handles.allSatisfy({ handle in
                           if objectType == "msg" { return storage.messages[handle] != nil }
+                          if objectType == "theora" { return elements.count == 1 && storage.movies[handle] != nil }
                           if objectType == "btn" || objectType == "sbtn" {
                               return storage.buttons.contains(handle) && storage.visualObjectTypes[handle] == objectType
                           }
@@ -329,7 +330,7 @@ extension SaveVariableArrays {
             guard !names.contains(key), let binding = storage.global[key], !binding.elements.isEmpty,
                   binding.elements.count <= 4096,
                   let name = String(data: key, encoding: .utf8),
-                  name.range(of: #"^#?[a-z_][a-z_0-9]*$"#, options: .regularExpression) != nil else {
+                  name.range(of: #"^(?:#[a-z_0-9]+|[a-z_][a-z_0-9]*)$"#, options: .regularExpression) != nil else {
                 throw ResourceError.rejected("save_new_scalar_declaration_outside_profile")
             }
             guard let (kind, objectType) = generatedBindingType(key, in: storage, objectPayloads: objectPayloads) else {
@@ -399,7 +400,7 @@ extension SaveVariableArrays {
             let count = UInt32(arrays.records.count + newBindingKeys.count - removedBindingCount)
             withUnsafeBytes(of: count.littleEndian) { output.replaceSubrange(16..<20, with: $0) }
         }
-        let decoded = try readCalVal(state: output, at: 0)
+        let decoded = try readCalVal(state: output, at: 0, slotHeaderVersion: slotHeaderVersion)
         guard decoded.nextDecodedOffset == output.count else {
             throw ResourceError.rejected("save_scalar_encoding_boundary")
         }
@@ -428,6 +429,7 @@ extension SaveVariableArrays {
                     guard element.reference.isEmpty else { return false }
                     switch objectType {
                     case "msg": return element.messagePayload != nil
+                    case "theora": return elements.count == 1 && element.theoraPayload != nil
                     case "btn", "sbtn": return element.buttonPayload != nil
                     default: return element.imagePayload != nil
                     }

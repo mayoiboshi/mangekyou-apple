@@ -65,14 +65,14 @@ public struct ScriptCatalogSelectionManifestSummary: Encodable, Sendable {
 
 /// Host-supplied mapping. No PACK mount precedence is inferred from directory or filename order.
 public struct ScriptModuleCatalog: Sendable {
+    package var firstChinese: FirstChinesePatch?
     private static let maximumResourceReferences = 50_000
     public let entries: [ScriptModuleReference]
     private var indexedResourceKeys: Set<Data>?
     private var groups: [Data: [ScriptModuleReference]] = [:]
     private var physical: [Data: ScriptModuleReference] = [:]
     private var selections: [Data: Data] = [:]
-    private var nativeResourceSearchPrefixes: [String] = []
-    package var nativeResourceSearchPrefixCount: Int { nativeResourceSearchPrefixes.count }
+    fileprivate private(set) var savedSearchPrefixes: [String] = []
 
     public init(entries: [ScriptModuleReference], indexedResourceNames: [String]? = nil) throws {
         // A materialized catalogue includes media as well as script modules.
@@ -165,30 +165,8 @@ public struct ScriptModuleCatalog: Sendable {
 
     public func reference(forPhysical relative: String) -> ScriptModuleReference? { physical[Data(relative.utf8)] }
 
-    package mutating func setNativeResourceSearchPrefixes(_ rawPrefixes: [String]) throws {
-        guard rawPrefixes.count <= 64 else { throw ResourceError.rejected("native_resource_search_path_count") }
-        var prefixes: [String] = []
-        var seen = Set<Data>()
-        for raw in rawPrefixes {
-            guard raw.utf8.count <= 4096, !raw.contains("\0") else {
-                throw ResourceError.rejected("native_resource_search_path_bounds")
-            }
-            let path = raw.replacingOccurrences(of: "\\", with: "/")
-            let normalized = path.hasSuffix("/") ? String(path.dropLast()) : path
-            guard !normalized.isEmpty, !path.hasPrefix("/") else {
-                throw ResourceError.rejected("native_resource_search_path_outside_profile")
-            }
-            let key = try Self.key(normalized)
-            guard seen.insert(key).inserted else {
-                throw ResourceError.rejected("duplicate_native_resource_search_path")
-            }
-            prefixes.append(normalized + "/")
-        }
-        nativeResourceSearchPrefixes = prefixes
-    }
-
-    /// Resolve the script directory or literal path. Restored prefixes are checked
-    /// against both and require a unique path in the catalog.
+    /// Self-directory, literal logical name, then restored search prefixes.
+    /// All candidates stay inside the indexed catalogue.
     public func resourcePath(_ raw: String, currentSourceFile: String) throws -> String {
         let path = raw.replacingOccurrences(of: "\\", with: "/")
         if path.split(separator: "/", omittingEmptySubsequences: false).contains("..") {
@@ -203,44 +181,49 @@ public struct ScriptModuleCatalog: Sendable {
                 return relative
             }
         }
-        _ = try Self.key(raw)
+        let literalKey = try Self.key(raw)
         guard let source = reference(forPhysical: currentSourceFile) else { throw ResourceError.rejected("resource_current_module_not_in_catalog") }
         let parts = source.logicalPath.replacingOccurrences(of: "\\",with: "/").split(separator: "/")
-        if !nativeResourceSearchPrefixes.isEmpty {
-            var candidates: [String] = []
-            if parts.count > 1 {
-                let relative = parts.dropLast().joined(separator: "/") + "/" + path
-                if try Self.hasCataloguedResource(relative, groups: groups, indexedKeys: indexedResourceKeys) {
-                    candidates.append(relative)
-                }
-            }
-            for prefix in nativeResourceSearchPrefixes {
-                let candidate = prefix + path
-                if try Self.hasCataloguedResource(candidate, groups: groups, indexedKeys: indexedResourceKeys) {
-                    candidates.append(candidate)
-                }
-            }
-            if try Self.hasCataloguedResource(path, groups: groups, indexedKeys: indexedResourceKeys) {
-                candidates.append(path)
-            }
-            let unique = Dictionary(candidates.map { (Data(asciiLower($0).utf8), $0) }, uniquingKeysWith: { first, _ in first })
-            guard unique.count <= 1 else {
-                throw ResourceError.rejected("native_resource_search_path_ambiguity")
-            }
-            return unique.values.first ?? raw
-        }
         if parts.count > 1 {
             let relative = parts.dropLast().joined(separator: "/")+"/"+raw.replacingOccurrences(of: "\\",with: "/")
             let key = try Self.key(relative)
             if indexedResourceKeys?.contains(key) == true || groups[key] != nil { return relative }
         }
+        if groups[literalKey] == nil, indexedResourceKeys?.contains(literalKey) != true {
+            for prefix in savedSearchPrefixes {
+                let candidate = prefix + path
+                let key = try Self.key(candidate)
+                if groups[key] != nil || indexedResourceKeys?.contains(key) == true { return candidate }
+            }
+        }
         return raw
     }
 
-    private static func hasCataloguedResource(_ raw: String, groups: [Data: [ScriptModuleReference]],
-                                               indexedKeys: Set<Data>?) throws -> Bool {
-        let key = try Self.key(raw)
-        return groups[key] != nil || indexedKeys?.contains(key) == true
+    /// Saved visual names can be literal names resolved through the saved
+    /// search path. Prefer an already indexed literal and retain ambiguity
+    /// checks in resolve/readResource.
+    func savedVisualResourcePath(_ name: String, currentSourceFile: String) throws -> String {
+        if (try? variants(for: name).isEmpty) == false { return name }
+        if (try? isIndexed(name)) == true { return name }
+        return try resourcePath(name, currentSourceFile: currentSourceFile)
+    }
+
+    fileprivate mutating func setSavedSearchPrefixes(_ paths: [String]) throws -> Bool {
+        guard paths.count <= 256 else { throw ResourceError.rejected("saved_search_path_count") }
+        let prefixes = try paths.map { raw in
+            let normalized = raw.replacingOccurrences(of: "\\", with: "/")
+            guard normalized.hasSuffix("/"), normalized.utf8.count <= 1024 else {
+                throw ResourceError.rejected("saved_search_path_outside_profile")
+            }
+            _ = try Self.key(String(normalized.dropLast()))
+            return normalized
+        }
+        if prefixes.count == savedSearchPrefixes.count,
+           zip(prefixes, savedSearchPrefixes).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) {
+            return false
+        }
+        savedSearchPrefixes = prefixes
+        return true
     }
 
     func relativeResourcePath(_ raw: String, currentSourceFile: String) throws -> String {
@@ -364,6 +347,7 @@ private struct ScriptIncludeState {
 
 public struct ScriptRepository: Sendable {
     public var reportsMissingLocalResources = false
+    package var secondLocalization: SecondLocalization?
     public let directory: SafeDirectory
     public private(set) var catalog: ScriptModuleCatalog
     private var cache: [Data: ScriptProgram] = [:]
@@ -393,10 +377,29 @@ public struct ScriptRepository: Sendable {
     public let maximumBytes: Int
     public private(set) var pendingVariants: [ScriptModuleReference] = []
 
-    package mutating func setNativeResourceSearchPrefixes(_ prefixes: [String]) throws {
-        var updated = catalog
-        try updated.setNativeResourceSearchPrefixes(prefixes)
-        catalog = updated
+    mutating func restoreSavedSearchPaths(_ paths: [String], flag: UInt8) throws {
+        guard flag == 0 else { throw ResourceError.rejected("saved_search_path_flag_unsupported") }
+        if try catalog.setSavedSearchPrefixes(paths) {
+            // Include expansion uses the catalogue's path resolution.
+            cache.removeAll()
+            cacheOrder.removeAll()
+            cachedInstructionCount = 0
+        }
+    }
+
+    mutating func appendSearchPath(_ path: String) throws {
+        guard !path.isEmpty else { return }
+        let prefix = path.hasSuffix("/") || path.hasSuffix("\\") ? path : path + "/"
+        try restoreSavedSearchPaths(catalog.savedSearchPrefixes + [prefix], flag: 0)
+    }
+
+    mutating func removeSearchPath(_ path: String) throws {
+        guard path.utf8.count <= 1024 else { throw ResourceError.rejected("saved_search_path_outside_profile") }
+        let normalized = asciiLower(path.replacingOccurrences(of: "\\", with: "/"))
+        var paths = catalog.savedSearchPrefixes
+        guard let index = paths.firstIndex(where: { asciiLower($0).utf8.elementsEqual(normalized.utf8) }) else { return }
+        paths.remove(at: index)
+        try restoreSavedSearchPaths(paths, flag: 0)
     }
 
     public init(directory: SafeDirectory, catalog: ScriptModuleCatalog, maximumModules: Int = 512,
@@ -511,36 +514,6 @@ public struct ScriptRepository: Sendable {
             entry = try catalog.resolve(logical)
         }
         return entry
-    }
-
-    /// Return only a resource identity supplied and byte-verified by this
-    /// repository during the current run. Indexed media can be absent from the
-    /// script catalog while still having a pinned provider receipt.
-    package func verifiedSuppliedResourceReference(for logical: String,
-                                                   sourceFile: String,
-                                                   sourceSHA256: String) throws -> ScriptModuleReference? {
-        let logicalKey = try ScriptModuleCatalog.key(logical)
-        guard try catalog.isIndexed(logical),
-              let reference = suppliedResources[logicalKey],
-              try ScriptModuleCatalog.key(reference.logicalPath) == logicalKey,
-              reference.sourceFile == sourceFile,
-              reference.sourceSHA256 == sourceSHA256 else {
-            return nil
-        }
-        return reference
-    }
-
-    package func verifiedSuppliedResourceReference(sourceFile: String,
-                                                   sourceSHA256: String) -> ScriptModuleReference? {
-        var matches: [Data: ScriptModuleReference] = [:]
-        for reference in suppliedResources.values where reference.sourceFile == sourceFile &&
-            reference.sourceSHA256 == sourceSHA256 {
-            guard let key = try? ScriptModuleCatalog.key(reference.logicalPath),
-                  (try? catalog.isIndexed(reference.logicalPath)) == true else { continue }
-            matches[key] = reference
-        }
-        guard matches.count == 1 else { return nil }
-        return matches.values.first
     }
 
     private mutating func materializeIfPinned(_ reference: ScriptModuleReference) throws {
@@ -757,7 +730,9 @@ public struct ScriptRepository: Sendable {
             guard state.records <= 200_000 else { throw ResourceError.rejected("include_expanded_record_limit") }
             output.append(record)
             guard record.kind == .include else { continue }
-            var path = (record.identifier ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            // QLIE include directives (e.g. Title 01 avgsystem.s:12 `AvgSystem_ImageObj\tect.s`) ignore ASCII tabs.
+            var path = String((record.identifier ?? "").unicodeScalars.filter { $0.value != 9 })
+                .trimmingCharacters(in: CharacterSet(charactersIn: " "))
             let once = path.hasPrefix("!")
             if once { path.removeFirst() }
             guard !path.isEmpty, !path.contains("//"), !path.contains("\"") else { throw ResourceError.rejected("include_path_shape_outside_profile") }
