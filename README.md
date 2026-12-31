@@ -6,6 +6,8 @@
 
 第二作《勿忘草与永远的少女》的补丁、操作和进度说明见[第二作 macOS 播放器](native/Sources/Titles/Title02/README.md)。
 
+第三作《神が造りたもうた少女たち》使用独立的 V5 运行时（`MANGEKYOU_RUNTIME=v5`），配置、构建和存档边界见[第三作 macOS 播放器](native/Sources/Titles/Title03/README.md)。本机已通过四条路线的加速与游戏内快进检查（设备静音）；正常速度整线游玩、Windows 存档互通及原版视听等价仍为未验证。
+
 **第五作 macOS GUI 已在本机完成四条路线验收。** 2026-12-27，A17 构建的 K、R、M、KR 四线各从空档连续运行到结局，返回标题并正常退出，再用独立进程冷读系统档。测试时将最终输出静音。Windows 原版同时刻画面和混音仍待核对。
 
 第五作的桌面构建、操作和存档说明见[第五作 macOS 播放器](native/Sources/Titles/Title05/README.md)。下方的通用游戏库和构建命令沿用第四作配置。
