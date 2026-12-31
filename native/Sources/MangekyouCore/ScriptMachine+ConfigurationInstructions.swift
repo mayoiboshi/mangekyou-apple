@@ -76,20 +76,6 @@ extension ScriptMachine {
         step.action = "label_read_status_context_candidate"
     }
 
-    mutating func queryMovieDecoder(_ step: inout ScriptStep) throws {
-        // The second-title movie helper tests cfg.?md before the load call.
-        // Use the installed configuration; missing data is not a skip request.
-        try step.record.arity(0)
-        guard try step.storage.requireTableScope() == [ScriptStorage.configHandle],
-              let raw = try step.storage.configuration?.value(for: "MovieDecoder"),
-              let decoder = ScriptExpression.integerTextCache(raw), (0...2).contains(decoder) else {
-            throw ResourceError.rejected("movie_decoder_query_outside_profile")
-        }
-        step.storage.clearResultBindings()
-        try step.storage.resultInteger(decoder)
-        step.action = "config_movie_decoder_query_candidate"
-    }
-
     mutating func queryAutoPlay(_ step: inout ScriptStep, command: String) throws {
         let record = step.record
         try record.arity(0)

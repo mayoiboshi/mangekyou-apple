@@ -74,61 +74,10 @@ extension ScriptMachine {
         step.action = "text_prefix_call_candidate"
     }
 
-    /// Second-title include_route.s registers a pair of command prefixes
-    /// with an inline route number and a pair of tail jumps. Resolve only
-    /// the registered forms, retaining the caller's source and frame.
-    private mutating func applyRouteTag(_ step: inout ScriptStep, tag: String) throws -> Bool {
-        let stem: String
-        let target: String
-        let numbered: Bool
-        switch asciiLower(tag) {
-        case "selectset1": (stem,target,numbered) = ("selectset","@@!avg_selectsetcommand",true)
-        case "branch1": (stem,target,numbered) = ("branch","@@!avg_branchcommand",true)
-        case "selectjmp": (stem,target,numbered) = ("selectjmp","@@!avg_selectflagjmp",false)
-        case "branchjmp": (stem,target,numbered) = ("branchjmp","@@!avg_branchjmp",false)
-        default: return false
-        }
-        let key = Data(("^" + stem).utf8)
-        guard step.record.fields.isEmpty, let rule = step.storage.replacementRules[key] else {
-            throw ResourceError.rejected("route_tag_registration_missing")
-        }
-        let opcode = numbered ? "sub" : "jmp"
-        var fields = rule.value.components(separatedBy: ",")
-        guard fields.count >= 3, asciiLower(fields.removeFirst()) == "\\" + opcode,
-              asciiLower(fields[0]) == target, asciiLower(fields[1]) == "self" else {
-            throw ResourceError.rejected("route_tag_expansion_outside_profile")
-        }
-        if numbered {
-            guard fields.count == 4, asciiLower(fields[2]) == "selffilename", fields[3].isEmpty else {
-                throw ResourceError.rejected("route_tag_argument_shape")
-            }
-            fields[3] = String(tag.dropFirst(stem.count))
-        } else {
-            if fields.count == 3 && fields[2].isEmpty { fields.removeLast() }
-            guard fields.count == 2 else { throw ResourceError.rejected("route_jump_argument_shape") }
-        }
-        let original = step.record
-        let operands = fields.map { ScriptField(raw: $0, key: nil, value: $0, location: original.location) }
-        let record = ScriptRecord(kind: .command, command: opcode, identifier: nil,
-            fields: operands, location: original.location, lineCount: original.lineCount)
-        var expansion = ScriptStep(record: record, storage: step.storage, repository: step.repository,
-            nextProgram: step.nextProgram, next: step.next)
-        try callOrJump(&expansion, command: opcode)
-        if numbered {
-            expansion.storage.frames[expansion.storage.frames.count-1].completedLineReturnCandidate = true
-        }
-        step.storage = expansion.storage
-        step.repository = expansion.repository
-        step.next = expansion.next
-        step.nextProgram = expansion.nextProgram
-        step.action = numbered ? "route_tag_call_candidate" : "route_tag_jump_candidate"
-        return true
-    }
-
     mutating func applyLineTag(_ step: inout ScriptStep) throws {
         let record = step.record
         if step.storage.isTitle02, step.storage.replacementEnabled, let tag = record.command,
-           try applyRouteTag(&step, tag: tag) { return }
+           try applySecondRouteTag(&step, tag: tag) { return }
         guard step.storage.replacementEnabled, let raw = record.command, record.fields.count <= 16,
               let rule = step.storage.replacementRules[Data(asciiLower("^" + raw).utf8)] else {
             throw ResourceError.rejected("unsupported_record_line_tag")

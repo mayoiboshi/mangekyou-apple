@@ -51,9 +51,8 @@ extension ScriptMachine {
                 byteOffset: 0, byteLength: data.count, rangeSHA256: data.sha256Hex, lineNumber: 1)
         }
         if configuration && step.storage.isTitle02 {
-            guard references[0]?.sourceSHA256 == SecondTitleProfile.configKnobSHA,
-                  let track = references[1], let width = SecondTitleProfile.configTracks[track.sourceSHA256],
-                  hitTrackSize == SIMD2(width,32) else { throw ResourceError.rejected("second_slider_identity") }
+            guard SecondTitleProfile.isSettingsTrack(knob: references[0], track: references[1], size: hitTrackSize)
+            else { throw ResourceError.rejected("second_slider_identity") }
         }
         var bar = ScriptStorage.BarObject(resources: references, resourceLoadMode: mode)
         bar.hitTrackSize = hitTrackSize

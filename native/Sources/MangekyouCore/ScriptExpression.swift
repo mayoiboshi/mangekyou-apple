@@ -157,16 +157,8 @@ public indirect enum ScriptExpression: Sendable {
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
             }
-            // The second title compares ExtraMode with an integer and a
-            // character result with empty text. Keep these conversions out
-            // of the shared strict expression dialect.
-            if secondTitleComparisons, op == "==" || op == "!=" {
-                switch (av, bv) {
-                case (.integer(let number), .string(let text)), (.string(let text), .integer(let number)):
-                    let equal = Self.integerTextCache(text).map { $0 == number } ?? (text == String(number))
-                    return .integer((op == "==" ? equal : !equal) ? 1 : 0)
-                default: break
-                }
+            if secondTitleComparisons, let result = Self.secondComparison(av, op, bv) {
+                return result
             }
             guard let left = av.integer, let right = bv.integer else { throw ResourceError.rejected("unverified_string_or_object_operator") }
             let value: Int32

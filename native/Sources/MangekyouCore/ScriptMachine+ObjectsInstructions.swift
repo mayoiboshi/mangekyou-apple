@@ -351,9 +351,7 @@ extension ScriptMachine {
                 // that same empty, unlocked path list, preserving any imported
                 // log values or a lock already set by a script.
                 if step.storage.isTitle02, step.storage.fileLogLocked == nil,
-                   step.storage.fileLogPaths.isEmpty, record.location.sourceFile == "data7.pack/avg/avgsystem.s",
-                   record.location.sourceSHA256 == "de91054ea831fda5ec9607c1e4af1d367478c23c24bd80b38781aaae709c2499",
-                   record.location.lineNumber == 77 {
+                   step.storage.fileLogPaths.isEmpty, SecondTitleProfile.isInitialFileRegistration(record.location) {
                     step.storage.fileLogLocked = false
                 }
                 // 0x5b17dc normalizes and adds only absent paths.

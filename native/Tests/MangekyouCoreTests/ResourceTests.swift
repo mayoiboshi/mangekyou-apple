@@ -6,6 +6,30 @@ import ImageIO
 @testable import MangekyouMedia
 
 final class ResourceTests: XCTestCase {
+    func testSecondClipMemberAndFractionalLoopBoundary() throws {
+        let member = Data([2, 3, 4])
+        let container = Data([1]) + member + Data([5])
+        let source = ScriptLocation(sourceFile: "data3.pack/image/fixture.b", sourceSHA256: container.sha256Hex,
+                                    byteOffset: 0, byteLength: container.count, rangeSHA256: container.sha256Hex,
+                                    lineNumber: 0)
+        let description = """
+            {"offset":1,"bytes":3,"width":1280,"height":720,"numerator":30000,"denominator":1001,
+             "frames":30,"loop":1001,"sha":"\(member.sha256Hex)"}
+            """
+        let clip = try JSONDecoder().decode(SecondClip.self, from: Data(description.utf8))
+        XCTAssertEqual(try clip.payload(in: container, source: source), member)
+        XCTAssertThrowsError(try clip.payload(in: Data([1, 2, 9, 4]), source: source))
+        XCTAssertThrowsError(try clip.payload(in: Data([1, 2]), source: source))
+        try clip.validate(width: 1280, height: 720, numerator: 30000, denominator: 1001)
+        XCTAssertThrowsError(try clip.validate(width: 1280, height: 720, numerator: 30, denominator: 1))
+        XCTAssertEqual(clip.sample(at: -1).index, 0)
+        XCTAssertEqual(clip.sample(at: 33).index, 0)
+        XCTAssertEqual(clip.sample(at: 34).index, 1)
+        XCTAssertEqual(clip.sample(at: 1000).index, 29)
+        XCTAssertEqual(clip.sample(at: 1001).cycle, 1)
+        XCTAssertEqual(clip.sample(at: 1001).index, 0)
+    }
+
     func testSubtractiveRainSaturatesWeightedLanesWithoutChangingAdditiveBlend() {
         let pixel = SIMD4<UInt8>(64, 30, 255, 128)
         let target = SIMD4<UInt8>(250, 25, 70, 255)

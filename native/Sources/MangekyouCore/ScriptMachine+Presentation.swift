@@ -785,11 +785,6 @@ extension ScriptMachine {
         package var voice: String = ""
     }
 
-    package var secondReadingHistory: [DialogueHistoryLine] {
-        guard storage.isTitle02 else { return recentDialogueHistory }
-        return storage.dialogueLogEntries.map { .init(speaker:$0.speaker,text:$0.text,voice:$0.voice) }
-    }
-
     public var recentDialogueHistory: [DialogueHistoryLine] {
         storage.dialogueLogEntries.suffix(256).map { .init(speaker: $0.speaker, text: $0.text) }
     }

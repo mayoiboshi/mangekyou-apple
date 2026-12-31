@@ -14,8 +14,7 @@ extension ScriptMachine {
               let site = playbackStatus.currentLocation, let callback = researchStopCallbackLocation,
               callback.sourceSHA256 == site.sourceSHA256,
               (site.sourceSHA256 == sha && site.lineNumber == 199 && callback.lineNumber == 285) ||
-                (storage.isTitle02 && site.sourceSHA256 == SecondTitleProfile.viewerSHA &&
-                    site.lineNumber == 183 && callback.lineNumber == 269) else {
+                (storage.isTitle02 && SecondTitleProfile.isAlbumViewer(site) && callback.lineNumber == 269) else {
             throw ResourceError.rejected("album_viewer_key_outside_profile")
         }
         try dispatchStopCallback()

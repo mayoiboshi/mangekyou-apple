@@ -93,11 +93,9 @@ extension ScriptMachine {
                 evaluated = .integer(1)
                 continue
             }
-            // Inferred for the two ?skp checks in this edition's custom
-            // callback. A bare bang remains invalid in the general parser.
-            let skipFlagCheck = candidate.isTitle02 && command == "if" && raw == "ResultInt[0]==!"
-                && record.location.sourceFile.hasSuffix("/avg/imoscripter_custom.s")
-            let expression = try calculationExpression(skipFlagCheck ? "ResultInt[0]==1" : raw)
+            let operand = candidate.isTitle02
+                ? SecondTitleProfile.condition(raw, command: command, site: record.location) : raw
+            let expression = try calculationExpression(operand)
             if command == "if", case .binary("=",_,_) = expression { throw ResourceError.rejected("assignment_condition_outside_profile") }
             // Carry an already verified sound reference through a
             // direct alias copy; never evaluate an index twice.
