@@ -4,11 +4,149 @@ import CoreGraphics
 import MangekyouCore
 
 public struct ScriptImageRecipe: Decodable, Sendable {
-    let entriesByContainer: [String: [ImageMemberRecipe]]
+    private final class RecipeStore: @unchecked Sendable {
+        let lock = NSLock()
+        let dynamicEnabled: Bool
+        let dynamicLoader: (@Sendable (String) throws -> Data)?
+        var entriesByContainer: [String: [ImageMemberRecipe]]
+        var texturesByContainer: [String: [Int: ImageMemberRecipe]]
+        var validTimelines: [String: [Int: [[MotionKey]]]]
+        var validClockTimelines: [String: [Int: [[ImageLayerClockKey]]]]
+        var attemptedDigests: Set<String> = []
 
-    let texturesByContainer: [String: [Int: ImageMemberRecipe]]
-    let validTimelines: [String: [Int: [[MotionKey]]]]
-    let validClockTimelines: [String: [Int: [[ImageLayerClockKey]]]]
+        init(entries: [ImageMemberRecipe],
+             dynamicEnabled: Bool = false,
+             dynamicLoader: (@Sendable (String) throws -> Data)? = nil) {
+            self.dynamicEnabled = dynamicEnabled
+            self.dynamicLoader = dynamicLoader
+            let grouped = Dictionary(grouping: entries, by: \.container_sha256)
+            self.entriesByContainer = grouped
+            self.validClockTimelines = Self.buildValidClockTimelines(grouped)
+            self.texturesByContainer = Self.buildTexturesByContainer(grouped)
+            self.validTimelines = Self.buildValidTimelines(grouped)
+        }
+
+        private static func buildValidClockTimelines(
+            _ grouped: [String: [ImageMemberRecipe]]
+        ) -> [String: [Int: [[ImageLayerClockKey]]]] {
+            grouped.compactMapValues { members in
+                members.first { $0.motion_clock_timelines != nil }?.motion_clock_timelines?.filter { _, layers in
+                    (1...256).contains(layers.count) && layers.allSatisfy { layer in
+                        (1...255).contains(layer.count) && (layer.first?.time ?? -1) >= 0 &&
+                            zip(layer, layer.dropFirst()).allSatisfy { $0.time < $1.time } &&
+                            layer.allSatisfy { $0.time_control_inputs?.count == 4 }
+                    }
+                }
+            }
+        }
+
+        private static func buildTexturesByContainer(
+            _ grouped: [String: [ImageMemberRecipe]]
+        ) -> [String: [Int: ImageMemberRecipe]] {
+            grouped.mapValues { members in
+                var unique: [Int: ImageMemberRecipe] = [:]
+                var ambiguous: Set<Int> = []
+                for member in members {
+                    guard let slot = member.image_slot, slot >= 0, !ambiguous.contains(slot) else { continue }
+                    if unique.updateValue(member, forKey: slot) != nil {
+                        unique.removeValue(forKey: slot)
+                        ambiguous.insert(slot)
+                    }
+                }
+                return unique
+            }
+        }
+
+        private static func buildValidTimelines(
+            _ grouped: [String: [ImageMemberRecipe]]
+        ) -> [String: [Int: [[MotionKey]]]] {
+            grouped.compactMapValues { members in
+                members.first { $0.motion_timelines != nil }?.motion_timelines?.filter { _, layers in
+                    (1...256).contains(layers.count) && layers.allSatisfy { layer in
+                        (1...255).contains(layer.count) && (layer.first?.time ?? -1) >= 0 &&
+                            zip(layer, layer.dropFirst()).allSatisfy { $0.time < $1.time }
+                    }
+                }
+            }
+        }
+
+        func insert(entries: [ImageMemberRecipe], for digest: String) {
+            let grouped = Dictionary(grouping: entries, by: \.container_sha256)
+            let clocks = Self.buildValidClockTimelines(grouped)
+            let textures = Self.buildTexturesByContainer(grouped)
+            let timelines = Self.buildValidTimelines(grouped)
+            lock.lock()
+            defer { lock.unlock() }
+            attemptedDigests.insert(digest)
+            for (k, v) in grouped where entriesByContainer[k] == nil {
+                entriesByContainer[k] = v
+            }
+            for (k, v) in clocks where validClockTimelines[k] == nil {
+                validClockTimelines[k] = v
+            }
+            for (k, v) in textures where texturesByContainer[k] == nil {
+                texturesByContainer[k] = v
+            }
+            for (k, v) in timelines where validTimelines[k] == nil {
+                validTimelines[k] = v
+            }
+        }
+    }
+
+    private let store: RecipeStore
+
+    var entriesByContainer: [String: [ImageMemberRecipe]] {
+        if !store.dynamicEnabled { return store.entriesByContainer }
+        store.lock.lock()
+        defer { store.lock.unlock() }
+        return store.entriesByContainer
+    }
+
+    var texturesByContainer: [String: [Int: ImageMemberRecipe]] {
+        if !store.dynamicEnabled { return store.texturesByContainer }
+        store.lock.lock()
+        defer { store.lock.unlock() }
+        return store.texturesByContainer
+    }
+
+    var validTimelines: [String: [Int: [[MotionKey]]]] {
+        if !store.dynamicEnabled { return store.validTimelines }
+        store.lock.lock()
+        defer { store.lock.unlock() }
+        return store.validTimelines
+    }
+
+    var validClockTimelines: [String: [Int: [[ImageLayerClockKey]]]] {
+        if !store.dynamicEnabled { return store.validClockTimelines }
+        store.lock.lock()
+        defer { store.lock.unlock() }
+        return store.validClockTimelines
+    }
+
+    func ensureParsed(data: Data, digest: String) {
+        guard store.dynamicEnabled, AbmpContainerParser.isAbmp(data) else { return }
+        store.lock.lock()
+        let alreadyHandled = store.entriesByContainer[digest] != nil || store.attemptedDigests.contains(digest)
+        store.lock.unlock()
+        guard !alreadyHandled else { return }
+        let entries = (try? AbmpRecipeBuilder.buildRecipes(from: data)) ?? []
+        store.insert(entries: entries, for: digest)
+    }
+
+    func ensureParsed(container: ScriptLocation) {
+        guard store.dynamicEnabled, let loader = store.dynamicLoader else { return }
+        let digest = container.sourceSHA256
+        store.lock.lock()
+        let alreadyHandled = store.entriesByContainer[digest] != nil || store.attemptedDigests.contains(digest)
+        store.lock.unlock()
+        guard !alreadyHandled else { return }
+        guard let data = try? loader(container.sourceFile),
+              ImageMemberRecipe.digest(data) == digest else {
+            store.insert(entries: [], for: digest)
+            return
+        }
+        ensureParsed(data: data, digest: digest)
+    }
 
     private final class DimensionsCache: @unchecked Sendable {
         final class Entry {
@@ -30,57 +168,30 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     private let dimensionsCache = DimensionsCache()
 
     public init() {
-        entriesByContainer = [:]
-        validTimelines = [:]
-        validClockTimelines = [:]
-        texturesByContainer = [:]
+        store = RecipeStore(entries: [])
+    }
+
+    public init(dynamicLoader: (@Sendable (String) throws -> Data)? = nil) {
+        store = RecipeStore(entries: [], dynamicEnabled: true, dynamicLoader: dynamicLoader)
     }
 
     public init(from decoder: Decoder) throws {
         let entries = try decoder.singleValueContainer().decode([ImageMemberRecipe].self)
-        let grouped = Dictionary(grouping: entries, by: \.container_sha256)
-        entriesByContainer = grouped
-        validClockTimelines = grouped.compactMapValues { members in
-            members.first { $0.motion_clock_timelines != nil }?.motion_clock_timelines?.filter { _, layers in
-                (1...256).contains(layers.count) && layers.allSatisfy { layer in
-                    (1...255).contains(layer.count) && (layer.first?.time ?? -1) >= 0 &&
-                        zip(layer, layer.dropFirst()).allSatisfy { $0.time < $1.time } &&
-                        layer.allSatisfy { $0.time_control_inputs?.count == 4 }
-                }
-            }
-        }
-        texturesByContainer = grouped.mapValues { members in
-            var unique: [Int: ImageMemberRecipe] = [:]
-            var ambiguous: Set<Int> = []
-            for member in members {
-                guard let slot = member.image_slot, slot >= 0, !ambiguous.contains(slot) else { continue }
-                if unique.updateValue(member, forKey: slot) != nil {
-                    unique.removeValue(forKey: slot)
-                    ambiguous.insert(slot)
-                }
-            }
-            return unique
-        }
-        validTimelines = grouped.compactMapValues { members in
-            members.first { $0.motion_timelines != nil }?.motion_timelines?.filter { _, layers in
-                (1...256).contains(layers.count) && layers.allSatisfy { layer in
-                    (1...255).contains(layer.count) && (layer.first?.time ?? -1) >= 0 &&
-                        zip(layer, layer.dropFirst()).allSatisfy { $0.time < $1.time }
-                }
-            }
-        }
+        store = RecipeStore(entries: entries)
     }
 
     public func motionKeyTypes(_ container: ScriptLocation, selectedMember: Int32) -> [Int32]? {
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
         return entriesByContainer[container.sourceSHA256]?.first(where: {
             $0.motion_key_types != nil
         })?.motion_key_types?[Int(selectedMember)]
     }
 
     public func embeddedTexture(_ container: ScriptLocation, slot: Int32) -> (name: String, hasZeroAnchorOffset: Bool, size: CGSize?, location: ScriptLocation)? {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let member = texturesByContainer[container.sourceSHA256]?[Int(slot)],
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let member = texturesByContainer[container.sourceSHA256]?[Int(slot)],
               let name = member.name else { return nil }
         let size: CGSize?
         if let width = member.width, let height = member.height,
@@ -95,8 +206,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     package func hasTinyAnchorOffsetCandidate(_ container: ScriptLocation, slot: Int32) -> Bool {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let words = texturesByContainer[container.sourceSHA256]?[Int(slot)]?.image_anchor_words else { return false }
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return false }
+        ensureParsed(container: container)
+        guard let words = texturesByContainer[container.sourceSHA256]?[Int(slot)]?.image_anchor_words else { return false }
         return Self.isTinyAnchorOffsetCandidate(words)
     }
 
@@ -109,6 +221,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     package func hasNamedMessageSurface(_ container: ScriptLocation) -> Bool {
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return false }
+        ensureParsed(container: container)
         return entriesByContainer[container.sourceSHA256]?.contains {
             $0.name?.lowercased().hasPrefix("*messurface") == true
         } == true
@@ -122,6 +235,15 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             public let output_b2: Int32
             public let key_c8: Int32
             public let key_cc: Int32
+
+            init(layout: String, outputB1: Int32, outputAC: Int32, outputB2: Int32, keyC8: Int32, keyCC: Int32) {
+                self.layout = layout
+                self.output_b1 = outputB1
+                self.output_ac = outputAC
+                self.output_b2 = outputB2
+                self.key_c8 = keyC8
+                self.key_cc = keyCC
+            }
         }
         public let time: Int32
         public let type: Int32
@@ -156,6 +278,12 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             let value: Int32
 
             var isLiteralTime: Bool { (0..<0x10000000).contains(value) }
+
+            init(action: Int32, mode: UInt8, value: Int32) {
+                self.action = action
+                self.mode = mode
+                self.value = value
+            }
         }
         let nested_motion_input: NestedMotionInput?
         let nested_literal_draw_state: Bool?
@@ -167,6 +295,14 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             let additive: UInt32
             let multiplier: UInt32
             let transfer: Int32?
+
+            init(mode: UInt8, strength: Int32, additive: UInt32, multiplier: UInt32, transfer: Int32? = nil) {
+                self.mode = mode
+                self.strength = strength
+                self.additive = additive
+                self.multiplier = multiplier
+                self.transfer = transfer
+            }
         }
         let nested_color_curve: NestedColorCurve?
         let nested_mask_mode: UInt32?
@@ -195,6 +331,64 @@ public struct ScriptImageRecipe: Decodable, Sendable {
             case time_control_inputs, nested_motion_input, nested_literal_draw_state, nested_literal_draw_state_at_key
             case nested_color_curve, nested_mask_mode, type20_input, particle_raster_mode
         }
+
+        init(time: Int32,
+             type: Int32,
+             offset: Int,
+             dualTextureRawInputs: DualTextureRawInputs? = nil,
+             blend: Int32? = nil,
+             sampling: UInt8? = nil,
+             type1ColorInputs: [UInt32]? = nil,
+             type4ColorInputs: [UInt32]? = nil,
+             type11ColorInputs: [Int32]? = nil,
+             textureNumbers: [Int32]? = nil,
+             sourceAreas: [[Int32]]? = nil,
+             transformFields: [String: Int32]? = nil,
+             anchorRatioInputs: [Int32]? = nil,
+             literalOpacityInput: UInt8? = nil,
+             opacityModeInput: UInt8? = nil,
+             sourceAreaModeInput: UInt8? = nil,
+             sourceAreaInterpolationFlag: Bool? = nil,
+             sourceAreaStrengthInput: Int32? = nil,
+             positionModeInput: UInt8? = nil,
+             positionStrengthInput: Int32? = nil,
+             timeControlInputs: [Int32]? = nil,
+             nestedMotionInput: NestedMotionInput? = nil,
+             nestedLiteralDrawState: Bool? = nil,
+             nestedLiteralDrawStateAtKey: Bool? = nil,
+             nestedColorCurve: NestedColorCurve? = nil,
+             nestedMaskMode: UInt32? = nil,
+             type20Input: Type20Motion.Input? = nil,
+             particleRasterMode: Type20Motion.RasterMode? = nil) {
+            self.time = time
+            self.type = type
+            self.offset = offset
+            self.dual_texture_raw_inputs = dualTextureRawInputs
+            self.blend = blend
+            self.sampling = sampling
+            self.type1_color_inputs = type1ColorInputs
+            self.type4_color_inputs = type4ColorInputs
+            self.type11_color_inputs = type11ColorInputs
+            self.texture_numbers = textureNumbers
+            self.source_areas = sourceAreas
+            self.transform_fields = transformFields
+            self.anchor_ratio_inputs = anchorRatioInputs
+            self.literal_opacity_input = literalOpacityInput
+            self.opacity_mode_input = opacityModeInput
+            self.source_area_mode_input = sourceAreaModeInput
+            self.source_area_interpolation_flag = sourceAreaInterpolationFlag
+            self.source_area_strength_input = sourceAreaStrengthInput
+            self.position_mode_input = positionModeInput
+            self.position_strength_input = positionStrengthInput
+            self.time_control_inputs = timeControlInputs
+            self.nested_motion_input = nestedMotionInput
+            self.nested_literal_draw_state = nestedLiteralDrawState
+            self.nested_literal_draw_state_at_key = nestedLiteralDrawStateAtKey
+            self.nested_color_curve = nestedColorCurve
+            self.nested_mask_mode = nestedMaskMode
+            self.type20_input = type20Input
+            self.particle_raster_mode = particleRasterMode
+        }
     }
 
     public func hasNoActiveDrawKey(_ container: ScriptLocation, selectedMember: Int32, time: Int32) -> Bool {
@@ -204,8 +398,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func motionKeys(_ container: ScriptLocation, selectedMember: Int32, time: Int32) -> [MotionKey]? {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
         return sampleMotion(layers, container: container, selectedMember: selectedMember, time: Double(time))
     }
 
@@ -227,8 +422,11 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         guard container.sourceSHA256 == Self.noiseMovieDigest,
               container.rangeSHA256 == container.sourceSHA256,
               container.byteOffset == 0, container.byteLength == data.count,
-              ImageMemberRecipe.digest(data) == container.sourceSHA256,
-              let member = texturesByContainer[container.sourceSHA256]?[1],
+              ImageMemberRecipe.digest(data) == container.sourceSHA256 else {
+            throw ResourceError.rejected("imoavi_noise_frame_outside_profile")
+        }
+        ensureParsed(data: data, digest: container.sourceSHA256)
+        guard let member = texturesByContainer[container.sourceSHA256]?[1],
               member.format == "IMOAVI", let frames = member.imoavi_frame_references,
               frames.count == 30, frames.indices.contains(index) else {
             throw ResourceError.rejected("imoavi_noise_frame_outside_profile")
@@ -253,8 +451,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         let decodedTimes = layerTimes.map { Float(bitPattern: UInt32(bitPattern: $0)) }
         guard layerTimes.count == 256,
               decodedTimes.allSatisfy({ $0.isFinite && (0...16_777_216).contains($0) }),
-              container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)],
+              container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)],
               layers.count <= layerTimes.count else { return nil }
         return sampleMotion(layers, container: container, selectedMember: selectedMember, time: 0,
                             savedLayerTimes: decodedTimes.map(Double.init))
@@ -269,8 +468,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         guard (1...100_000).contains(delta), layerTimes.count == 256, auxiliary.count == 256,
               layerTimes.allSatisfy({ (0...exactLimit).contains($0) }),
               auxiliary.allSatisfy({ (0...exactLimit).contains($0) }),
-              container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
+              container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
         var times = layerTimes, remaining = auxiliary
         for (index, layer) in layers.enumerated() {
             let current = times[index]
@@ -335,14 +535,16 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     /// Preserve the original layer clock's fractional part for geometry sampling.
     public func motionKeysAtFractionalTime(_ container: ScriptLocation, selectedMember: Int32, time: Float) -> [MotionKey]? {
-        guard time.isFinite, container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
+        guard time.isFinite, container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = validTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
         return sampleMotion(layers, container: container, selectedMember: selectedMember, time: Double(time))
     }
 
     package func samplePartialMotion(_ container: ScriptLocation, selectedMember: Int32, time: Int32) -> [MotionKey]? {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let layers = entriesByContainer[container.sourceSHA256]?.first(where: {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = entriesByContainer[container.sourceSHA256]?.first(where: {
                   $0.partial_motion_timelines != nil
               })?.partial_motion_timelines?[Int(selectedMember)],
               (1...256).contains(layers.count), layers.allSatisfy({ layer in
@@ -355,6 +557,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     public func isNonDrawingMotion(_ container: ScriptLocation, selectedMember: Int32?) -> Bool {
         guard let selectedMember, selectedMember >= 0, container.byteOffset == 0,
               container.sourceSHA256 == container.rangeSHA256 else { return false }
+        ensureParsed(container: container)
         if let tracks = validTimelines[container.sourceSHA256]?[Int(selectedMember)] {
             // A temporary type-0 interval does not disable the whole action.
             return tracks.allSatisfy { $0.allSatisfy { $0.type == 0 } }
@@ -375,6 +578,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     public func staticRasterPayload(_ data: Data, sourceFile: String, selectedMember: Int32?) throws -> Data {
         guard data.starts(with: Data("abmp12".utf8)) else { return data }
         let digest = ImageMemberRecipe.digest(data)
+        ensureParsed(data: data, digest: digest)
         let members = entriesByContainer[digest] ?? []
         // The audited text effect's def action holds one full-size opaque
         // raster at the host origin until its type-0 keys at tick 1000.
@@ -460,7 +664,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         guard textureSlot == 0 || textureSlot == 1 else {
             throw ResourceError.rejected("choice_button_texture_slot_unmapped")
         }
-        let members = entriesByContainer[ImageMemberRecipe.digest(data)] ?? []
+        let digest = ImageMemberRecipe.digest(data)
+        ensureParsed(data: data, digest: digest)
+        let members = entriesByContainer[digest] ?? []
         let name = textureSlot == 1 ? "選択肢_on.png" : "選択肢_off.png"
         let matches = members.filter { $0.name == name && $0.format == "PNG" }
         guard matches.count == 1, let member = matches.first else {
@@ -485,6 +691,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         }
         guard data.starts(with: Data("abmp12".utf8)) else { return nil }
         let digest = ImageMemberRecipe.digest(data)
+        ensureParsed(data: data, digest: digest)
         let members = entriesByContainer[digest] ?? []
         guard members.count == 2, members.allSatisfy({ $0.format == "PNG" }),
               let background = members.first(where: { $0.name == backgroundName }),
@@ -519,6 +726,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     private func decodeDimensions(_ data: Data, digest: String) throws -> (Int, Int, Int) {
         if data.starts(with: Data("abmp12".utf8)) {
+            ensureParsed(data: data, digest: digest)
             let members = entriesByContainer[digest] ?? []
             guard (1...128).contains(members.count) else {
                 throw ResourceError.rejected(
@@ -595,6 +803,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func member(_ container: ScriptLocation, _ name: String) throws -> (offset: Int, length: Int, sha256: String)? {
+        ensureParsed(container: container)
         let matches = entriesByContainer[container.sourceSHA256]?.filter { $0.name == name } ?? []
         guard !matches.isEmpty else { return nil }
         guard matches.count == 1, let member = matches.first,
@@ -607,30 +816,35 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func extendedValues(_ container: ScriptLocation) -> [Int: Int32]? {
-        entriesByContainer[container.sourceSHA256]?.first { $0.extended_scalar_values != nil }?.extended_scalar_values
+        ensureParsed(container: container)
+        return entriesByContainer[container.sourceSHA256]?.first { $0.extended_scalar_values != nil }?.extended_scalar_values
     }
 
     package func motionUpdateThreshold(_ container: ScriptLocation) -> Int32? {
-        entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_update_threshold).first?.effective_value
+        ensureParsed(container: container)
+        return entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_update_threshold).first?.effective_value
     }
 
     public func motionDurationInputs(_ container: ScriptLocation) -> (duration: Int32, loopStart: Int32)? {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let input = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_duration_inputs).first else {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let input = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_duration_inputs).first else {
             return nil
         }
         return (input.duration, input.loop_start)
     }
 
     public func motionCanvasInputs(_ container: ScriptLocation) -> (width: Int32, height: Int32)? {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let input = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_canvas_inputs).first,
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let input = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_canvas_inputs).first,
               let width = Int32(exactly: input.width), let height = Int32(exactly: input.height) else { return nil }
         return (width, height)
     }
 
     public func motionNames(_ container: ScriptLocation) -> [String]? {
-        entriesByContainer[container.sourceSHA256]?.first { $0.motion_name_candidates != nil }?.motion_name_candidates
+        ensureParsed(container: container)
+        return entriesByContainer[container.sourceSHA256]?.first { $0.motion_name_candidates != nil }?.motion_name_candidates
     }
 
     public func memoLines(_ container: ScriptLocation) -> [String]? {
@@ -639,8 +853,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
     }
 
     public func motionLayerFlags(_ container: ScriptLocation, selectedMember: Int32) -> [UInt8]? {
-        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let values = entriesByContainer[container.sourceSHA256]?.first(where: {
+        guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let values = entriesByContainer[container.sourceSHA256]?.first(where: {
                   $0.motion_layer_flags != nil
               })?.motion_layer_flags?[Int(selectedMember)],
               values.count <= 256 else { return nil }
@@ -654,8 +869,9 @@ public struct ScriptImageRecipe: Decodable, Sendable {
         -> (times: [Int32], auxiliary: [Int32])? {
         let exactLimit: Float = 16_777_216
         guard delta.isFinite, (0...100_000).contains(delta), layerTimes.count == 256, auxiliary.count == 256,
-              container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              let layers = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
+              container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = validClockTimelines[container.sourceSHA256]?[Int(selectedMember)] else { return nil }
         var times = layerTimes.map { Float(bitPattern: UInt32(bitPattern: $0)) }
         var remaining = auxiliary.map { Float(bitPattern: UInt32(bitPattern: $0)) }
         for (index, layer) in layers.enumerated() {

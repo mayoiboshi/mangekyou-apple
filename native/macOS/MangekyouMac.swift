@@ -10,7 +10,7 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
     }
 
     let assets: String?
-    let replay: String
+    let replay: String?
     let files: [String: FileIdentity]
 
     static func load() throws -> Self {
@@ -56,7 +56,6 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
 
     func launch(game: URL) throws -> PlayerLaunch {
         try validateGame(game, verifyContents: false)
-        guard replay.hasPrefix("/") else { throw LibraryError.profileUnavailable }
         let assetURL: URL
         if let assets {
             guard assets.hasPrefix("/") else { throw LibraryError.profileUnavailable }
@@ -64,12 +63,20 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         } else {
             assetURL = try SafeDirectory(game).root
         }
-        let replayURL = try SafeDirectory(URL(fileURLWithPath: replay, isDirectory: true)).root
+        let replayURL: URL?
+        if let replay {
+            guard replay.hasPrefix("/") else { throw LibraryError.profileUnavailable }
+            replayURL = try SafeDirectory(URL(fileURLWithPath: replay, isDirectory: true)).root
+        } else {
+            replayURL = nil
+        }
         let documents = try FileManager.default.url(for: .documentDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true)
         let save = documents.appendingPathComponent("Mangekyou", isDirectory: true)
         let savePath = save.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
-        for input in [game, assetURL, replayURL] {
+        var inputs = [game, assetURL]
+        if let replayURL { inputs.append(replayURL) }
+        for input in inputs {
             let path = input.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
             guard !savePath.starts(with: path), !path.starts(with: savePath) else {
                 throw LibraryError.saveDirectoryOverlapsInput
@@ -79,8 +86,41 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
             try FileManager.default.createDirectory(at: save, withIntermediateDirectories: false)
         }
         _ = try SafeDirectory(save)
+        var arguments = ["--assets-dir", assetURL.path, "--game-dir", game.path, "--save-dir", save.path]
+        if let replayURL { arguments += ["--replay-dir", replayURL.path] }
+        guard let launch = PlayerLaunch(arguments: arguments) else { throw LibraryError.decoderUnavailable }
+        return launch
+    }
+
+    static func validateDirectGame(_ url: URL) throws {
+        let original = try SafeDirectory(url)
+        do {
+            _ = try original.read("GameData/System/config.txt", limit: 1024 * 1024)
+            guard try QliePackSet.open(gameRoot: original) != nil else {
+                throw LibraryError.gameMismatch
+            }
+        } catch let error as LibraryError {
+            throw error
+        } catch {
+            throw LibraryError.gameMismatch
+        }
+    }
+
+    static func directLaunch(game: URL) throws -> PlayerLaunch {
+        try validateDirectGame(game)
+        let documents = try FileManager.default.url(for: .documentDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true)
+        let save = documents.appendingPathComponent("Mangekyou", isDirectory: true)
+        let savePath = save.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
+        let gamePath = game.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
+        guard !savePath.starts(with: gamePath), !gamePath.starts(with: savePath) else {
+            throw LibraryError.saveDirectoryOverlapsInput
+        }
+        if !FileManager.default.fileExists(atPath: save.path) {
+            try FileManager.default.createDirectory(at: save, withIntermediateDirectories: false)
+        }
+        _ = try SafeDirectory(save)
         guard let launch = PlayerLaunch(arguments: [
-            "--assets-dir", assetURL.path, "--replay-dir", replayURL.path,
             "--game-dir", game.path, "--save-dir", save.path
         ]) else { throw LibraryError.decoderUnavailable }
         return launch
@@ -121,7 +161,11 @@ private enum LibraryError: LocalizedError {
             defer { validating = false }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    try LocalPlaybackProfile.load().validateGame(url, verifyContents: true)
+                    do {
+                        try LocalPlaybackProfile.load().validateGame(url, verifyContents: true)
+                    } catch LibraryError.profileUnavailable {
+                        try LocalPlaybackProfile.validateDirectGame(url)
+                    }
                 }.value
                 game = url
                 UserDefaults.standard.set(url, forKey: "library.importedGame")
@@ -134,7 +178,11 @@ private enum LibraryError: LocalizedError {
     func prepareLaunch() -> Bool {
         guard let game, !validating else { return false }
         do {
-            launch = try LocalPlaybackProfile.load().launch(game: game)
+            do {
+                launch = try LocalPlaybackProfile.load().launch(game: game)
+            } catch LibraryError.profileUnavailable {
+                launch = try LocalPlaybackProfile.directLaunch(game: game)
+            }
             return true
         } catch {
             issue = error.localizedDescription

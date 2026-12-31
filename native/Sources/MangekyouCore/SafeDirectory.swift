@@ -73,6 +73,8 @@ public struct SafeDirectory: Sendable {
 
     package var isPackBacked: Bool { packArchives != nil }
 
+    package var qliePacks: QliePackSet? { packArchives }
+
     package func readingQliePacks(_ archives: QliePackSet) -> Self {
         var result = self
         result.packArchives = archives

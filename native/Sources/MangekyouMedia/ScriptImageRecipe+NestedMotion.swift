@@ -80,8 +80,9 @@ extension ScriptImageRecipe {
     }
 
     package func hasDirectNestedMotion(_ container: ScriptLocation) -> Bool {
-        container.byteOffset == 0 && container.sourceSHA256 == container.rangeSHA256 &&
-            entriesByContainer[container.sourceSHA256]?.contains { $0.direct_nested_motion_slots != nil } == true
+        guard container.byteOffset == 0 && container.sourceSHA256 == container.rangeSHA256 else { return false }
+        ensureParsed(container: container)
+        return entriesByContainer[container.sourceSHA256]?.contains { $0.direct_nested_motion_slots != nil } == true
     }
 
     package func hasAdditiveParticleOverlay(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
@@ -191,8 +192,11 @@ extension ScriptImageRecipe {
         guard container.byteOffset == 0, container.byteLength == data.count,
               container.sourceSHA256 == container.rangeSHA256,
               ImageMemberRecipe.digest(data) == container.sourceSHA256,
-              let selectedMember = layer.selectedMember, let time = layer.motionElapsedTicks,
-              let profile = entriesByContainer[container.sourceSHA256]?.first(where: {
+              let selectedMember = layer.selectedMember, let time = layer.motionElapsedTicks else {
+            throw ResourceError.rejected("nested_motion_parent_unresolved")
+        }
+        ensureParsed(data: data, digest: container.sourceSHA256)
+        guard let profile = entriesByContainer[container.sourceSHA256]?.first(where: {
                   $0.direct_nested_motion_slots != nil
               }), let slots = profile.direct_nested_motion_slots,
               let parent = profile.partial_motion_timelines?[Int(selectedMember)],

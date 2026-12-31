@@ -591,11 +591,9 @@ private func writeDisplayConfigurationTrace(_ message: String) {
 }
 
 actor PlayerSession {
-    #if TITLE05_DESKTOP || TITLE01_DESKTOP || TITLE02_DESKTOP
     nonisolated var unownedExecutor: UnownedSerialExecutor {
         FifthPlayerExecutor.shared.asUnownedSerialExecutor()
     }
-    #endif
 
     fileprivate static func startupWaitCanBeSkipped(_ location: ScriptLocation?) -> Bool {
         guard let location else { return false }
@@ -828,6 +826,7 @@ actor PlayerSession {
     private let ffmpeg: URL
     private let accelerated: Bool
     private let skipAudioForChoiceProbe: Bool
+    private let sampleChoiceProbeMotion: Bool
     let replayChoices: [Int32]
     // The session starts candidates muted and transfers each player once.
     // Only the receiver accesses the player after removal from this queue.
@@ -967,232 +966,342 @@ actor PlayerSession {
         let wave_resources: [ScriptModuleReference]?
     }
 
-    init(assets: SafeDirectory, replayDirectory: URL, gameDirectory: URL, ffmpeg: URL, saveURL: URL?, accelerated: Bool,
+    init(assets: SafeDirectory, replayDirectory: URL?, gameDirectory: URL, ffmpeg: URL, saveURL: URL?, accelerated: Bool,
          skipAudioForChoiceProbe: Bool, allowSaveAdoption: Bool, allowLabelHistoryCandidate: Bool = false,
          recoverAutosaveSlot: String? = nil, resourceProvider: URL? = nil, simplifiedChinese: Bool = false) throws {
-        self.assets = assets
         saveDirectory = try saveURL.map { try SafeDirectory($0) }
         self.ffmpeg = ffmpeg
         self.accelerated = accelerated
         self.skipAudioForChoiceProbe = skipAudioForChoiceProbe
-        let replay = try SafeDirectory(replayDirectory)
         let decoder = JSONDecoder()
-        func readReplay(_ name: String, limit: Int) throws -> Data {
-            try Task.checkCancellation()
-            do { return try replay.read(name, limit: limit) }
-            catch let error as ResourceError {
-                throw ResourceError.rejected("player_replay_file_read_failed: \(name) · \(error)")
-            }
-        }
-        func decodeReplay<T: Decodable>(_ type: T.Type, data: Data, name: String) throws -> T {
-            do { return try decoder.decode(type, from: data) }
-            catch is DecodingError {
-                throw ResourceError.rejected("player_replay_file_invalid: \(name)")
-            }
-        }
-        let catalogData = try readReplay("combined-catalog.json", limit: 32 * 1024 * 1024)
-        let summaryData = try readReplay("summary.json", limit: 32 * 1024 * 1024)
-        let selection = try decodeReplay(ReplaySelection.self, data: summaryData, name: "summary.json")
-        guard selection.story_choices.count <= 64,
-              selection.story_choices.allSatisfy({ (0..<6).contains($0) }) else {
-            throw ResourceError.rejected("player_replay_choice_limit")
-        }
-        replayChoices = FifthRoute.selected?.choices ?? selection.story_choices
-        guard catalogData.sha256Hex == selection.corpus_report_sha256 else {
-            throw ResourceError.rejected("player_catalog_identity_mismatch")
-        }
-        try Task.checkCancellation()
-        let file = try decodeReplay(ScriptCatalogFile.self, data: catalogData, name: "combined-catalog.json")
-        let receipts: [Data: ScriptModuleReference]
-        if let images = selection.image_resources, let audio = selection.audio_resources,
-           let waves = selection.wave_resources {
-            var all = images + audio + waves
-            if selection.profile == SecondTitleProfile.profile {
-                struct AlbumAssets: Decodable { let additions: [ScriptModuleReference] }
-                let dir = try SafeDirectory(replay.root.deletingLastPathComponent().appendingPathComponent("gallery-02"))
-                let extra = try dir.read("gallery.json",limit:512*1024)
-                guard extra.sha256Hex == "037d822b1804f32487c61ce438a50da51599ecfd199d96d0aaca6de456fb8347"
-                    else { throw ResourceError.rejected("second_gallery_profile") }
-                all += try decoder.decode(AlbumAssets.self,from:extra).additions
-            }
-            receipts = try Self.resourceReceipts(all)
-        } else {
-            guard let attempt = selection.attempts.last?.attempt, (0...128).contains(attempt) else {
-                throw ResourceError.rejected("player_replay_attempt_missing")
-            }
-            try Task.checkCancellation()
-            let log = try readReplay(String(format: "attempt-%02d-stderr.log", attempt), limit: 32 * 1024 * 1024)
-            receipts = try Self.resourceReceipts(Self.legacyReceiptEntries(log, decoder: decoder))
-        }
-        let configurationPath = "GameData/System/config.txt"
-        guard let reference = selection.configuration_source, reference.source_file == configurationPath else {
-            throw ResourceError.rejected("player_configuration_reference_required")
-        }
         let game = try SafeDirectory(gameDirectory)
-        try Task.checkCancellation()
-        let configurationData = try game.read(configurationPath, limit: 1024 * 1024)
-        guard configurationData.sha256Hex == reference.sha256 else {
-            throw ResourceError.rejected("player_configuration_identity_mismatch")
-        }
-        let firstChinese = selection.profile == FirstChinesePatch.profile
-        let firstTitle = selection.profile == FirstTitleProfile.japanese || firstChinese
-        self.firstTitle = firstTitle
-        if firstTitle {
-            try FirstTitleProfile.validate(configuration: configurationData, modules: file.items,
-                                           externalProvider: resourceProvider)
-        }
-        let configuration = try ScriptTable(data: configurationData, relativePath: configurationPath)
-        try Task.checkCancellation()
-        var catalog = try ScriptModuleCatalog(entries: file.items, indexedResourceNames: file.indexedResourceNames)
-        if firstChinese {
-            let patch = try FirstLocalLaunch.loadTranslation(digest: selection.first_chinese_sha256,
-                game: game, catalog: catalogData, readReplay: readReplay)
-            catalog.firstChinese = patch
-            firstTranslation = patch
+        let replayDir = try replayDirectory.map { try SafeDirectory($0) }
+        let hasFullReplay: Bool
+        if let replayDir {
+            let names = Set((try? replayDir.entries().map(\.name)) ?? [])
+            hasFullReplay = names.contains("combined-catalog.json") && names.contains("summary.json")
         } else {
-            firstTranslation = nil
+            hasFullReplay = false
         }
-        if firstTitle && FirstLocalLaunch.isChecking {
-            writeDisplayConfigurationTrace("player_first_language=\(firstChinese ? "zh" : "jp") bank=\(saveURL?.lastPathComponent ?? "-")")
-        }
-        if let host = selection.derived_host_selection {
-            guard host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
-                  host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" else {
-                throw ResourceError.rejected("player_derived_host_selection_unsupported")
-            }
-            try catalog.selectData8CandidatesForResearchReplay(expectedConflictCount: host.selected_conflict_count)
-        }
-        for entry in selection.selected_sources {
-            try Task.checkCancellation()
-            guard catalog.reference(forPhysical: entry.source_file)?.sourceSHA256 == entry.sha256 else {
-                throw ResourceError.rejected("player_selection_identity_mismatch")
-            }
-            try catalog.select(sourceFile: entry.source_file)
-        }
-        if (try? catalog.resolve("script/title/main.s").sourceFile.lowercased().hasPrefix("data8.pack/")) == true {
-            // Older local replay receipts omit the reset modules because the
-            // route used to start and play without entering the reset dialog.
-            for (logical, digest) in [
-                ("script/reset/main.s", "08697ca9808116d13d455f445e7eaeb855dbb6a12836121a29d74fd45a02100a"),
-                ("script/sequence/onreset.s", "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"),
-            ] where (try? catalog.resolve(logical)) == nil {
-                let source = "data8.pack/" + logical
-                if catalog.reference(forPhysical: source)?.sourceSHA256 == digest {
-                    try catalog.select(sourceFile: source)
+        self.sampleChoiceProbeMotion = hasFullReplay
+        let configurationData: Data
+        let catalog: ScriptModuleCatalog
+        let imageRecipe: ScriptImageRecipe
+        let repository: ScriptRepository
+        let fifth: FifthTitle?
+        let firstTitle: Bool
+        let second: Bool
+        let directSoundSettings: (channelCount: Int32, lockMilliseconds: Int32)?
+        let provider: LocalResourceProvider?
+        let effectiveAssets: SafeDirectory
+        if let replay = replayDir, hasFullReplay {
+            effectiveAssets = assets
+            self.assets = assets
+            func readReplay(_ name: String, limit: Int) throws -> Data {
+                try Task.checkCancellation()
+                do { return try replay.read(name, limit: limit) }
+                catch let error as ResourceError {
+                    throw ResourceError.rejected("player_replay_file_read_failed: \(name) · \(error)")
                 }
             }
-        }
-        let directSoundSettings: (channelCount: Int32, lockMilliseconds: Int32)? = {
-            guard let variants = try? catalog.variants(for: "system/etc/game.txt"), !variants.isEmpty else {
-                return nil
+            func decodeReplay<T: Decodable>(_ type: T.Type, data: Data, name: String) throws -> T {
+                do { return try decoder.decode(type, from: data) }
+                catch is DecodingError {
+                    throw ResourceError.rejected("player_replay_file_invalid: \(name)")
+                }
             }
-            let selectedReference: ScriptModuleReference?
-            if variants.count == 1 {
-                selectedReference = variants[0]
-            } else if let explicit = selection.selected_sources.first(where: { selected in
-                variants.contains(where: { $0.sourceFile == selected.source_file && $0.sourceSHA256 == selected.sha256 })
-            }), let reference = catalog.reference(forPhysical: explicit.source_file) {
-                selectedReference = reference
-            } else if let host = selection.derived_host_selection,
-                      host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
-                      host.selected_conflict_count > 0,
-                      host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" {
-                let data8 = variants.filter { $0.sourceFile.lowercased().hasPrefix("data8.pack/") }
-                selectedReference = data8.count == 1 ? data8[0] : nil
+            let catalogData = try readReplay("combined-catalog.json", limit: 32 * 1024 * 1024)
+            let summaryData = try readReplay("summary.json", limit: 32 * 1024 * 1024)
+            let selection = try decodeReplay(ReplaySelection.self, data: summaryData, name: "summary.json")
+            guard selection.story_choices.count <= 64,
+                  selection.story_choices.allSatisfy({ (0..<6).contains($0) }) else {
+                throw ResourceError.rejected("player_replay_choice_limit")
+            }
+            replayChoices = FifthRoute.selected?.choices ?? selection.story_choices
+            guard catalogData.sha256Hex == selection.corpus_report_sha256 else {
+                throw ResourceError.rejected("player_catalog_identity_mismatch")
+            }
+            try Task.checkCancellation()
+            let file = try decodeReplay(ScriptCatalogFile.self, data: catalogData, name: "combined-catalog.json")
+            let receipts: [Data: ScriptModuleReference]
+            if let images = selection.image_resources, let audio = selection.audio_resources,
+               let waves = selection.wave_resources {
+                var all = images + audio + waves
+                if selection.profile == SecondTitleProfile.profile {
+                    struct AlbumAssets: Decodable { let additions: [ScriptModuleReference] }
+                    let dir = try SafeDirectory(replay.root.deletingLastPathComponent().appendingPathComponent("gallery-02"))
+                    let extra = try dir.read("gallery.json",limit:512*1024)
+                    guard extra.sha256Hex == "037d822b1804f32487c61ce438a50da51599ecfd199d96d0aaca6de456fb8347"
+                        else { throw ResourceError.rejected("second_gallery_profile") }
+                    all += try decoder.decode(AlbumAssets.self,from:extra).additions
+                }
+                receipts = try Self.resourceReceipts(all)
             } else {
-                selectedReference = nil
+                guard let attempt = selection.attempts.last?.attempt, (0...128).contains(attempt) else {
+                    throw ResourceError.rejected("player_replay_attempt_missing")
+                }
+                try Task.checkCancellation()
+                let log = try readReplay(String(format: "attempt-%02d-stderr.log", attempt), limit: 32 * 1024 * 1024)
+                receipts = try Self.resourceReceipts(Self.legacyReceiptEntries(log, decoder: decoder))
             }
-            guard let reference = selectedReference,
-                  let data = try? assets.read(reference.sourceFile, limit: 1024 * 1024),
-                  data.sha256Hex == reference.sourceSHA256,
-                  let table = try? ScriptTable(data: data, relativePath: reference.sourceFile),
-                  let channelText = try? table.value(for: "DirectSoundChannel") ?? nil,
-                  let lockText = try? table.value(for: "DirectSoundLockTime") ?? nil,
-                  let channelCount = Int32(channelText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  let lockMilliseconds = Int32(lockText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (1...16).contains(channelCount), (0...60_000).contains(lockMilliseconds) else {
-                return nil
+            let configurationPath = "GameData/System/config.txt"
+            guard let reference = selection.configuration_source, reference.source_file == configurationPath else {
+                throw ResourceError.rejected("player_configuration_reference_required")
             }
-            return (channelCount, lockMilliseconds)
-        }()
-        try Task.checkCancellation()
-        let recipeData = try readReplay("image-recipe.json", limit: 4 * 1024 * 1024)
-        let second = selection.profile == SecondTitleProfile.profile
-        guard !SecondLocalLaunch.isBundled || second else { throw ResourceError.rejected("second_player_profile") }
-        if second {
-            guard resourceProvider == nil, !FirstLocalLaunch.isBundled, !FifthLocalLaunch.isBundled else {
-                throw ResourceError.rejected("second_player_external_provider")
+            try Task.checkCancellation()
+            let loadedConfig = try game.read(configurationPath, limit: 1024 * 1024)
+            guard loadedConfig.sha256Hex == reference.sha256 else {
+                throw ResourceError.rejected("player_configuration_identity_mismatch")
             }
-            try SecondLocalLaunch.verify(catalog: catalogData, summary: summaryData, recipe: recipeData,
-                                         game: game, configuration: configurationData, decoder: ffmpeg)
-        }
-        let secondLanguage = second ? try SecondLocalLaunch.language(at: saveURL) : .japanese
-        let language = second && secondLanguage == .chinese ? try SecondLocalization(game:game,
-            profile:SafeDirectory(replay.root.deletingLastPathComponent().appendingPathComponent("localization-103"))) : nil
-        self.chinese = language
-        secondTitle = second
-        secondClips = second ? try SecondClip.load(from: replay.root.deletingLastPathComponent()) : [:]
-        let fifth: FifthTitle?
-        if selection.profile == FifthTitle.profileID {
-            guard resourceProvider == nil else { throw ResourceError.rejected("fifth_external_provider") }
-            fifth = try FifthTitle(replay: replay, game: game, catalog: catalogData, summary: summaryData,
-                                   recipe: recipeData, decoder: ffmpeg, index: &catalog, assets: assets,
-                                   simplifiedChinese: simplifiedChinese)
+            configurationData = loadedConfig
+            let firstChinese = selection.profile == FirstChinesePatch.profile
+            firstTitle = selection.profile == FirstTitleProfile.japanese || firstChinese
+            self.firstTitle = firstTitle
+            if firstTitle {
+                try FirstTitleProfile.validate(configuration: configurationData, modules: file.items,
+                                               externalProvider: resourceProvider)
+            }
+            try Task.checkCancellation()
+            var builtCatalog = try ScriptModuleCatalog(entries: file.items, indexedResourceNames: file.indexedResourceNames)
+            if firstChinese {
+                let patch = try FirstLocalLaunch.loadTranslation(digest: selection.first_chinese_sha256,
+                    game: game, catalog: catalogData, readReplay: readReplay)
+                builtCatalog.firstChinese = patch
+                firstTranslation = patch
+            } else {
+                firstTranslation = nil
+            }
+            if firstTitle && FirstLocalLaunch.isChecking {
+                writeDisplayConfigurationTrace("player_first_language=\(firstChinese ? "zh" : "jp") bank=\(saveURL?.lastPathComponent ?? "-")")
+            }
+            if let host = selection.derived_host_selection {
+                guard host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
+                      host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" else {
+                    throw ResourceError.rejected("player_derived_host_selection_unsupported")
+                }
+                try builtCatalog.selectData8CandidatesForResearchReplay(expectedConflictCount: host.selected_conflict_count)
+            }
+            for entry in selection.selected_sources {
+                try Task.checkCancellation()
+                guard builtCatalog.reference(forPhysical: entry.source_file)?.sourceSHA256 == entry.sha256 else {
+                    throw ResourceError.rejected("player_selection_identity_mismatch")
+                }
+                try builtCatalog.select(sourceFile: entry.source_file)
+            }
+            if (try? builtCatalog.resolve("script/title/main.s").sourceFile.lowercased().hasPrefix("data8.pack/")) == true {
+                // Older local replay receipts omit the reset modules because the
+                // route used to start and play without entering the reset dialog.
+                for (logical, digest) in [
+                    ("script/reset/main.s", "08697ca9808116d13d455f445e7eaeb855dbb6a12836121a29d74fd45a02100a"),
+                    ("script/sequence/onreset.s", "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"),
+                ] where (try? builtCatalog.resolve(logical)) == nil {
+                    let source = "data8.pack/" + logical
+                    if builtCatalog.reference(forPhysical: source)?.sourceSHA256 == digest {
+                        try builtCatalog.select(sourceFile: source)
+                    }
+                }
+            }
+            directSoundSettings = {
+                guard let variants = try? builtCatalog.variants(for: "system/etc/game.txt"), !variants.isEmpty else {
+                    return nil
+                }
+                let selectedReference: ScriptModuleReference?
+                if variants.count == 1 {
+                    selectedReference = variants[0]
+                } else if let explicit = selection.selected_sources.first(where: { selected in
+                    variants.contains(where: { $0.sourceFile == selected.source_file && $0.sourceSHA256 == selected.sha256 })
+                }), let reference = builtCatalog.reference(forPhysical: explicit.source_file) {
+                    selectedReference = reference
+                } else if let host = selection.derived_host_selection,
+                          host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
+                          host.selected_conflict_count > 0,
+                          host.scope == "isolated Mac candidate replay only; no original-engine pack precedence claim" {
+                    let data8 = variants.filter { $0.sourceFile.lowercased().hasPrefix("data8.pack/") }
+                    selectedReference = data8.count == 1 ? data8[0] : nil
+                } else {
+                    selectedReference = nil
+                }
+                guard let reference = selectedReference,
+                      let data = try? assets.read(reference.sourceFile, limit: 1024 * 1024),
+                      data.sha256Hex == reference.sourceSHA256,
+                      let table = try? ScriptTable(data: data, relativePath: reference.sourceFile),
+                      let channelText = try? table.value(for: "DirectSoundChannel") ?? nil,
+                      let lockText = try? table.value(for: "DirectSoundLockTime") ?? nil,
+                      let channelCount = Int32(channelText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      let lockMilliseconds = Int32(lockText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      (1...16).contains(channelCount), (0...60_000).contains(lockMilliseconds) else {
+                    return nil
+                }
+                return (channelCount, lockMilliseconds)
+            }()
+            try Task.checkCancellation()
+            let recipeData = try readReplay("image-recipe.json", limit: 4 * 1024 * 1024)
+            second = selection.profile == SecondTitleProfile.profile
+            guard !SecondLocalLaunch.isBundled || second else { throw ResourceError.rejected("second_player_profile") }
+            if second {
+                guard resourceProvider == nil, !FirstLocalLaunch.isBundled, !FifthLocalLaunch.isBundled else {
+                    throw ResourceError.rejected("second_player_external_provider")
+                }
+                try SecondLocalLaunch.verify(catalog: catalogData, summary: summaryData, recipe: recipeData,
+                                             game: game, configuration: configurationData, decoder: ffmpeg)
+            }
+            let secondLanguage = second ? try SecondLocalLaunch.language(at: saveURL) : .japanese
+            let language = second && secondLanguage == .chinese ? try SecondLocalization(game:game,
+                profile:SafeDirectory(replay.root.deletingLastPathComponent().appendingPathComponent("localization-103"))) : nil
+            self.chinese = language
+            secondTitle = second
+            secondClips = second ? try SecondClip.load(from: replay.root.deletingLastPathComponent()) : [:]
+            if selection.profile == FifthTitle.profileID {
+                guard resourceProvider == nil else { throw ResourceError.rejected("fifth_external_provider") }
+                fifth = try FifthTitle(replay: replay, game: game, catalog: catalogData, summary: summaryData,
+                                       recipe: recipeData, decoder: ffmpeg, index: &builtCatalog, assets: assets,
+                                       simplifiedChinese: simplifiedChinese)
+            } else {
+                guard !simplifiedChinese else { throw ResourceError.rejected("fifth_chinese_story_profile") }
+                fifth = nil
+            }
+            catalog = builtCatalog
+            self.fifthTitle = fifth
+            if let gate = FifthRoute.selected {
+                guard fifth != nil, !skipAudioForChoiceProbe, accelerated == (gate.scout || gate.stage == "compare") else {
+                    throw ResourceError.rejected("fifth_route_invalid_mode")
+                }
+                FifthRoute.record("launch", ["route":gate.name, "mode":gate.stage, "accelerated":accelerated,
+                    "catalog":catalogData.sha256Hex, "recipe":recipeData.sha256Hex, "profile":summaryData.sha256Hex])
+            }
+            imageRecipe = try decodeReplay(ScriptImageRecipe.self, data: recipeData, name: "image-recipe.json")
+            recipe = imageRecipe
+            cutinSource = file.items.first { $0.sourceSHA256 == PlayerCutinSource.sha256 }.flatMap { reference in
+                let resource = reference.wholeFileLocation(byteLength: 22_228_430)
+                return (try? imageRecipe.member(resource, "万華鏡.ogv")).map {
+                    PlayerCutinSource(resource: resource, range: $0)
+                }
+            }
+            provider = resourceProvider.map {
+                let environment = ProcessInfo.processInfo.environment.merging([
+                    "MANGEKYOU_ASSETS_DIR": assets.root.path,
+                    "MANGEKYOU_REPLAY_DIR": replay.root.path,
+                    "MANGEKYOU_GAME_DIR": game.root.path,
+                ]) { _, configured in configured }
+                return LocalResourceProvider(executable: $0, environment: environment)
+            }
+            let fallback: (@Sendable (ScriptModuleReference) throws -> Data)?
+            if let fifth {
+                fallback = { entry in try fifth.additional(entry.sourceFile, sha256: entry.sourceSHA256) }
+            } else {
+                fallback = nil
+            }
+            var builtRepository = try ScriptRepository(directory: assets, catalog: catalog,
+                                                  materializePinnedResource: { reference in
+                try provider?.materialize(reference, in: assets)
+            }, loadPinnedResourceData: fallback) { logical in
+                guard let entry = receipts[try ScriptModuleCatalog.key(logical)] else {
+                    throw ResourceError.rejected("player_resource_copy_not_in_replay: \(logical)")
+                }
+                if let provider, (try? assets.withFile(entry.sourceFile) { _, _ in true }) != true,
+                   try provider.load(logical) != entry {
+                    throw ResourceError.rejected("player_resource_provider_receipt_mismatch")
+                }
+                return entry
+            }
+            builtRepository.secondLocalization = language
+            repository = builtRepository
         } else {
-            guard !simplifiedChinese else { throw ResourceError.rejected("fifth_chinese_story_profile") }
-            fifth = nil
-        }
-        self.fifthTitle = fifth
-        if let gate = FifthRoute.selected {
-            guard fifth != nil, !skipAudioForChoiceProbe, accelerated == (gate.scout || gate.stage == "compare") else {
-                throw ResourceError.rejected("fifth_route_invalid_mode")
+            guard resourceProvider == nil,
+                  !FirstLocalLaunch.isBundled,
+                  !SecondLocalLaunch.isBundled,
+                  !FifthLocalLaunch.isBundled,
+                  FifthRoute.selected == nil else {
+                throw ResourceError.rejected("player_replay_profile_required")
             }
-            FifthRoute.record("launch", ["route":gate.name, "mode":gate.stage, "accelerated":accelerated,
-                "catalog":catalogData.sha256Hex, "recipe":recipeData.sha256Hex, "profile":summaryData.sha256Hex])
-        }
-        let imageRecipe = try decodeReplay(ScriptImageRecipe.self, data: recipeData, name: "image-recipe.json")
-        recipe = imageRecipe
-        cutinSource = file.items.first { $0.sourceSHA256 == PlayerCutinSource.sha256 }.flatMap { reference in
-            let resource = reference.wholeFileLocation(byteLength: 22_228_430)
-            return (try? imageRecipe.member(resource, "万華鏡.ogv")).map {
-                PlayerCutinSource(resource: resource, range: $0)
+            let packedAssets: SafeDirectory
+            if assets.isPackBacked {
+                packedAssets = assets
+            } else if let opened = try QliePackSet.open(directory: assets, keyRoot: game) {
+                packedAssets = opened
+            } else {
+                packedAssets = assets
             }
-        }
-        let provider = resourceProvider.map {
-            let environment = ProcessInfo.processInfo.environment.merging([
-                "MANGEKYOU_ASSETS_DIR": assets.root.path,
-                "MANGEKYOU_REPLAY_DIR": replay.root.path,
-                "MANGEKYOU_GAME_DIR": game.root.path,
-            ]) { _, configured in configured }
-            return LocalResourceProvider(executable: $0, environment: environment)
-        }
-        let fallback: (@Sendable (ScriptModuleReference) throws -> Data)?
-        if let fifth {
-            fallback = { entry in try fifth.additional(entry.sourceFile, sha256: entry.sourceSHA256) }
-        } else {
-            fallback = nil
-        }
-        var repository = try ScriptRepository(directory: assets, catalog: catalog,
-                                              materializePinnedResource: { reference in
-            try provider?.materialize(reference, in: assets)
-        }, loadPinnedResourceData: fallback) { logical in
-            guard let entry = receipts[try ScriptModuleCatalog.key(logical)] else {
-                throw ResourceError.rejected("player_resource_copy_not_in_replay: \(logical)")
+            effectiveAssets = packedAssets
+            self.assets = packedAssets
+            let runtime = try QlieRuntimeCatalog.build(
+                game: game,
+                assets: packedAssets,
+                simplifiedChinese: simplifiedChinese
+            )
+            configurationData = runtime.configurationData
+            catalog = runtime.catalog
+            replayChoices = []
+            firstTitle = runtime.title == .title01
+            self.firstTitle = firstTitle
+            if firstTitle {
+                try FirstTitleProfile.validate(configuration: configurationData, modules: catalog.entries,
+                                               externalProvider: nil)
             }
-            if let provider, (try? assets.withFile(entry.sourceFile) { _, _ in true }) != true,
-               try provider.load(logical) != entry {
-                throw ResourceError.rejected("player_resource_provider_receipt_mismatch")
+            firstTranslation = nil
+            second = runtime.title == .title02
+            secondTitle = second
+            self.chinese = nil
+            secondClips = [:]
+            if runtime.title == .title05 {
+                fifth = try FifthTitle(directGame: game, index: catalog)
+            } else {
+                fifth = nil
             }
-            return entry
+            self.fifthTitle = fifth
+            if let replayDir {
+                let recipeData: Data?
+                do {
+                    recipeData = try replayDir.read("image-recipe.json", limit: 4 * 1024 * 1024)
+                } catch ResourceError.system("open_component", ENOENT) {
+                    recipeData = nil
+                }
+                if let recipeData {
+                    do { imageRecipe = try decoder.decode(ScriptImageRecipe.self, from: recipeData) }
+                    catch is DecodingError {
+                        throw ResourceError.rejected("player_replay_file_invalid: image-recipe.json")
+                    }
+                } else {
+                    imageRecipe = ScriptImageRecipe(dynamicLoader: { sourceFile in
+                        try packedAssets.read(sourceFile, limit: 32 * 1024 * 1024)
+                    })
+                }
+            } else {
+                imageRecipe = ScriptImageRecipe(dynamicLoader: { sourceFile in
+                    try packedAssets.read(sourceFile, limit: 32 * 1024 * 1024)
+                })
+            }
+            recipe = imageRecipe
+            cutinSource = nil
+            directSoundSettings = {
+                guard let reference = try? catalog.resolve("system/etc/game.txt"),
+                      let data = try? packedAssets.read(reference.sourceFile, limit: 1024 * 1024),
+                      data.sha256Hex == reference.sourceSHA256,
+                      let table = try? ScriptTable(data: data, relativePath: reference.sourceFile),
+                      let channelText = try? table.value(for: "DirectSoundChannel") ?? nil,
+                      let lockText = try? table.value(for: "DirectSoundLockTime") ?? nil,
+                      let channelCount = Int32(channelText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      let lockMilliseconds = Int32(lockText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      (1...16).contains(channelCount), (0...60_000).contains(lockMilliseconds) else {
+                    return nil
+                }
+                return (channelCount, lockMilliseconds)
+            }()
+            provider = nil
+            repository = try ScriptRepository(
+                directory: packedAssets,
+                catalog: catalog,
+                supplyResource: runtime.makeResourceSupplier(assets: packedAssets)
+            )
         }
-        repository.secondLocalization = language
+        let configuration = try ScriptTable(data: configurationData, relativePath: "GameData/System/config.txt")
         let path = "data0.pack/startup.s"
         try Task.checkCancellation()
         guard let startupReference = catalog.reference(forPhysical: path) else {
             throw ResourceError.rejected("player_startup_reference_required")
         }
-        try provider?.materialize(startupReference, in: assets)
-        let startupData = try assets.read(path)
+        try provider?.materialize(startupReference, in: effectiveAssets)
+        let startupData = try effectiveAssets.read(path)
         guard startupData.sha256Hex == startupReference.sourceSHA256 else {
             throw ResourceError.rejected("player_startup_identity_mismatch")
         }
@@ -1219,8 +1328,9 @@ actor PlayerSession {
                 } else if firstTitle, let saveDirectory {
                     directory = try saveDirectory.ensureSubdirectory(FirstTitleProfile.settingsFolder)
                 } else {
+                    let readOnlyRoots = [effectiveAssets.root, gameDirectory] + (replayDirectory.map { [$0] } ?? [])
                     directory = try Self.openConfigurationDirectory(saveDirectory: saveDirectory,
-                        readOnlyRoots: [assets.root, replayDirectory, gameDirectory])
+                        readOnlyRoots: readOnlyRoots)
                 }
                 configurationDigest = try machine.restoreDesktopConfiguration(from: directory)
                 configurationDirectory = directory
@@ -1581,7 +1691,7 @@ actor PlayerSession {
                 break
             }
             if machine.isWaitingForStoryChoice { break }
-            if skipAudioForChoiceProbe {
+            if skipAudioForChoiceProbe && sampleChoiceProbeMotion {
                 // Model a short dwell before the automatic click so the probe can observe idle motion.
                 for _ in 0..<20 {
                     guard hasActiveBoundMotion else { break }
@@ -1964,7 +2074,13 @@ actor PlayerSession {
             }
             if fifthTitle != nil, let channel = machine.dialogueVoiceWaitChannel,
                !machine.liveDialogueSkipIsActive {
-                try await awaitSpokenLine(channel, kind: "callback", present: presentTimedFrame)
+                if !skipAudioForChoiceProbe {
+                    try await awaitSpokenLine(channel, kind: "callback", present: presentTimedFrame)
+                } else if let (stream, playback) = machine.activeStreamPlaybackSnapshots.first(where: {
+                    ScriptMachine.streamSaveChannelIndex($0.key) == channel
+                }), let step = playback.step {
+                    machine.acknowledgeSoundCompletion(channel: stream, playbackStartStep: step)
+                }
                 try machine.dispatchStopCallback()
                 continue
             }
@@ -1993,8 +2109,15 @@ actor PlayerSession {
                 try advancePresentationWait(ticks: ticks)
                 continue
             }
-            if skipAudioForChoiceProbe, machine.soundPlaybackRequest != nil {
-                try machine.acknowledgeSoundPlayback()
+            if skipAudioForChoiceProbe, let source = machine.soundPlaybackRequest {
+                let duration: Int32?
+                if !sampleChoiceProbeMotion, let data = try? convertedAudio(source),
+                   let player = try? AVAudioPlayer(data: data) {
+                    duration = Int32((player.duration * 1000).rounded())
+                } else {
+                    duration = nil
+                }
+                try machine.acknowledgeSoundPlayback(durationMilliseconds: duration)
                 continue
             }
             if fifthTitle != nil, machine.liveDialogueSkipIsActive, machine.isWaitingForStoryChoice {
@@ -2156,8 +2279,9 @@ actor PlayerSession {
             return cached
         }
         let directory: SafeDirectory
-        if let fifthTitle, source.sourceFile == FifthTitle.testSound, source.sourceSHA256 == FifthTitle.testSoundSHA {
-            directory = fifthTitle.supplemental
+        if let fifthTitle, let supplemental = fifthTitle.supplemental,
+           source.sourceFile == FifthTitle.testSound, source.sourceSHA256 == FifthTitle.testSoundSHA {
+            directory = supplemental
         } else { directory = assets }
         let prepared = try PlayerMovie.prepareAudio(source, assets: directory, ffmpeg: ffmpeg,
                                                      preserveFloat: fifthTitle != nil)
@@ -5707,7 +5831,7 @@ actor PlayerSession {
     }
 
     private var samplesAcceleratedVisualWait: Bool {
-        if skipAudioForChoiceProbe && hasActiveBoundMotion { return true }
+        if skipAudioForChoiceProbe && sampleChoiceProbeMotion && hasActiveBoundMotion { return true }
         guard accelerated else { return false }
         if FifthRoute.selected?.scout == true {
             // Retain timed-only objects such as chapter cards and short
@@ -5781,7 +5905,7 @@ struct PlayerLaunch: Sendable {
     }
 
     let assets: URL
-    let replay: URL
+    let replay: URL?
     let game: URL
     let ffmpeg: URL
     let saveURL: URL?
@@ -6065,7 +6189,7 @@ struct PlayerLaunch: Sendable {
                 !$0.hasPrefix(applicationQuitPrefix)
         }
         let pathPairs = startAtTitleOption || openLoadMenu ? Array(pathArguments.dropLast()) : pathArguments
-        guard (6...12).contains(pathPairs.count), pathPairs.count.isMultiple(of: 2) else { return nil }
+        guard (2...12).contains(pathPairs.count), pathPairs.count.isMultiple(of: 2) else { return nil }
         let supportedPaths = Set(["--assets-dir", "--replay-dir", "--game-dir", "--ffmpeg", "--save-dir", "--resource-provider"])
         var paths: [String: URL] = [:]
         for index in stride(from: 0, to: pathPairs.count, by: 2) {
@@ -6076,9 +6200,10 @@ struct PlayerLaunch: Sendable {
         guard !(checkDialogueSaveWrite || checkQuickSave || checkQuickLoadConfirmation != nil || checkMacExceptionBackup ||
                 checkStartupBackupResponse != nil || recoverAutosaveSlot != nil) || paths["--save-dir"] != nil else { return nil }
         let ffmpeg = paths["--ffmpeg"] ?? Self.homebrewDecoder
-        guard let assets = paths["--assets-dir"], let replay = paths["--replay-dir"],
-              let game = paths["--game-dir"], Self.isDecoder(ffmpeg) else { return nil }
-        self.assets = assets
+        guard let game = paths["--game-dir"], Self.isDecoder(ffmpeg) else { return nil }
+        let replay = paths["--replay-dir"]
+        if replay == nil, paths["--resource-provider"] != nil || replayRoute { return nil }
+        self.assets = paths["--assets-dir"] ?? game
         self.replay = replay
         self.game = game
         self.ffmpeg = ffmpeg
@@ -6097,7 +6222,7 @@ struct PlayerWindow: View {
     @AppStorage("player.fifth.useImportedSaves") private var preferImported = false
     private struct ReplayConfiguration: Sendable {
         let assets: SafeDirectory
-        let replay: URL
+        let replay: URL?
         let game: URL
         let ffmpeg: URL
         let resolvedDecoder: URL
@@ -6143,6 +6268,7 @@ struct PlayerWindow: View {
     @State private var loggedLayerTraceSteps: Set<Int> = []
     @State private var loggedCenterTextAlphas: Set<UInt8> = []
     @State private var choiceCursor = 0
+    @State private var awaitingPostChoiceDialogue = false
     @State private var session: PlayerSession?
     @State private var history: [ScriptMachine.DialogueHistoryLine] = []
     @State private var showingHistory = false
@@ -6398,6 +6524,9 @@ struct PlayerWindow: View {
                         .disabled(work != nil)
                 }
                 Menu("载入本地回放配置") {
+                    Button("直接打开原版游戏目录…") { chooseDirectGame() }
+                    Button("直接打开原版游戏目录及存档目录…") { chooseDirectGame(includeSaves: true) }
+                    Divider()
                     Button("选择回放配置…") { chooseReplay() }
                     Button("选择回放配置及存档读写目录…") { chooseReplay(includeSaves: true) }
                 }
@@ -8376,7 +8505,7 @@ struct PlayerWindow: View {
               !showingHistory, settingsPanel == nil else { return }
 
         // Resolve the new profile and bank before asking the running session to save.
-        let prepare: @Sendable () throws -> (replay: URL, saves: URL)
+        let prepare: @Sendable () throws -> (replay: URL?, saves: URL)
         let chineseSaves = launch?.simplifiedChineseSaves
         switch target {
         case .language(let language):
@@ -8396,9 +8525,12 @@ struct PlayerWindow: View {
                         throw ResourceError.rejected("second_language_invalid_bank")
                     }
                     if language == .chinese {
+                        guard let nextReplay = next.replay else {
+                            throw ResourceError.rejected("second_mount_changed")
+                        }
                         // Refuse a missing or changed patch before closing a working session.
                         _ = try SecondLocalization(game: SafeDirectory(next.game),
-                            profile: SafeDirectory(next.replay.deletingLastPathComponent().appendingPathComponent("localization-103")))
+                            profile: SafeDirectory(nextReplay.deletingLastPathComponent().appendingPathComponent("localization-103")))
                     }
                 }
                 return (next.replay, saves)
@@ -9227,6 +9359,15 @@ struct PlayerWindow: View {
             if let gate = FifthRoute.selected, gate.route, next.textInput != nil {
                 FifthRoute.record("name",["step":next.status.steps])
                 pending = .submitText("検証", true)
+                continue
+            }
+            if launch?.replay == nil,
+               launch?.advanceToChoice == true || launch?.advanceToDialogue == true,
+               let request = next.textInput {
+                let submitted = request.initialText.isEmpty ? "検証" : request.initialText
+                let line = "player_text_input_submitted=1 text=\(submitted) steps=\(next.status.steps)\n"
+                FileHandle.standardError.write(Data(line.utf8))
+                pending = .submitText(submitted, true)
                 continue
             }
             if next.titleQuitCompleted {
@@ -10068,6 +10209,19 @@ struct PlayerWindow: View {
                 continue
             }
             if checkedAudioResume { return }
+            if awaitingPostChoiceDialogue {
+                guard next.status.phase != .stopped, next.status.phase != .finished else {
+                    throw ResourceError.rejected("player_post_choice_dialogue_missing")
+                }
+                if !next.messages.isEmpty {
+                    let text = next.messages.joined(separator: " / ").replacingOccurrences(of: "\n", with: " ")
+                    let line = "player_post_choice_dialogue=1 steps=\(next.status.steps)" +
+                        " messages=\(next.messages.count) text=\(text)\n"
+                    FileHandle.standardError.write(Data(line.utf8))
+                    DispatchQueue.main.async { NSApp.terminate(nil) }
+                    return
+                }
+            }
             if let launch, let selectedIndex = choiceAwaitingReceipt, launch.replayRoute || launch.checkChoiceCount > 0 {
                 guard next.status.phase != .stopped, launch.replayRoute || !next.waitingForChoice else {
                     throw ResourceError.rejected("player_choice_probe_failed")
@@ -10076,8 +10230,20 @@ struct PlayerWindow: View {
                 FileHandle.standardError.write(Data("\(marker) steps=\(next.status.steps) selected_index=\(selectedIndex)\n".utf8))
                 choiceAwaitingReceipt = nil
                 if launch.checkChoiceCount > 0, choiceCursor >= launch.checkChoiceCount {
-                    if FirstLocalLaunch.isChecking { DispatchQueue.main.async { NSApp.terminate(nil) } }
-                    return
+                    if launch.replay == nil {
+                        if !next.messages.isEmpty {
+                            let text = next.messages.joined(separator: " / ").replacingOccurrences(of: "\n", with: " ")
+                            let line = "player_post_choice_dialogue=1 steps=\(next.status.steps)" +
+                                " messages=\(next.messages.count) text=\(text)\n"
+                            FileHandle.standardError.write(Data(line.utf8))
+                            DispatchQueue.main.async { NSApp.terminate(nil) }
+                            return
+                        }
+                        awaitingPostChoiceDialogue = true
+                    } else {
+                        if FirstLocalLaunch.isChecking { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                        return
+                    }
                 }
             }
             let drivesReplay = launch?.replayRoute == true &&
@@ -10327,13 +10493,22 @@ struct PlayerWindow: View {
                         return
                     }
                 }
-                guard choiceCursor < session.replayChoices.count else {
-                    if launch?.replayRoute == true {
-                        throw ResourceError.rejected("player_replay_choices_exhausted: \(choiceCursor) choices, step \(next.status.steps)")
+                let choice: Int32
+                if launch?.replay == nil, session.replayChoices.isEmpty {
+                    choice = next.choices[0]
+                    let labels = next.choices.map { next.choiceText[$0] ?? "" }.joined(separator: " | ")
+                    let line = "player_direct_choice_offered=\(next.choices) labels=\(labels)" +
+                        " steps=\(next.status.steps)\n"
+                    FileHandle.standardError.write(Data(line.utf8))
+                } else {
+                    guard choiceCursor < session.replayChoices.count else {
+                        if launch?.replayRoute == true {
+                            throw ResourceError.rejected("player_replay_choices_exhausted: \(choiceCursor) choices, step \(next.status.steps)")
+                        }
+                        return
                     }
-                    return
+                    choice = session.replayChoices[choiceCursor]
                 }
-                let choice = session.replayChoices[choiceCursor]
                 guard next.choices.contains(choice) else {
                     throw ResourceError.rejected("player_replay_choice_unavailable")
                 }
@@ -11814,9 +11989,45 @@ struct PlayerWindow: View {
         return url
     }
 
-    private func openReplay(assets: SafeDirectory, replayURL: URL, gameURL: URL, ffmpeg: URL, saveURL: URL? = nil) {
+    private func chooseDirectGame(includeSaves: Bool = false) {
+        guard work == nil else { return }
+        let saved = savedReplayLaunch
+        let gamePanel = NSOpenPanel()
+        gamePanel.title = "选择包含 GameData 的原版游戏目录"
+        gamePanel.directoryURL = currentReplay?.game ?? saved?.game
+        gamePanel.canChooseDirectories = true
+        gamePanel.canChooseFiles = false
+        gamePanel.allowsMultipleSelection = false
+        guard gamePanel.runModal() == .OK, let gameURL = gamePanel.url else { return }
+        let assets: SafeDirectory
+        do {
+            assets = try Self.openAssetsDirectory(gameURL, game: gameURL)
+            guard assets.isPackBacked else {
+                issue = "未在该目录检测到 QLIE data*.pack 资源包，请选择包含 GameData 的原版目录。"
+                return
+            }
+        } catch {
+            issue = String(describing: error)
+            return
+        }
+        guard let ffmpeg = chooseDecoder(preferred: currentReplay?.ffmpeg ?? saved?.ffmpeg) else { return }
+        var saveURL: URL?
+        if includeSaves {
+            let savePanel = NSOpenPanel()
+            savePanel.title = "选择与游戏目录分开的存档读写目录"
+            savePanel.directoryURL = currentReplay?.saveURL ?? saved?.saveURL
+            savePanel.canChooseDirectories = true
+            savePanel.canChooseFiles = false
+            savePanel.allowsMultipleSelection = false
+            guard savePanel.runModal() == .OK, let selected = savePanel.url else { return }
+            saveURL = selected
+        }
+        openReplay(assets: assets, replayURL: nil, gameURL: gameURL, ffmpeg: ffmpeg, saveURL: saveURL)
+    }
+
+    private func openReplay(assets: SafeDirectory, replayURL: URL?, gameURL: URL, ffmpeg: URL, saveURL: URL? = nil) {
         let decoder = ffmpeg.resolvingSymlinksInPath().standardizedFileURL
-        let readOnlyRoots = [assets.root, replayURL, gameURL].map {
+        let readOnlyRoots = ([assets.root, gameURL] + (replayURL.map { [$0] } ?? [])).map {
             $0.resolvingSymlinksInPath().standardizedFileURL
         }
         if let saveURL {
@@ -11891,7 +12102,7 @@ struct PlayerWindow: View {
                     opening.cancel()
                 }
                 try Task.checkCancellation()
-                if let count = launch?.checkChoiceCount, count > opened.replayChoices.count {
+                if let count = launch?.checkChoiceCount, launch?.replay != nil, count > opened.replayChoices.count {
                     throw ResourceError.rejected("player_choice_probe_plan_too_short")
                 }
                 currentReplay = configuration
@@ -11920,6 +12131,7 @@ struct PlayerWindow: View {
                 loggedLayerIssues.removeAll()
                 checkedText.removeAll()
                 choiceCursor = 0
+                awaitingPostChoiceDialogue = false
                 session = opened
                 saveImportIssues = opened.saveImportIssues
                 if launch != nil, !saveImportIssues.isEmpty {
@@ -11929,9 +12141,10 @@ struct PlayerWindow: View {
                 try Task.checkCancellation()
                 if launch == nil, issue == nil, state?.status.phase != .stopped {
                     var arguments = [
-                        "--assets-dir", assets.root.path, "--replay-dir", replayURL.path,
+                        "--assets-dir", assets.root.path,
                         "--game-dir", gameURL.path, "--ffmpeg", ffmpeg.path
                     ]
+                    if let replayURL { arguments += ["--replay-dir", replayURL.path] }
                     if let saveURL { arguments += ["--save-dir", saveURL.path] }
                     if let saved = try? JSONEncoder().encode(arguments) { lastLaunchPaths = saved }
                 }

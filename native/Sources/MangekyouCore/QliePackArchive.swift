@@ -682,6 +682,8 @@ package struct QliePackArchive: Sendable {
         return (key, index, keyEntry)
     }
 
+    package var entryPaths: [String] { entries.keys.sorted() }
+
     package func contains(_ relativePath: String) -> Bool {
         entries[relativePath] != nil
     }
@@ -908,6 +910,36 @@ package struct QliePackSet: Sendable {
     package static func open(gameRoot: SafeDirectory,
                              preferredExecutable: String? = nil) throws -> SafeDirectory? {
         try open(directory: gameRoot, keyRoot: gameRoot, preferredExecutable: preferredExecutable)
+    }
+
+    package struct PackEntry: Sendable {
+        package let packIndex: Int
+        package let packName: String
+        package let logicalPath: String
+        package let sourceFile: String
+    }
+
+    package var orderedArchives: [(index: Int, name: String, archive: QliePackArchive)] {
+        archives.compactMap { name, archive -> (Int, String, QliePackArchive)? in
+            guard name.hasPrefix("data"), name.hasSuffix(".pack"),
+                  let index = Int(name.dropFirst(4).dropLast(5)) else { return nil }
+            return (index, name, archive)
+        }.sorted { $0.0 < $1.0 }
+    }
+
+    package func allEntries() -> [PackEntry] {
+        var result: [PackEntry] = []
+        for (index, name, archive) in orderedArchives {
+            for logical in archive.entryPaths {
+                result.append(PackEntry(
+                    packIndex: index,
+                    packName: name,
+                    logicalPath: logical,
+                    sourceFile: "\(name)/\(logical)"
+                ))
+            }
+        }
+        return result
     }
 
     private func split(_ relative: String) throws -> (QliePackArchive, String) {

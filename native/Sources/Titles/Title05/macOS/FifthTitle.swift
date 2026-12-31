@@ -12,7 +12,7 @@ struct FifthTitle: Sendable {
     static let testSoundSHA = "e2b894389ffa44c1acc6a0ea17299a4eb20b48c5d73916e6d57c08e53fbee183"
     static let executable = "美少女万華鏡.exe"
     static let decoderSHA = "7283bdb248f1665e216d483667405b916a0eb67e798198d3b8b9c3920f364f24"
-    let supplemental: SafeDirectory
+    let supplemental: SafeDirectory?
     private let index: ScriptModuleCatalog
 
     init(replay: SafeDirectory, game: SafeDirectory, catalog: Data, summary: Data, recipe: Data,
@@ -30,6 +30,14 @@ struct FifthTitle: Sendable {
             try Self.selectChineseStory(in: &index, assets: assets)
         }
         supplemental = try SafeDirectory(replay.root.appendingPathComponent("additional", isDirectory: true))
+        self.index = index
+    }
+
+    init(directGame game: SafeDirectory, index: ScriptModuleCatalog) throws {
+        guard try SaveEnvelope.slotHeaderProfile(from: game, executable: Self.executable).version == 11 else {
+            throw ResourceError.rejected("fifth_title_profile_mismatch")
+        }
+        supplemental = nil
         self.index = index
     }
 
@@ -74,6 +82,9 @@ struct FifthTitle: Sendable {
     func additional(_ name: String, sha256: String) throws -> Data {
         let preview = name == Self.testSound && sha256 == Self.testSoundSHA
         guard preview || name.hasSuffix(".png") || name.hasSuffix(".b") else {
+            throw ResourceError.missingLocalResource(relativePath: name, expectedSHA256: sha256)
+        }
+        guard let supplemental else {
             throw ResourceError.missingLocalResource(relativePath: name, expectedSHA256: sha256)
         }
         let data = try supplemental.read(name, limit: 2*1024*1024)
