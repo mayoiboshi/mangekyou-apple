@@ -7083,7 +7083,7 @@ struct PlayerWindow: View {
             guard let launch, !launched else { return }
             launched = true
             do {
-                let assets = try SafeDirectory(launch.assets)
+                let assets = try Self.openAssetsDirectory(launch.assets, game: launch.game)
                 var bank = launch.simplifiedChineseSaves ?? launch.saveURL
                 if launch.simplifiedChineseSaves == nil, FifthLocalLaunch.isBundled, !FifthLocalLaunch.selfCheck,
                    FifthRoute.selected == nil, preferImported, let local = bank {
@@ -11720,6 +11720,15 @@ struct PlayerWindow: View {
         return PlayerLaunch(arguments: arguments)
     }
 
+    private static func openAssetsDirectory(_ assetsURL: URL, game gameURL: URL? = nil) throws -> SafeDirectory {
+        let candidate = try SafeDirectory(assetsURL)
+        let keyRoot = try gameURL.map { try SafeDirectory($0) }
+        if let packed = try QliePackSet.open(directory: candidate, keyRoot: keyRoot) {
+            return packed
+        }
+        return candidate
+    }
+
     private func reopenLastReplay() {
         guard work == nil else { return }
         guard let saved = savedReplayLaunch else {
@@ -11727,7 +11736,7 @@ struct PlayerWindow: View {
             return
         }
         do {
-            let assets = try SafeDirectory(saved.assets)
+            let assets = try Self.openAssetsDirectory(saved.assets, game: saved.game)
             openReplay(assets: assets, replayURL: saved.replay, gameURL: saved.game, ffmpeg: saved.ffmpeg, saveURL: saved.saveURL)
         } catch {
             issue = String(describing: error)
@@ -11738,15 +11747,14 @@ struct PlayerWindow: View {
         guard work == nil else { return }
         let saved = savedReplayLaunch
         let assetsPanel = NSOpenPanel()
-        assetsPanel.title = "选择已准备的本地资源副本目录"
+        assetsPanel.title = "选择已准备的本地资源副本目录或游戏目录"
         assetsPanel.directoryURL = currentReplay?.assets.root ?? saved?.assets
         assetsPanel.canChooseDirectories = true
         assetsPanel.canChooseFiles = false
         assetsPanel.allowsMultipleSelection = false
         guard assetsPanel.runModal() == .OK, let assetsURL = assetsPanel.url else { return }
-        let assets: SafeDirectory
         do {
-            assets = try SafeDirectory(assetsURL)
+            _ = try SafeDirectory(assetsURL)
         } catch {
             issue = String(describing: error)
             return
@@ -11765,6 +11773,13 @@ struct PlayerWindow: View {
         gamePanel.canChooseFiles = false
         gamePanel.allowsMultipleSelection = false
         guard gamePanel.runModal() == .OK, let gameURL = gamePanel.url else { return }
+        let assets: SafeDirectory
+        do {
+            assets = try Self.openAssetsDirectory(assetsURL, game: gameURL)
+        } catch {
+            issue = String(describing: error)
+            return
+        }
         guard let ffmpeg = chooseDecoder(preferred: currentReplay?.ffmpeg ?? saved?.ffmpeg) else { return }
         var saveURL: URL?
         if includeSaves {

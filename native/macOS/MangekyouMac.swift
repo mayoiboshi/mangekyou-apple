@@ -9,7 +9,7 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         let sha256: String
     }
 
-    let assets: String
+    let assets: String?
     let replay: String
     let files: [String: FileIdentity]
 
@@ -56,8 +56,14 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
 
     func launch(game: URL) throws -> PlayerLaunch {
         try validateGame(game, verifyContents: false)
-        guard assets.hasPrefix("/"), replay.hasPrefix("/") else { throw LibraryError.profileUnavailable }
-        let assetURL = try SafeDirectory(URL(fileURLWithPath: assets, isDirectory: true)).root
+        guard replay.hasPrefix("/") else { throw LibraryError.profileUnavailable }
+        let assetURL: URL
+        if let assets {
+            guard assets.hasPrefix("/") else { throw LibraryError.profileUnavailable }
+            assetURL = try SafeDirectory(URL(fileURLWithPath: assets, isDirectory: true)).root
+        } else {
+            assetURL = try SafeDirectory(game).root
+        }
         let replayURL = try SafeDirectory(URL(fileURLWithPath: replay, isDirectory: true)).root
         let documents = try FileManager.default.url(for: .documentDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true)
