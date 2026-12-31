@@ -12,8 +12,6 @@ enum FifthTitleScene {
     static let trackPage = "f859e22e234c922a391c42a17430d517e0671d9da917dbf8855f62c5e2676aa4"
     static let option = "b1d163a42e502b5a3508f53fd1871c302da912b57f7656608776a75b7b11dfc7"
     static let voiceCheck = "4627b597fe38dc93a3d6124e3fec9683309426244a8d61bfeeb4ff916f9624d9"
-    static let fontPreview = "bb2f0e86b62c7477f222aa6497026d42e18524f4eefdbaecc423063e9b6889b0"
-    static let opacityPreview = "218cc14aa407a8618b2d9af569de97ea238840ef83114a0ad064a43cec8699e7"
     static let saveFooter = "2a1c539d8c32aecd153fab2b5c0758e649413c5271bb735f361886bb63cb4884"
     static let logExtend = "669c0a3f6931344b2cbb1484eed422516fb0ccfeaaf7e1196d5ca5e910c05894"
     static let yes = "1318d7a81bf11d4f5d0f4b8422c7496ce05387a8b4cae483a301eee1c5d888af"

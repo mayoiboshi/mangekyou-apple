@@ -701,7 +701,7 @@ private actor PlayerSession {
             if FifthRoute.selected?.stage == "strict" {
                 try routeTiming.record(kind: kind, anchor: start + UInt64(ticks) * 1_000_000, ticks: target)
             }
-            try machine.advancePlacementClock(ticks: target)
+            try advancePresentationWait(ticks: target)
             ticks += target
         }
         guard lastVoiceReceipt[channel] == step else {
@@ -743,12 +743,19 @@ private actor PlayerSession {
                                        ticks: target - elapsed)
                 now = target
             } else { now = Int32(min(Double(text.duration), max(measured.rounded(), Double(target)))) }
-            try machine.advancePlacementClock(ticks: now - elapsed)
+            try advancePresentationWait(ticks: now - elapsed)
             elapsed = now
         }
         #if TITLE05_CHECKS
         FileHandle.standardError.write(Data("audit_text=1 step=\(step) interval=\(text.interval) elapsed=\(elapsed) duration=\(text.duration) tapped=\(revealStep == step)\n".utf8))
         #endif
+    }
+
+    // These frames spend host time while the script stays at an event wait.
+    // A pending V11 reset belongs to that frame, before the next input.
+    private func advancePresentationWait(ticks: Int32) throws {
+        let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(ticks) : ticks
+        try machine.advancePlacementClock(ticks: elapsed)
     }
 
     private var startupSkipSteps: Int?
@@ -1736,7 +1743,8 @@ private actor PlayerSession {
                 autoAnchor = position
                 try machine.advanceSecondAuto(ticks:ticks,newLine:fresh)
             } else if isAutomaticDialogueWait {
-                let elapsed = try machine.sampleLiveDialogueSkipClock(ticks: ticks)
+                let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(ticks) :
+                    try machine.sampleLiveDialogueSkipClock(ticks: ticks)
                 try machine.dispatchStopCallback(elapsedTicks: elapsed)
             }
         case .openDialogueLog(let playback, let steps):
@@ -1882,9 +1890,10 @@ private actor PlayerSession {
             if machine.phase == .waiting, let remaining = machine.clickWaitRemaining, remaining >= 0 {
                 let status = machine.playbackStatus
                 if startupSkipSteps == status.steps, Self.startupWaitCanBeSkipped(status.currentLocation) {
-                    startupSkipSteps = nil
-                    try machine.advanceClickWait(ticks: remaining)
-                    try machine.advancePlacementClock(ticks: remaining)
+                    let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(remaining) : remaining
+                    if elapsed >= remaining { startupSkipSteps = nil }
+                    try machine.advanceClickWait(ticks: elapsed)
+                    try machine.advancePlacementClock(ticks: elapsed)
                     if traceStartup, let location = status.currentLocation {
                         FileHandle.standardError.write(Data(
                             "player_startup_skip source=\(location.sourceFile) remaining=\(remaining)\n".utf8))
@@ -1947,8 +1956,13 @@ private actor PlayerSession {
                 if !accelerated || sample || sampledPreviousWait { await presentTimedFrame(playbackSnapshot()) }
                 sampledPreviousWait = sample
                 let ticks = try await waitTicks(remaining, sampleAccelerated: sample, frameStart: frameStart)
-                let elapsed = firstTitle ? try machine.consumeResearchSkipTime(hostTicks: ticks,
-                    allowHeadlessStreams: true, allowObservedDirectSounds: true, allowHeadlessMovies: true) : ticks
+                let elapsed: Int32
+                if fifthTitle != nil {
+                    elapsed = try machine.fifthWaitTicks(ticks)
+                } else if firstTitle {
+                    elapsed = try machine.consumeResearchSkipTime(hostTicks: ticks,
+                        allowHeadlessStreams: true, allowObservedDirectSounds: true, allowHeadlessMovies: true)
+                } else { elapsed = ticks }
                 try machine.advanceClickWait(ticks: elapsed)
                 try machine.advancePlacementClock(ticks: elapsed)
                 continue
@@ -1972,7 +1986,8 @@ private actor PlayerSession {
                 }
                 sampledPreviousWait = sample
                 let wallTicks = try await waitTicks(request.duration, sampleAccelerated: sample, frameStart: frameStart)
-                let ticks = try machine.sampleLiveDialogueSkipClock(ticks: wallTicks)
+                let ticks = fifthTitle != nil ? try machine.fifthWaitTicks(wallTicks) :
+                    try machine.sampleLiveDialogueSkipClock(ticks: wallTicks)
                 try machine.advanceTimedStop(ticks: ticks)
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
@@ -2005,12 +2020,16 @@ private actor PlayerSession {
                 let frameStart = !accelerated ? ProcessInfo.processInfo.systemUptime : nil
                 if !accelerated { await presentTimedFrame(playbackSnapshot()) }
                 let ticks = try await waitTicks(endpoint, frameStart: frameStart)
-                try machine.advancePlacementClock(ticks: ticks)
+                try advancePresentationWait(ticks: ticks)
                 continue
             }
             if skipAudioForChoiceProbe, machine.soundPlaybackRequest != nil {
                 try machine.acknowledgeSoundPlayback()
                 continue
+            }
+            if fifthTitle != nil, machine.liveDialogueSkipIsActive, machine.isWaitingForStoryChoice {
+                // The branch takes a fresh input. Never carry Skip into its first line.
+                machine.cancelLiveDialogueSkip()
             }
             if secondTitle, machine.isWaitingForStoryChoice || machine.canStartFromTitle {
                 machine.stopDialoguePlaybackMode()
@@ -2398,11 +2417,11 @@ private actor PlayerSession {
         let selectionTransition = layer.resource.rangeSHA256 == Self.selectionTransitionDigest
         let opacityPreview = firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationOpacityPreview ||
             layer.resource.sourceSHA256 == ScriptMachine.configurationOpacityPreviewDigest ||
-            fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.opacityPreview
+            fifthTitle != nil && layer.resource.sourceSHA256 == ScriptImageRecipe.fifthOpacityPreview
         let configurationPreview = opacityPreview ||
             firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationFontPreview ||
             layer.resource.sourceSHA256 == ScriptMachine.configurationFontPreviewDigest ||
-            fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.fontPreview
+            fifthTitle != nil && layer.resource.sourceSHA256 == ScriptImageRecipe.fifthFontPreview
         let secondWindow = secondTitle && layer.resource.sourceSHA256 == SecondLocalLaunch.windowFrame
         let alphaOnly = (fifthTitle != nil || secondWindow) && layer.unappliedTransformReasons == ["config_message_alpha_pending"] &&
             (configurationPreview || secondWindow || layer.resource.sourceSHA256 == Self.dialogueFrameDigest)
@@ -2412,9 +2431,11 @@ private actor PlayerSession {
               layer.scaleXPercent == 100, layer.scaleYPercent == 100 else { return nil }
         let defaultTime: Int32? = configurationPreview || secondWindow ? 0 : nil
         guard let member = layer.selectedMember ?? defaultTime,
-              let ticks = layer.motionElapsedTicks ?? defaultTime,
-              let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
-              let entries = recipe.scopedTextureKeys(keys) else { return nil }
+              let ticks = layer.motionElapsedTicks ?? defaultTime else { return nil }
+        let keys = fifthTitle != nil && configurationPreview ?
+            recipe.fifthMotionKeys(layer.resource, member: member, ticks: ticks) :
+            recipe.motionKeys(layer.resource, selectedMember: member, time: ticks)
+        guard let keys, let entries = recipe.scopedTextureKeys(keys) else { return nil }
         if selectionTransition {
             guard layer.boundTextureLocations.isEmpty, entries.count == 1,
                   entries[0].texture.texture_numbers?.first == 0, entries[0].states.count <= 1 else { return nil }
@@ -8293,7 +8314,7 @@ struct PlayerWindow: View {
             let digest = (try? JSONEncoder().encode(text))?.sha256Hex ?? "-"
             let more = current.stopCallbackButtons.values.contains { $0.array == "extendbutton" }
             let voice = audio.contains { ScriptMachine.streamSaveChannelIndex($0.key) == 16 && $0.value.isPlaying }
-            let row = "audit_log command=\(command) step=\(current.status.steps) log=\(current.isDialogueLogFrame) rows=\(current.messages.count) more=\(more) scroll=\(current.dialogueLogScrollbar?.value ?? -1) max=\(current.dialogueLogScrollbar?.maximum ?? -1) quick=\(current.hasQuickSlot) text=\(digest) storyVoice=\(voice)"
+            let row = "audit_log command=\(command) step=\(current.status.steps) log=\(current.isDialogueLogFrame) rows=\(current.messages.count) more=\(more) scroll=\(current.dialogueLogScrollbar?.value ?? -1) max=\(current.dialogueLogScrollbar?.maximum ?? -1) quick=\(current.hasQuickSlot) text=\(digest) storyVoice=\(voice) skip=\(current.dialogueFastForwardActive)"
             FileHandle.standardError.write(Data("\(row)\n".utf8))
             if name == "finish" {
                 let ok = masterGain == 0 && issue == nil && !current.isSystemLoadFrame && current.canOpenDialogueLog
@@ -8312,6 +8333,10 @@ struct PlayerWindow: View {
         let input: PlayerSession.Input?
         if let action = logProbe(command, frame: current) {
             input = action
+        } else if command == "skipclock", options.hasPrefix("logcheck fast "),
+                  current.dialogueFastForwardActive, !current.waitingForChoice, !current.isSystemLoadFrame {
+            // Accelerated QA has no idle timer. Send one regular Skip clock input.
+            input = .dialogueClock(64)
         } else if name == "click", !current.isSystemLoadFrame, !current.canStartFromTitle,
            !current.waitingForChoice {
             input = .click

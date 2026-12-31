@@ -57,7 +57,7 @@ flowchart TB
 
 | 关注点 | 源码定位 |
 | --- | --- |
-| macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/macOS/MangekyouMac.swift#L140)、[PlayerSession](../native/macOS/PlayerWindow.swift#L602) |
+| macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/macOS/MangekyouMac.swift#L140)、[PlayerSession](../native/macOS/PlayerWindow.swift#L618) |
 | iPad 入口、资源导入、运行会话 | [MangekyouPad](../native/iPad/MangekyouPad.swift)、[FourthRuntime](../native/iPad/FourthTitle.swift#L106) |
 | 解析与单步执行 | [ScriptRepository](../native/Sources/MangekyouCore/ScriptRepository.swift)、[ScriptProgram](../native/Sources/MangekyouCore/ScriptProgram.swift)、[ScriptMachine.step](../native/Sources/MangekyouCore/ScriptMachine.swift) |
 | 指令分派与候选状态 | [分派表](../native/Sources/MangekyouCore/ScriptMachine+Dispatch.swift)、[ScriptStep](../native/Sources/MangekyouCore/ScriptStep.swift)、[跳转与调用](../native/Sources/MangekyouCore/ScriptMachine+FlowInstructions.swift)、[读入对象](../native/Sources/MangekyouCore/ScriptMachine+LoadInstructions.swift) |

@@ -2,6 +2,9 @@ import Foundation
 import MangekyouCore
 
 extension ScriptImageRecipe {
+    package static let fifthFontPreview = "bb2f0e86b62c7477f222aa6497026d42e18524f4eefdbaecc423063e9b6889b0"
+    package static let fifthOpacityPreview = "218cc14aa407a8618b2d9af569de97ea238840ef83114a0ad064a43cec8699e7"
+
     /// The V11 profile stores these ABMP clocks separately from the draw
     /// keys. Apply a literal backward jump on each track, preserving elapsed
     /// time beyond the jump. The first unconditional jump makes any later
@@ -9,13 +12,22 @@ extension ScriptImageRecipe {
     package func fifthMotionKeys(_ container: ScriptLocation, member: Int32, ticks: Int32) -> [MotionKey]? {
         let hash = container.sourceSHA256
         let portrait = hash == "52d65f9113d5c32e62800398ffcda3a3046a248e9c6098fa5cb583dfc86fdc11"
-        guard portrait || hash == "a8f03fddcebe325fa03389283aea608c17736f71786671c20476dd43bec9fe9d" ||
+        let preview = hash == Self.fifthFontPreview || hash == Self.fifthOpacityPreview
+        guard preview || portrait || hash == "a8f03fddcebe325fa03389283aea608c17736f71786671c20476dd43bec9fe9d" ||
                 hash == "88e81e47401c1c4ad6affa5e3b2cb43eb4166c6392a0b5b72f057938296022d0" else {
             return motionKeys(container,selectedMember:member,time:ticks)
         }
         guard ticks >= 0, container.rangeSHA256 == hash, container.byteOffset == 0,
               let layers = validTimelines[hash]?[Int(member)],
               let clocks = validClockTimelines[hash]?[Int(member)], layers.count == clocks.count else { return nil }
+        // Both *Enable previews jump back to key zero on all four tracks.
+        // The later blank keys must never replace the live frame or alpha.
+        if preview {
+            guard member == 0, clocks.count == 4, clocks.allSatisfy({
+                $0.count >= 2 && $0[0].time == 0 && $0[0].time_control_inputs == [0,0,0,0] &&
+                $0[1].time == 1000 && $0[1].time_control_inputs == [1,0,0,0]
+            }) else { return nil }
+        }
         var times: [Double] = []
         for (layer,clock) in zip(layers,clocks) {
             guard layer.count == clock.count, zip(layer,clock).allSatisfy({ $0.time == $1.time }) else { return nil }
