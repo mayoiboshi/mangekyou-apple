@@ -45,21 +45,10 @@ struct FifthMenuSound {
                 isVoice = false
             }
         } else {
-            guard let index = stream else { return nil }
-            switch entry?.lowercased() {
-            case "@@!config" where index == 14 && source.sourceSHA256 == FifthTitle.testSoundSHA:
-                isVoice = false
-            case "@@!log" where task.isLinkedLogTask:
-                guard task.playbackStatus.currentLocation?.sourceSHA256 ==
-                        "c987b389b77b6931152bebd17b5d4ad5c9f43c3bfaa2fee04068a7d024c999b3",
-                      try task.value(named: "#VoicePlaySoundChannel").integer == index,
-                      task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
-                      !task.researchSoundPlaybackHasPendingSeek else {
-                    throw ResourceError.rejected("fifth_log_voice_outside_profile")
-                }
-                isVoice = true
-            default: return nil
-            }
+            guard let index = stream,
+                  let voice = try FifthTitle.menuSoundIsVoice(task, source: source, index: index, entry: entry)
+            else { return nil }
+            isVoice = voice
         }
         self.source = source
         self.channel = channel

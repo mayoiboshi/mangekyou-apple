@@ -45,13 +45,19 @@ flowchart TB
     Save <--> Slots
 ```
 
-箭头表示运行时调用或数据流。构建依赖见 [Swift Package 清单](../native/Package.swift)。`MangekyouApp` 依赖 `MangekyouCore` 和 `MangekyouMedia`，`MangekyouMedia` 依赖 `MangekyouCore`。iPad 通过独立的 [Xcode 工程](../native/iPad/MangekyouPad.xcodeproj/project.pbxproj) 接入两个共享库。
+箭头表示运行时调用或数据流。构建依赖见 [Swift Package 清单](../native/Package.swift)。`macOS` 可执行目标生成 `Mangekyou`，依赖 `MangekyouCore` 和 `MangekyouMedia`，`MangekyouMedia` 依赖 `MangekyouCore`。iPad 通过独立的 [Xcode 工程](../native/iPad/MangekyouPad.xcodeproj/project.pbxproj) 接入两个共享库。
+
+### 平台与作品目录
+
+[macOS](../native/macOS/) 和 [iPad](../native/iPad/) 分别放置两个平台的入口。脚本与媒体的共享实现仍在 `Sources/MangekyouCore` 和 `Sources/MangekyouMedia`。作品目录按实际归属拆分，跨作品使用的窗口、输入、音频和设置保留在平台目录。
+
+[第五作](../native/Sources/Titles/Title05/README.md) 的 `Core/`、`Media/` 和 `macOS/` 分别由上述两个共享库和 macOS 可执行目标编译。专用桌面构建额外使用 `Desktop/`。其他作品的目录已预留，空目录不参与构建。
 
 ## 源码入口
 
 | 关注点 | 源码定位 |
 | --- | --- |
-| macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/Sources/MangekyouApp/MangekyouApp.swift#L137)、[PlayerSession](../native/Sources/MangekyouApp/PlayerWindow.swift#L457) |
+| macOS 游戏库、窗口、平台输入 | [MangekyouApplication](../native/macOS/MangekyouMac.swift#L140)、[PlayerSession](../native/macOS/PlayerWindow.swift#L602) |
 | iPad 入口、资源导入、运行会话 | [MangekyouPad](../native/iPad/MangekyouPad.swift)、[FourthRuntime](../native/iPad/FourthTitle.swift#L106) |
 | 解析与单步执行 | [ScriptRepository](../native/Sources/MangekyouCore/ScriptRepository.swift)、[ScriptProgram](../native/Sources/MangekyouCore/ScriptProgram.swift)、[ScriptMachine.step](../native/Sources/MangekyouCore/ScriptMachine.swift) |
 | 指令分派与候选状态 | [分派表](../native/Sources/MangekyouCore/ScriptMachine+Dispatch.swift)、[ScriptStep](../native/Sources/MangekyouCore/ScriptStep.swift)、[跳转与调用](../native/Sources/MangekyouCore/ScriptMachine+FlowInstructions.swift)、[读入对象](../native/Sources/MangekyouCore/ScriptMachine+LoadInstructions.swift) |

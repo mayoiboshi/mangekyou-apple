@@ -4,13 +4,22 @@
 
 ## 源码布局
 
-第五作沿用 [SwiftUI 播放器](../Sources/MangekyouApp/)。桌面构建将 [FifthDesktopBindings.swift](FifthDesktopBindings.swift) 编入 `MangekyouCore`，将 [Media](Media/) 中的 Swift 文件编入 `MangekyouMedia`，并在编译应用时启用 `TITLE05_DESKTOP`。本机应用通过 `Playback05.json` 定位原作、素材、回放配置、解码器及可写进度目录。
+第五作沿用 [macOS 播放器](../../../macOS/)。[Swift Package](../../../Package.swift) 保留两个共享库和可执行产品 `Mangekyou`。各目录按下表参与编译。
 
-通用 Swift Package 可以独立构建和运行自建测试。第五作额外依赖与游戏版本匹配的本机配置、媒体工具及资源清单。
+| 目录 | 内容 | 编译目标 |
+|---|---|---|
+| [Core](Core/) | V11 相机、视频绑定和特定章节的控制逻辑 | `MangekyouCore` |
+| [Media](Media/) | 指定章节的滤镜和纹理处理 | `MangekyouMedia` |
+| [macOS](macOS/) | 启动与存档、简中选择、标题、立绘、特效和路线检查 | `macOS` |
+| [Desktop/Core](Desktop/Core/) | 第五作窗口使用的脚本机扩展 | 专用桌面构建加入 `MangekyouCore` |
+| [Desktop/Media](Desktop/Media/) | 动画与粒子轨道 | 专用桌面构建加入 `MangekyouMedia` |
+| [Tools](Tools/) | 应用图标工具 | 单独运行 |
+
+专用构建启用 `TITLE05_DESKTOP`，并通过 `Playback05.json` 定位本机原作、已准备的素材、配置、解码器及可写进度。通用 Swift Package 可以独立构建和运行自建测试。
 
 ### 对白记录候选版
 
-Orchard 工作区的 `bin/mangekyou candidate` 单独编译本机候选版。它核对 R348 源码清单后，把 [DialogueLog.patch](DialogueLog.patch) 仅应用到临时目录里的两个 Core 源文件副本。其余源文件直接参与编译。应用层同时开启 `TITLE05_DESKTOP` 与 `TITLE05_LOG`。不要在检出目录应用补丁，冻结的 CLI 需要原始文件摘要。
+Orchard 工作区的 `bin/mangekyou candidate` 单独编译本机候选版。它独立核验 R348 冻结版本的历史源码后，把 [DialogueLog.patch](Desktop/DialogueLog.patch) 仅应用到临时目录里的两个 Core 源文件副本。其余源文件直接参与编译。应用层同时开启 `TITLE05_DESKTOP` 与 `TITLE05_LOG`。共享源码保持原样，历史 CLI 与当前桌面构建分别记录身份。
 
 第五作脚本每次增加 50 条对白，最多显示 200 条。扩展到 200 条时，一次操作需要超过 15,000 步。桌面版为记录页分配每次调用 32,768 步、整次打开 262,144 步。其余菜单的限额不变。
 
