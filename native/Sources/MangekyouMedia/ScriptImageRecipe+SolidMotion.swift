@@ -88,8 +88,9 @@ extension ScriptImageRecipe {
                                  camera: CGAffineTransform, sampling: UInt8?) -> SolidMotionPlan? {
         let host = hostBlend ?? 0
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
-              member == 0, Self.auditedSolidMotionContainers.contains(container.sourceSHA256),
-              validTimelines[container.sourceSHA256]?[Int(member)] != nil,
+              member == 0, Self.auditedSolidMotionContainers.contains(container.sourceSHA256) else { return nil }
+        ensureParsed(container: container)
+        guard validTimelines[container.sourceSHA256]?[Int(member)] != nil,
               extendedValues(container)?.isEmpty == true,
               let authored = motionCanvasInputs(container),
               (1...8192).contains(authored.width), (1...8192).contains(authored.height),

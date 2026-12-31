@@ -1,7 +1,7 @@
 import Foundation
 
 /// Save codec zero, reconstructed from the original 0x4e1be0 reader.
-enum SaveBPE {
+package enum SaveBPE {
     /// Identity dictionaries encode bytes without changing the native block format.
     static func encodeLiterals(_ data: Data) throws -> Data {
         let blockSize = 4096
@@ -27,7 +27,7 @@ enum SaveBPE {
         return result
     }
 
-    static func decode(_ data: Data) throws -> Data {
+    package static func decode(_ data: Data) throws -> Data {
         let input = Data(data)
         let hasSignature = input.starts(with: [0x31, 0x50, 0x43, 0xff])
         guard input.count >= (hasSignature ? 12 : 4) else {

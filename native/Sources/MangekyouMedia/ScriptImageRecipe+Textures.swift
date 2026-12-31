@@ -116,8 +116,10 @@ extension ScriptImageRecipe {
                              InventoryScanner.signature(payload) == "PNG")
                 ? nil : try ResourceImage.decode(payload)
         } else {
+            let textureContainerDigest = ImageMemberRecipe.digest(data)
+            ensureParsed(data: data, digest: textureContainerDigest)
             guard let slot = key.texture_numbers?.first,
-                  let member = texturesByContainer[ImageMemberRecipe.digest(data)]?[Int(slot)],
+                  let member = texturesByContainer[textureContainerDigest]?[Int(slot)],
                   member.image_anchor_words == [0, 0, 0] || (allowTinyAnchorCandidate &&
                     member.image_anchor_words.map(Self.isTinyAnchorOffsetCandidate) == true) else {
                 throw ResourceError.rejected("unsupported_texture_preview_member_or_anchor")

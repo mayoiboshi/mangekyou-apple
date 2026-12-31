@@ -1,4 +1,3 @@
-#if TITLE05_DESKTOP || TITLE01_DESKTOP || TITLE02_DESKTOP || TITLE03_DESKTOP
 import Foundation
 
 /// Keep the script VM and the synchronous Core Graphics compositor on a
@@ -43,4 +42,3 @@ final class FifthPlayerExecutor: SerialExecutor, @unchecked Sendable {
         return jobs.removeFirst()
     }
 }
-#endif

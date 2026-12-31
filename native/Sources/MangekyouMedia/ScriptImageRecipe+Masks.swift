@@ -26,8 +26,11 @@ extension ScriptImageRecipe {
               key.source_areas == [[0,0,0,0],[0,0,0,0]], let ratio = key.literalAnchorRatio,
               ratio.x == 0.5, ratio.y == 0.5,
               let raw = key.dual_texture_raw_inputs, raw.layout == "ablayer18", raw.key_cc == 0,
-              let transfer = key.sampledDualTransferValue.flatMap(UInt8.init(exactly:)),
-              let members = texturesByContainer[location.sourceSHA256], members.count == 2,
+              let transfer = key.sampledDualTransferValue.flatMap(UInt8.init(exactly:)) else {
+            throw ResourceError.rejected("k07_lines_binding_or_motion_unverified")
+        }
+        ensureParsed(data: container, digest: location.sourceSHA256)
+        guard let members = texturesByContainer[location.sourceSHA256], members.count == 2,
               let first = members[0], let second = members[1],
               first.sha256 == "c69daad97132bc7ea28fe4b4cc078c59f62f95f716c3a198be21bf2b761b844d",
               second.sha256 == "e7f84290c2e433cad3c73eea9b5db5753cb0e0a2a3470df972920ae88ee8824f",
@@ -65,8 +68,12 @@ extension ScriptImageRecipe {
               let colors = key.sampledNestedColors, let opacity = key.sampledOpacity,
               let mode = key.nested_mask_mode, mode <= 7, let transfer = key.sampledDualTransferValue,
               let prepared = TwoTexturePixel.command3Threshold(value: transfer, rawMode: mode),
-              let numbers = key.texture_numbers, numbers.count == 2, numbers[0] != numbers[1],
-              let members = texturesByContainer[ImageMemberRecipe.digest(data)],
+              let numbers = key.texture_numbers, numbers.count == 2, numbers[0] != numbers[1] else {
+            throw ResourceError.rejected("nested_mask_inputs_unsupported")
+        }
+        let nestedMaskDigest = ImageMemberRecipe.digest(data)
+        ensureParsed(data: data, digest: nestedMaskDigest)
+        guard let members = texturesByContainer[nestedMaskDigest],
               let first = members[Int(numbers[0])], let second = members[Int(numbers[1])],
               first.image_anchor_words == [0, 0, 0], second.image_anchor_words == [0, 0, 0],
               first.format == "PNG", second.format == "PNG",
@@ -162,8 +169,11 @@ extension ScriptImageRecipe {
               let input = key.dual_texture_raw_inputs, input.layout == "ablayer18",
               input.output_b1 == 0, input.output_ac == 0, input.output_b2 == 0,
               (input.key_cc == 4 || input.key_cc == 132), let value = key.sampledDualTransferValue,
-              let prepared = TwoTexturePixel.command3Threshold(value: value, rawMode: UInt32(input.key_cc)),
-              let textures = texturesByContainer[digest], let surfaceMember = textures[0],
+              let prepared = TwoTexturePixel.command3Threshold(value: value, rawMode: UInt32(input.key_cc)) else {
+            throw ResourceError.rejected("center_transition_inputs_unsupported")
+        }
+        ensureParsed(data: data, digest: digest)
+        guard let textures = texturesByContainer[digest], let surfaceMember = textures[0],
               surfaceMember.name?.lowercased().hasPrefix("*messurface") == true,
               let fadeMember = textures[1], fadeMember.name?.lowercased() == "fade.png" else {
             throw ResourceError.rejected("center_transition_inputs_unsupported")
@@ -275,8 +285,12 @@ extension ScriptImageRecipe {
               let inputs = key.type11_color_inputs, inputs.count == 3,
               (0...0xffffff).contains(inputs[0]), (0...0xffffff).contains(inputs[1]),
               let rawWeight = UInt8(exactly: inputs[2]),
-              let slots = key.texture_numbers, slots.count == 2,
-              let textures = texturesByContainer[ImageMemberRecipe.digest(data)],
+              let slots = key.texture_numbers, slots.count == 2 else {
+            throw ResourceError.rejected("unsupported_two_texture_key")
+        }
+        let twoTextureDigest = ImageMemberRecipe.digest(data)
+        ensureParsed(data: data, digest: twoTextureDigest)
+        guard let textures = texturesByContainer[twoTextureDigest],
               let firstMember = textures[Int(slots[0])], let secondMember = textures[Int(slots[1])],
               firstMember.image_anchor_words == [0, 0, 0],
               secondMember.image_anchor_words == [0, 0, 0] else {
@@ -378,8 +392,9 @@ extension ScriptImageRecipe {
         let additive = container.rangeSHA256 == "7f71b227e46a73da8b74bb720dafc1875ff971eaf85e1dc10a12a5a9a51e69c1"
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256,
               key.type == 1, key.blend == (additive ? 7 : 1), key.sampling == 0,
-              let alpha = key.sampledOpacity, key.type1_color_inputs == [0xffffff, 0xffffff],
-              let size = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_canvas_inputs).first,
+              let alpha = key.sampledOpacity, key.type1_color_inputs == [0xffffff, 0xffffff] else { return nil }
+        ensureParsed(container: container)
+        guard let size = entriesByContainer[container.sourceSHA256]?.compactMap(\.motion_canvas_inputs).first,
               size.width == 1280, size.height == 720 else { return nil }
         switch container.rangeSHA256 {
         case "dea47b18a5dac17a733523ca0a8c00167bf24217b168bf5330e8f11097f0d354":

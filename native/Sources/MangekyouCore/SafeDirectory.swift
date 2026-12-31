@@ -69,6 +69,21 @@ public struct SafeDirectory: Sendable {
 
     public let root: URL
     private let directOpenAnchor: URL?
+    private var packArchives: QliePackSet?
+
+    package var isPackBacked: Bool { packArchives != nil }
+
+    package var qliePacks: QliePackSet? { packArchives }
+
+    package func readingQliePacks(_ archives: QliePackSet) -> Self {
+        var result = self
+        result.packArchives = archives
+        return result
+    }
+
+    package func containsPackEntry(_ relative: String) throws -> Bool {
+        try packArchives?.contains(relative) ?? false
+    }
 
     public init(_ root: URL) throws {
         try self.init(root, directOpenAnchor: nil)
@@ -189,11 +204,41 @@ public struct SafeDirectory: Sendable {
     }
 
     public func withFile<T>(_ relative: String, _ body: (Int32, Int64) throws -> T) throws -> T {
+        if let packArchives {
+            let data = try packArchives.read(relative, limit: QliePackArchive.maxEntryBytes)
+            return try Self.withAnonymousTempFile(data, body)
+        }
         let fd = try openPath(Self.components(relative), directory: false)
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_size >= 0 else { throw ResourceError.system("file_size", errno) }
         return try body(fd, Int64(info.st_size))
+    }
+
+    private static func withAnonymousTempFile<T>(_ data: Data, _ body: (Int32, Int64) throws -> T) throws -> T {
+        let rawTemp = FileManager.default.temporaryDirectory.path
+        guard let canonical = rawTemp.withCString({ realpath($0, nil) }) else {
+            throw ResourceError.system("pack_temp_root", errno)
+        }
+        let tempRoot = URL(fileURLWithPath: String(cString: canonical), isDirectory: true)
+        free(canonical)
+        let path = tempRoot.appendingPathComponent(".mangekyou-pack-\(UUID().uuidString)").path
+        let fd = path.withCString { open($0, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
+        guard fd >= 0 else { throw ResourceError.system("pack_temp_open", errno) }
+        _ = path.withCString { unlink($0) }
+        defer { close(fd) }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let count = write(fd, base.advanced(by: written), raw.count - written)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw ResourceError.system("pack_temp_write", errno) }
+                written += count
+            }
+        }
+        guard lseek(fd, 0, SEEK_SET) == 0 else { throw ResourceError.system("pack_temp_seek", errno) }
+        return try body(fd, Int64(data.count))
     }
 
     public static func movieSHA256(fd: Int32, size: Int64) throws -> String {
@@ -227,6 +272,9 @@ public struct SafeDirectory: Sendable {
 
     public func read(_ relative: String, limit: Int = 16 * 1024 * 1024) throws -> Data {
         guard limit >= 0, limit <= 64 * 1024 * 1024 else { throw ResourceError.rejected("file_limit") }
+        if let packArchives {
+            return try packArchives.read(relative, limit: limit)
+        }
         return try withFile(relative) { fd, size in
             guard size <= Int64(limit) else { throw ResourceError.rejected("file_size_limit") }
             return try Self.read(fd: fd, offset: 0, count: Int(size))

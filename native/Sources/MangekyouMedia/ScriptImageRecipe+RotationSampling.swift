@@ -6,8 +6,9 @@ extension ScriptImageRecipe {
     /// The action clock and layer clocks have distinct V11 rounding rules.
     package func auditedClickLayerKeys(_ container: ScriptLocation, member: Int32,
                                        times: [Int32]) -> [MotionKey]? {
-        guard member == 1,
-              let layers = validTimelines[container.sourceSHA256]?[Int(member)], layers.count == 3,
+        guard member == 1 else { return nil }
+        ensureParsed(container: container)
+        guard let layers = validTimelines[container.sourceSHA256]?[Int(member)], layers.count == 3,
               let clocks = validClockTimelines[container.sourceSHA256]?[Int(member)], clocks.count == 3,
               Self.auditedClickRotation(container: container, member: member, layerIndex: 2,
                                         keys: layers[2], clock: clocks[2]) != nil else { return nil }

@@ -6,17 +6,33 @@ import MangekyouCore
 struct ImageLayerClockKey: Decodable, Sendable {
     let time: Int32
     let time_control_inputs: [Int32]?
+
+    init(time: Int32, timeControlInputs: [Int32]?) {
+        self.time = time
+        self.time_control_inputs = timeControlInputs
+    }
 }
 
 struct ImageMemberRecipe: Decodable, Sendable {
     struct MotionCanvasInputs: Decodable, Sendable {
         let width: Int
         let height: Int
+
+        init(width: Int, height: Int) {
+            self.width = width
+            self.height = height
+        }
     }
     struct FrameReference: Decodable, Sendable {
         let offset: Int
         let length: Int
         let sha256: String
+
+        init(offset: Int, length: Int, sha256: String) {
+            self.offset = offset
+            self.length = length
+            self.sha256 = sha256
+        }
     }
     struct DirectNestedMotion: Decodable, Sendable {
         let container_sha256: String
@@ -29,6 +45,28 @@ struct ImageMemberRecipe: Decodable, Sendable {
         let canvas: MotionCanvasInputs?
         let image_anchor_words: [UInt32]?
         let nested_slots: [Int: DirectNestedMotion]?
+
+        init(containerSHA256: String,
+             offset: Int,
+             length: Int,
+             sha256: String,
+             duration: Int32,
+             loopStart: Int32,
+             timelines: [Int: [[ScriptImageRecipe.MotionKey]]],
+             canvas: MotionCanvasInputs?,
+             imageAnchorWords: [UInt32]?,
+             nestedSlots: [Int: DirectNestedMotion]?) {
+            self.container_sha256 = containerSHA256
+            self.offset = offset
+            self.length = length
+            self.sha256 = sha256
+            self.duration = duration
+            self.loop_start = loopStart
+            self.timelines = timelines
+            self.canvas = canvas
+            self.image_anchor_words = imageAnchorWords
+            self.nested_slots = nestedSlots
+        }
 
         func boundPayload(_ parent: Data, location: ScriptLocation) throws -> Data {
             guard container_sha256 == location.rangeSHA256, offset >= 22, offset <= parent.count,
@@ -70,9 +108,23 @@ struct ImageMemberRecipe: Decodable, Sendable {
     let second_title_scene: SecondTitleScene?
     let imoavi_frame_references: [FrameReference]?
     let motion_canvas_inputs: MotionCanvasInputs?
-    struct MotionDurationInputs: Decodable, Sendable { let duration: Int32; let loop_start: Int32 }
+    struct MotionDurationInputs: Decodable, Sendable {
+        let duration: Int32
+        let loop_start: Int32
+
+        init(duration: Int32, loopStart: Int32) {
+            self.duration = duration
+            self.loop_start = loopStart
+        }
+    }
     let motion_duration_inputs: MotionDurationInputs?
-    struct MotionUpdateThreshold: Decodable, Sendable { let effective_value: Int32 }
+    struct MotionUpdateThreshold: Decodable, Sendable {
+        let effective_value: Int32
+
+        init(effectiveValue: Int32) {
+            self.effective_value = effectiveValue
+        }
+    }
     let motion_update_threshold: MotionUpdateThreshold?
     let name: String?
     let format: String?
@@ -94,6 +146,58 @@ struct ImageMemberRecipe: Decodable, Sendable {
     let offset: Int
     let length: Int
     let sha256: String
+
+    init(containerSHA256: String,
+         offset: Int,
+         length: Int,
+         sha256: String,
+         format: String?,
+         name: String? = nil,
+         width: Int? = nil,
+         height: Int? = nil,
+         imageSlot: Int? = nil,
+         imageAnchorWords: [UInt32]? = nil,
+         imoaviFrameReferences: [FrameReference]? = nil,
+         motionCanvasInputs: MotionCanvasInputs? = nil,
+         motionDurationInputs: MotionDurationInputs? = nil,
+         motionUpdateThreshold: MotionUpdateThreshold? = nil,
+         motionNameCandidates: [String]? = nil,
+         nonDrawingMotionIndices: [Int32]? = nil,
+         motionKeyTypes: [Int: [Int32]]? = nil,
+         motionLayerFlags: [Int: [UInt8]]? = nil,
+         motionClockTimelines: [Int: [[ImageLayerClockKey]]]? = nil,
+         motionTimelines: [Int: [[ScriptImageRecipe.MotionKey]]]? = nil,
+         partialMotionTimelines: [Int: [[ScriptImageRecipe.MotionKey]]]? = nil,
+         directNestedMotionSlots: [Int: DirectNestedMotion]? = nil,
+         extendedScalarValues: [Int: Int32]? = nil,
+         memoLines: [String]? = nil,
+         secondTitleScene: SecondTitleScene? = nil) {
+        self.container_sha256 = containerSHA256
+        self.offset = offset
+        self.length = length
+        self.sha256 = sha256
+        self.format = format
+        self.name = name
+        self.width = width
+        self.height = height
+        self.image_slot = imageSlot
+        self.image_anchor_words = imageAnchorWords
+        self.imoavi_frame_references = imoaviFrameReferences
+        self.motion_canvas_inputs = motionCanvasInputs
+        self.motion_duration_inputs = motionDurationInputs
+        self.motion_update_threshold = motionUpdateThreshold
+        self.motion_name_candidates = motionNameCandidates
+        self.non_drawing_motion_indices = nonDrawingMotionIndices
+        self.motion_key_types = motionKeyTypes
+        self.motion_layer_flags = motionLayerFlags
+        self.motion_clock_timelines = motionClockTimelines
+        self.motion_timelines = motionTimelines
+        self.partial_motion_timelines = partialMotionTimelines
+        self.direct_nested_motion_slots = directNestedMotionSlots
+        self.extended_scalar_values = extendedScalarValues
+        self.memo_lines = memoLines
+        self.second_title_scene = secondTitleScene
+    }
 
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
