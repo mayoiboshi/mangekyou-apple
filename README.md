@@ -4,7 +4,7 @@
 
 第一作《呪われし伝説の少女》的本机配置、语言与操作说明见[第一作 macOS 播放器](native/Sources/Titles/Title01/README.md)。
 
-第二作《勿忘草与永远的少女》的补丁、操作和进度说明见[第二作 macOS 播放器](native/Title02Desktop/README.md)。
+第二作《勿忘草与永远的少女》的补丁、操作和进度说明见[第二作 macOS 播放器](native/Sources/Titles/Title02/README.md)。
 
 **第五作 macOS GUI 已在本机完成四条路线验收。** 2026-12-27，A17 构建的 K、R、M、KR 四线各从空档连续运行到结局，返回标题并正常退出，再用独立进程冷读系统档。测试时将最终输出静音。Windows 原版同时刻画面和混音仍待核对。
 

@@ -23,44 +23,7 @@ extension ScriptMachine {
             $0.readerEligibleLabel && $0.nearestLabel?.sourceFile == program.document.source.relativePath &&
                 $0.nearestLabel?.sourceSHA256 == program.document.source.sha256
         }) { return direct }
-        // A memory re-entry calls @@TOP from a dedicated replay wrapper.
-        // Its public label is in header_replay.s, above the three caller
-        // frames from the memory room. Match the entire path before using it.
-        if storage.isTitle02,
-           let replay = probe.frames.first(where: { $0.depth == 3 }),
-           replay.programSource.sourceFile == program.document.source.relativePath,
-           replay.programSource.sourceSHA256 == program.document.source.sha256,
-           replay.programSource.sourceFile.contains("/scenario/本編/"),
-           replay.programSource.sourceFile.lowercased().hasSuffix("_replay01.s"),
-           replay.eligibleLabel, replay.uniqueLabel, replay.logicalPathAvailable, replay.relativeLine == 1,
-           let anchor = replay.nearestLabel, anchor.sourceFile == "data7.pack/avg/header_replay.s",
-           anchor.sourceSHA256 == "147ebee4d550a4b7b11b6edcb4bb58eaa0a00a6144ca407f64557c1101a37abc",
-           anchor.lineNumber == 6, replay.position.sourceSHA256 == anchor.sourceSHA256,
-           replay.position.sourceFile == anchor.sourceFile, replay.position.lineNumber == 7,
-           let caller = probe.frames.first(where: { $0.depth == 2 }),
-           caller.programSource.sourceSHA256 == SecondTitleProfile.memorySHA,
-           caller.position.sourceSHA256 == "b84abf1e1b14ccc573368a6e8fd32dc125ea36e0fd066cd83b0c17c7cec70359",
-           caller.position.lineNumber == 134,
-           probe.frames.contains(where: { $0.depth == 1 && $0.position.sourceSHA256 == caller.position.sourceSHA256 &&
-               $0.position.lineNumber == 121 }),
-           probe.frames.contains(where: { $0.depth == 0 && $0.position.sourceSHA256 == SecondTitleProfile.memorySHA &&
-               $0.position.lineNumber == 47 }) {
-            return replay
-        }
-        // On a title 02 branch transfer the public Top entry is in the
-        // included AVG header. Its line 7 runs the previously registered
-        // blank-line callback before the chapter's own Main label.
-        guard storage.isTitle02, let root = probe.frames.last, root.depth == 0,
-              root.programSource.sourceFile == program.document.source.relativePath,
-              root.programSource.sourceSHA256 == program.document.source.sha256,
-              root.programSource.sourceFile.contains("/scenario/本編/"),
-              root.eligibleLabel, root.uniqueLabel, root.logicalPathAvailable,
-              let anchor = root.nearestLabel, anchor.sourceFile == "data7.pack/avg/header.s",
-              anchor.sourceSHA256 == "c80a9f0c6ec79ed0cd27d12a5bbb51c2d82176bab0ed984cbcf5dbde69761a8a",
-              anchor.lineNumber == 6, root.position.sourceFile == anchor.sourceFile,
-              root.position.sourceSHA256 == anchor.sourceSHA256, root.position.lineNumber == 7,
-              root.relativeLine == 1 else { return nil }
-        return root
+        return storage.isTitle02 ? secondLabelReadFrame(in: probe) : nil
     }
 
     package var labelHistoryProbe: LabelHistoryProbe {

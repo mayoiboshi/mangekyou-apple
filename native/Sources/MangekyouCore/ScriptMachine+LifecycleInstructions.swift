@@ -292,8 +292,7 @@ extension ScriptMachine {
         let standardReset = ["data8.pack/script/sequence/onreset.s", "data7.pack/script/sequence/onreset.s"]
             .contains(resetFile) &&
             record.location.sourceSHA256 == "1fc0142991cc70452979bcdc178374773ac47303df3747536b15d532bad5c026"
-        let secondReset = step.storage.isTitle02 && resetFile == "data7.pack/script/sequence/onreset.s" &&
-            record.location.lineNumber == 19 && record.location.sourceSHA256 == SecondTitleProfile.resetSHA256
+        let secondReset = step.storage.isTitle02 && SecondTitleProfile.isReset(record.location)
         if allowsLinkedTitleReset, step.storage.linkedPrimaryPlayMode != nil, firstReset || secondReset || standardReset {
             linkedTitleResetRequested = true
             systemTaskExitRequested = true

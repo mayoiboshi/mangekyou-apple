@@ -109,13 +109,9 @@ extension ScriptMachine {
             throw ResourceError.rejected("image_dimensions_query_outside_profile")
         }
         if image.hasExtendedContainerMetadata {
-            // All 34 moving album entries in this edition are single-member
-            // movies. The checked Theora size and motion canvas are identical.
-            // Do not infer the dimensions of arbitrary composite containers.
-            guard step.storage.isTitle02, record.location.sourceSHA256 == SecondTitleProfile.viewerSHA,
-                  record.location.lineNumber == 243, image.memberCount == 1, width == 1280, height == 720,
-                  let source = image.resource, source.sourceSHA256 == source.rangeSHA256,
-                  source.sourceFile.hasPrefix("data3.pack/image/ev/"), source.sourceFile.hasSuffix(".b") else {
+            guard step.storage.isTitle02,
+                  SecondTitleProfile.supportsAlbumSize(record.location, source: image.resource,
+                                                       memberCount: image.memberCount, width: width, height: height) else {
                 throw ResourceError.rejected("image_dimensions_query_outside_profile")
             }
         }

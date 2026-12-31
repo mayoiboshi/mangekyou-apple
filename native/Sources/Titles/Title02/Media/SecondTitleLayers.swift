@@ -5,6 +5,25 @@ import MangekyouCore
 extension ScriptImageRecipe {
     package static let secondPortrait = "ed77786a088a111da1ecc83079d626547c50a4a3f3e02d6600ff4ebf82764866"
 
+    package static func isSecondLetterbox(_ source: ScriptLocation) -> Bool {
+        source.byteOffset == 0 && source.byteLength == 282_544 && source.sourceSHA256 == source.rangeSHA256
+            && source.sourceSHA256 == "2b5d08ea64bada52e8e591182215c1a16b146ec738038ce75e9bf09c78333d96"
+    }
+
+    /// Each band has its own embedded texture. The second track is anchored
+    /// at its bottom edge. The common motion geometry applies that transform.
+    package func secondLetterboxTexture(_ source: ScriptLocation, key: MotionKey) throws -> ScriptLocation {
+        guard Self.isSecondLetterbox(source), key.type == 4, let slot = key.texture_numbers?.first,
+              (slot == 0 && key.offset == 227) || (slot == 1 && key.offset == 902),
+              let texture = embeddedTexture(source, slot: slot), texture.hasZeroAnchorOffset,
+              texture.size == CGSize(width: 1280, height: slot == 0 ? 101 : 200),
+              texture.location.rangeSHA256 == (slot == 0
+                  ? "71f62618ad207da77d320724bb8cc6e3b57913fff9fbe95a6d442d7087dc051d"
+                  : "05372105b6834925b674db30843e14d22fe9393b6ebaa8bad861dc6e0fa1ec3d")
+        else { throw ResourceError.rejected("second_letterbox_texture") }
+        return texture.location
+    }
+
     // The four idle character objects are templates. Their internal crop is
     // an opaque white layout guide. A bound portrait must always win.
     package func isUnusedSecondPortrait(_ layer: ScriptMachine.StaticImageLayer) -> Bool {

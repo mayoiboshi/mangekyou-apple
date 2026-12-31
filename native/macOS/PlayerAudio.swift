@@ -19,23 +19,7 @@ struct FifthMenuSound {
         guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel else { return nil }
         let stream = ScriptMachine.streamSaveChannelIndex(channel)
         if secondTitle {
-            guard task.phase == .waitingForMedia else { return nil }
-            if ScriptMachine.directSoundChannelIndex(channel) == 12 {
-                guard source.sourceFile == "data7.pack/misc/sys_cancel.wav",
-                      source.sourceSHA256 == "8e5b4fd237334e4e97d911db6534809e6cac09bff847e2f13addf2fbb8f02ca5",
-                      task.activeDirectPlaybackSnapshots[channel]?.source == source else {
-                    throw ResourceError.rejected("second_menu_cancel_identity")
-                }
-            } else if entry?.lowercased() == "@@!config", stream == 14 {
-                guard source.sourceFile == "data7.pack/script/config/soundtest.ogg",
-                      source.sourceSHA256 == "e2b894389ffa44c1acc6a0ea17299a4eb20b48c5d73916e6d57c08e53fbee183" else {
-                    throw ResourceError.rejected("second_menu_preview_identity")
-                }
-            } else { return nil }
-            guard task.soundPlaybackRepeatCount == 0, !task.soundPlaybackPreservesPosition,
-                  source.sourceSHA256 == source.rangeSHA256 else {
-                throw ResourceError.rejected("second_menu_sound_state")
-            }
+            guard try SecondMenuAudio.accepts(task, source: source, channel: channel, entry: entry) else { return nil }
             isVoice = false
         } else if task.usesFirstTitleWindow {
             guard let voice = FirstMenuAudio.isVoice(task, source: source, channel: channel, entry: entry)

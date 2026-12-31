@@ -37,13 +37,8 @@ final class FifthSceneStream: @unchecked Sendable {
         let bytes: Data
         self.second = second
         if let member = second {
-            guard !firstTitle, embedded == nil, source.sourceFile.hasPrefix("data3.pack/image/"),
-                  source.sourceFile.hasSuffix(".b"), member.offset > 0, member.bytes > 0,
-                  member.offset <= container.count-member.bytes else {
-                throw ResourceError.rejected("second_video_range")
-            }
-            bytes = container.subdata(in:member.offset..<(member.offset+member.bytes))
-            guard bytes.sha256Hex == member.sha else { throw ResourceError.rejected("second_video_identity") }
+            guard !firstTitle, embedded == nil else { throw ResourceError.rejected("second_video_range") }
+            bytes = try member.payload(in: container, source: source)
             embeddedFile = try Self.privateInput(bytes)
         } else if let part = embedded {
             bytes = try FifthMotionVideo.titleClip(container, source: source, part: part)
@@ -62,9 +57,7 @@ final class FifthSceneStream: @unchecked Sendable {
         let rate = try ScriptMovieHeader.theoraFrameRate(bytes)
         frameRate = firstTitle ? FirstSceneVideo.frameRate : FifthMotionVideo.frameRate
         if let member = second {
-            guard w == member.width, h == member.height, w <= 1280, h <= 720,
-                  rate.numerator == member.numerator, rate.denominator == member.denominator,
-                  (1...3200).contains(member.frames) else { throw ResourceError.rejected("second_clip_geometry") }
+            try member.validate(width: w, height: h, numerator: rate.numerator, denominator: rate.denominator)
         } else {
             guard w == 1280, [720,1440].contains(h), rate.numerator == frameRate, rate.denominator == 1 else {
                 throw ResourceError.rejected("fifth_scene_movie_geometry")
