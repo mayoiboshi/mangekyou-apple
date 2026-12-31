@@ -5,7 +5,7 @@ extension ScriptMachine {
     /// layout to the startup identity and keep per-button target checks.
     package var usesFirstTitleWindow: Bool {
         repository?.catalog.reference(forPhysical: "data0.pack/startup.s")?.sourceSHA256 ==
-            "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
+            FirstTitleProfile.startup
     }
 
     /// The original AVG callback reads sys ?ap on every tick and resumes
@@ -51,6 +51,40 @@ extension ScriptMachine {
     package static let firstMusicPage = "07f5a87383060824ff22bbce6be75ab0e60faa129e340dcc717f722a3b90eea8"
     package static let firstAlbumPage = "96d6310a20d6b9cd5b186ff48d52ff02bdbfc2f0f61dc2d142375154c2977e68"
     package static let firstReplayPage = "a07f9bb53532b2b906ae7dabdf35f215ec8050158a779a3b58534782d84b4a3d"
+
+    func canRestoreFirstStoryKeys(at location: ScriptLocation) -> Bool {
+        // Title 01 Avg_Create checks vexs (declaration), then creates a
+        // zero-initialized integer. The key table itself isn't serialized.
+        guard storage.global[Data("avg_initflag".utf8)]?.first.integer != nil else { return false }
+        switch asciiLower(location.sourceFile) {
+        case "data7.pack/library/avg/avgsystem_custom.s":
+            return location.sourceSHA256 == "461525d07e5911c522442a667a1c70c944c337bd48fce61b2c4963ecdf836c6e"
+        case "data8.pack/library/avg/avgsystem_custom.s":
+            return location.sourceSHA256 == "857c2123cba15b7eb77193129e9d01976df96f16ae238be089fd8796676c3e46"
+        default: return false
+        }
+    }
+
+    package var isFirstAlbumViewer: Bool {
+        guard usesFirstTitleWindow, phase == .waitingForEvent,
+              let callback = researchStopCallbackLocation else { return false }
+        return callback.sourceSHA256 == Self.firstAlbumPage && callback.lineNumber == 162
+    }
+
+    // Only the rendering pass can apply the quality setting. Full-screen
+    // switches and refreshes still require the window's own acknowledgement.
+    package mutating func takeFirstRenderQuality() -> Bool {
+        guard usesFirstTitleWindow else { return false }
+        let key = "Interlace"
+        guard let value = storage.configDisplayOverrides[key] else {
+            return (try? storage.configuration?.value(for: key)) == "1"
+        }
+        if storage.configDisplayNeedsHostUpdate {
+            storage.configDisplayHostAppliedKeys.insert(key)
+            updateDisplayHostStatus()
+        }
+        return value != 0
+    }
 
     /// Each of these pages handles right click and Escape together in k2.
     /// In particular, the music room stops a playing track on the first

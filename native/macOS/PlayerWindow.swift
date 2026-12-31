@@ -436,18 +436,6 @@ private struct PlayerState: Sendable {
     let systemTaskSlotAccessibilityLabels: [UInt64: String]
     let saveWriteWarning: String?
     var systemTaskMenuButtons: Set<UInt64> { loadMenuButtons.union(saveMenuButtons).union(dialogueLogButtons) }
-    // Both first-title save layouts initialize NoText and MessageText with
-    // these cell sizes. Clearing an empty slot removes the inline size tags.
-    // The default 24 pt Chinese font then yields zero lines in the 32 px box.
-    func firstSlotTextSize(_ layer: ScriptMachine.MessageTextLayer) -> (width: Int32, height: Int32)? {
-        guard first, isSystemLoadFrame, !loadPageIndices.isEmpty, layer.priority == 110,
-              let bounds = layer.canvasBounds, bounds.count == 4, bounds[3] - bounds[1] == 32 else { return nil }
-        switch bounds[2] - bounds[0] {
-        case 400: return (16, 14)
-        case 600: return (18, 18)
-        default: return nil
-        }
-    }
 
     var acceptsLoadEscape: Bool { isWaitingForLoadConfirmation || isDialogueLogFrame || !systemTaskMenuButtons.isEmpty }
     var firstMenuCancel: PlayerSession.Input? {
@@ -572,25 +560,7 @@ private extension PlayerState {
     }
 
     func firstKeyTarget(_ key: Int32, from current: UInt64?) -> UInt64? {
-        guard let keys = firstMenuKeys, let step = keys.movement[key] else { return nil }
-        let targets = keys.order.filter { firstKeyAction($0.key) != nil }
-            .sorted { ($0.value, $0.key) < ($1.value, $1.key) }
-        guard let current, let i = targets.firstIndex(where: { $0.key == current }) else {
-            return step > 0 ? targets.first?.key : targets.last?.key
-        }
-        // SelectTab100 moves between rows. Keep the column when possible,
-        // including when the next row contains locked gallery thumbnails.
-        if abs(step) == 100 {
-            let row = targets[i].value / 100
-            let rows = Set(targets.map { $0.value / 100 }).sorted()
-            if rows.count > 1, let r = rows.firstIndex(of: row) {
-                let target = rows[(r + rows.count + step.signum()) % rows.count]
-                let col = targets[i].value % 100
-                return targets.filter { $0.value / 100 == target }
-                    .min { abs($0.value % 100 - col) < abs($1.value % 100 - col) }?.key
-            }
-        }
-        return targets[(i + targets.count + step.signum()) % targets.count].key
+        firstMenuKeys?.target(for: key, from: current) { firstKeyAction($0) != nil }
     }
 }
 
@@ -931,7 +901,7 @@ private actor PlayerSession {
     private var sceneVideos: [ScriptLocation: SceneVideo] = [:]
     private var sceneVideoOrder: [ScriptLocation] = []
     private var firstSceneAudio: FirstSceneAudio?
-    private var firstTrackCaptions: [UInt64: (text: String, image: CGImage)] = [:]
+    private let firstLayers = FirstLayerRenderer()
     private var activeSceneVideos: [UInt64: ScriptLocation] = [:]
     private var sceneVideoCycles: [UInt64: Int64] = [:]
     private var sceneVideoFailures: [ScriptLocation: String] = [:]
@@ -1060,28 +1030,18 @@ private actor PlayerSession {
             throw ResourceError.rejected("player_configuration_identity_mismatch")
         }
         let firstChinese = selection.profile == FirstChinesePatch.profile
-        let firstTitle = selection.profile == "title01-jp-v1" || firstChinese
+        let firstTitle = selection.profile == FirstTitleProfile.japanese || firstChinese
         self.firstTitle = firstTitle
         if firstTitle {
-            guard configurationData.sha256Hex == "7b4c68ccc67cbb52f93f45c0bffa7b6f10d3642a9e5977ce785c14b97c3919ad",
-                  file.items.contains(where: {
-                      $0.sourceFile == "data0.pack/startup.s" &&
-                      $0.sourceSHA256 == "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
-                  }), resourceProvider == nil else {
-                throw ResourceError.rejected("first_title_profile_mismatch")
-            }
+            try FirstTitleProfile.validate(configuration: configurationData, modules: file.items,
+                                           externalProvider: resourceProvider)
         }
         let configuration = try ScriptTable(data: configurationData, relativePath: configurationPath)
         try Task.checkCancellation()
         var catalog = try ScriptModuleCatalog(entries: file.items, indexedResourceNames: file.indexedResourceNames)
         if firstChinese {
-            guard selection.first_chinese_sha256 == FirstChinesePatch.mapDigest else {
-                throw ResourceError.rejected("first_chinese_profile_required")
-            }
-            let patch = try FirstChinesePatch(
-                index: readReplay("first-zh.json", limit: 2 * 1024 * 1024),
-                archive: game.read("GameData/data8.pack", limit: 16 * 1024 * 1024),
-                catalogSHA256: catalogData.sha256Hex)
+            let patch = try FirstLocalLaunch.loadTranslation(digest: selection.first_chinese_sha256,
+                game: game, catalog: catalogData, readReplay: readReplay)
             catalog.firstChinese = patch
             firstTranslation = patch
         } else {
@@ -1252,7 +1212,7 @@ private actor PlayerSession {
                     guard let saveDirectory else { throw ResourceError.rejected("second_settings_missing_bank") }
                     directory = try saveDirectory.ensureSubdirectory("SecondTitleConfiguration")
                 } else if firstTitle, let saveDirectory {
-                    directory = try saveDirectory.ensureSubdirectory("FirstTitleConfiguration")
+                    directory = try saveDirectory.ensureSubdirectory(FirstTitleProfile.settingsFolder)
                 } else {
                     directory = try Self.openConfigurationDirectory(saveDirectory: saveDirectory,
                         readOnlyRoots: [assets.root, replayDirectory, gameDirectory])
@@ -1312,7 +1272,7 @@ private actor PlayerSession {
         }
         try fifth?.configure(&machine, assets: assets)
         if let directory = saveDirectory {
-            let executable = firstTitle ? "美少女万華鏡－１－.exe" :
+            let executable = firstTitle ? FirstTitleProfile.executable :
                 second ? SecondLocalLaunch.executable : (fifth == nil ? "美少女万華鏡４.exe" : FifthTitle.executable)
             do {
                 machine.mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.load(from: directory))
@@ -2037,25 +1997,16 @@ private actor PlayerSession {
             }
             let movie: PlayerMovie?
             if firstTitle, let request = machine.moviePlaybackRequest,
-               request.resource.sourceFile.hasPrefix("data1.pack/image/") || request.resource.sourceFile == "movie/万華鏡.ogv" {
+               FirstSceneVideo.accepts(request.resource) {
                 // First-title scene objects are advanced by the VM while
                 // dialogue, clicks and other script commands continue.
                 let source = request.resource
                 let stream = try FifthSceneStream(source, assets:assets, ffmpeg:ffmpeg, firstTitle:true)
                 let duration = Int32(stream.frames * 1000 / stream.frameRate)
                 try machine.acknowledgeMoviePlayback(durationTicks: duration)
-                let objects = machine.theoraObjectSnapshots.filter { $0.playing && $0.sourceFile == source.sourceFile }
-                guard objects.count == 1, let object = objects.first,
-                      object.loop != (source.sourceSHA256 == FirstSceneAudio.sourceDigest) else {
-                    throw ResourceError.rejected("first_scene_video_instance")
+                firstSceneAudio = try FirstSceneAudio.resolve(request, objects: machine.theoraObjectSnapshots) {
+                    try convertedAudio($0)
                 }
-                if !object.loop {
-                    guard let volume = request.volume, (0...256).contains(volume) else {
-                        throw ResourceError.rejected("first_scene_video_volume")
-                    }
-                    firstSceneAudio = try FirstSceneAudio(id:UUID(),handle:object.id,
-                        bytes:convertedAudio(source),volume:volume)
-                } else { firstSceneAudio = nil }
                 sceneVideos[source]?.close()
                 sceneVideos[source] = SceneVideo(movie:nil,asset:nil,frames:stream.frames,original:stream)
                 continue
@@ -2635,346 +2586,15 @@ private actor PlayerSession {
     }
 
     private func firstPortrait(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
-        guard !layer.clearedBoundTextureSlots.contains(0),
-              let reference = layer.boundTextureLocations[0] ?? layer.boundRasterPreview else { return nil }
-        guard let member = layer.selectedMember, let ticks = layer.motionElapsedTicks,
-              let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
-              keys.count <= 1 else { throw ResourceError.rejected("first_portrait_motion") }
-        guard let key = keys.first, key.type != 0 else { return nil }
-        guard key.type == 4, key.texture_numbers?.first == 0,
-              key.literalAnchorRatio.map({ $0.x == 0.5 && $0.y == 1 }) == true,
-              let transform = recipe.axisAlignedState([key]),
-              let alpha = recipe.composedOpacity(texture:key,states:[]),
-              let modes = recipe.composedRasterModes(texture:key,states:[]), modes.blend == 1,
-              !layer.unappliedTransform || (layer.fractionalScalePercent != nil &&
-                layer.unappliedTransformReasons == ["placement_scale_transition"])
-        else { throw ResourceError.rejected("first_portrait_transform:" + layer.unappliedTransformReasons.joined(separator:",")) }
-        let image = try staticRaster(reference, selectedMember:nil).image
-        let sx = layer.fractionalScalePercent.map { Double($0.x) } ?? Double(layer.scaleXPercent)
-        let sy = layer.fractionalScalePercent.map { Double($0.y) } ?? Double(layer.scaleYPercent)
-        return PlayerLayer(id:layer.id, image:image, hoverImage:nil, x:layer.x, y:layer.y,
-            priority:layer.priority, opacity:UInt8((Int(layer.opacity)*Int(alpha)+127)/255),
-            scaleXPercent:layer.scaleXPercent, scaleYPercent:layer.scaleYPercent,
-            motionOffset:CGPoint(x:transform.x*sx/100,y:transform.y*sy/100),
-            sampledScale:SIMD2(Float(sx*transform.scaleX),Float(sy*transform.scaleY)), isSampledPortrait:true,
-            alignmentXPercent:50, alignmentYPercent:100, textureFilter:Int32(modes.sampling),
-            usesVolumeButtonOffsets:false, isWindowControl:false)
+        try firstLayers.portrait(layer, recipe: recipe) { try staticRaster($0, selectedMember: nil).image }
     }
 
-    private var firstIntro: FirstTitleIntro?
-    private var firstLastFrame: (tick: Int32, image: CGImage)?
-
-    // The 01 player uses the original layered assets. A non-drawing
-    // controller or an explicitly cleared slot must not show its sample CG.
     private func firstTitleLayer(_ layer: ScriptMachine.StaticImageLayer, surface: FirstTitleSurface) throws -> PlayerLayer? {
-        let source = layer.resource
-        let member = layer.selectedMember ?? 0
-        let ticks = max(0, layer.motionElapsedTicks ?? 0)
-        func texture(_ slot: Int32) throws -> CGImage {
-            if let bound = layer.boundTextureLocations[slot] {
-                return try staticRaster(bound, selectedMember: nil).image
-            }
-            guard let ref = recipe.embeddedTexture(source, slot: slot) else {
-                throw ResourceError.rejected("first_texture_slot_missing")
-            }
-            return try staticRaster(ref.location, selectedMember: nil).image
-        }
-        func still(_ image: CGImage, x: Int32, y: Int32, anchor: (Int32,Int32) = (0,0),
-                   hover: CGImage? = nil, opacity: UInt8? = nil) -> PlayerLayer {
-            PlayerLayer(id: layer.id, image: image, hoverImage: hover, x: x, y: y,
-                priority: layer.priority, opacity: opacity ?? layer.opacity, scaleXPercent: layer.scaleXPercent,
-                scaleYPercent: layer.scaleYPercent, alignmentXPercent: anchor.0, alignmentYPercent: anchor.1,
-                textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false,
-                isWindowControl: [.window, .button, .face, .cursor, .upperBar].contains(surface))
-        }
-        switch surface {
-        case .albumBack:
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
-        case .albumCounter:
-            // *MesSurface is filled by the current script's message renderer.
-            return nil
-        case .albumView:
-            guard layer.boundTextureLocations[0] != nil else { throw ResourceError.rejected("first_view_icon") }
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50),
-                         hover: try texture(0), opacity: UInt8((Int(layer.opacity) * 95 + 127) / 255))
-        case .albumThumb, .memoryThumb:
-            // Always use the image selected by the guest. Its locked state
-            // selects the unearned thumbnail and cannot be overridden here.
-            let image = try texture(0), frame = try texture(1), focus = try texture(2)
-            let cg = surface == .albumThumb
-            let canSelect = layer.researchButtonLocked == false
-            var result = still(image, x: layer.x, y: layer.y, hover: canSelect ? image : nil)
-            result.firstHitSize = cg ? CGSize(width:160,height:90) : CGSize(width:206,height:116)
-            result.firstThumbnail = (frame,focus, cg ? CGPoint(x:-7,y:-19) : CGPoint(x:-9,y:-22),
-                                     cg ? .zero : CGPoint(x:-1,y:-6))
-            return result
-        case .soundBack:
-            return still(try texture(0), x: layer.x, y: layer.y,
-                         opacity: UInt8((Int(layer.opacity) * 127 + 127) / 255))
-        case .soundPlay:
-            let active = layer.researchButtonChecked == true
-            return still(try texture(active ? 2 : 0), x: layer.x, y: layer.y,
-                         anchor:(50,50), hover:try texture(active ? 3 : 1))
-        case .soundTrack:
-            let locked = layer.researchButtonLocked != false
-            let slot: Int32 = locked ? 2 : (layer.researchButtonChecked == true ? 1 : 0)
-            var line = still(try texture(slot), x: layer.x, y: layer.y, anchor:(50,50),
-                             hover: locked ? nil : try texture(1))
-            if !locked, let label = machine.researchButtonTextLayer(layer.id), !label.layer.text.isEmpty {
-                // Only the button background changes during playback. Avoid
-                // rasterizing the same sixteen labels on every seek sample.
-                let name = label.layer.text
-                if let saved = firstTrackCaptions[layer.id], saved.text == name {
-                    line.firstCaption = saved.image
-                } else {
-                    let (context, _) = try buttonTextSurface(label, textWidthLimit: 298)
-                    let caption = try firstTrackInk(context)
-                    firstTrackCaptions[layer.id] = (name, caption)
-                    line.firstCaption = caption
-                }
-            }
-            return line
-        case .logLine:
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50))
-        case .logBack, .logVoice:
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
-        case .settingButtonLarge, .settingButtonMedium:
-            if source.sourceFile == "data7.pack/script/replaymode/button_l.b" {
-                return still(try texture(0), x: layer.x, y: layer.y, anchor:(50,50), hover:try texture(1))
-            }
-            guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil,
-                  let checked = layer.researchButtonChecked else {
-                throw ResourceError.rejected("first_settings_button_binding")
-            }
-            let on = try texture(1)
-            return still(checked ? on : try texture(0), x: layer.x, y: layer.y,
-                         anchor: (50, 50), hover: on)
-        case .titleButton:
-            // Display the selected page's own pair. The menu changes pages
-            // after 500 ms, while the type-6 hit key first appears at 750 ms.
-            guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil else {
-                throw ResourceError.rejected("first_title_label_binding")
-            }
-            let normal = try texture(0), hover = try texture(1)
-            // The accelerated menu probe has no idle display timer. At the
-            // input boundary use the entrance endpoint for presentation only.
-            let labelTime = accelerated && member == 0 && machine.phase == .waitingForEvent
-                ? max(ticks, 750) : ticks
-            let locked = member == 6
-            var result = still(normal, x: layer.x, y: layer.y, anchor: (50, 50),
-                               hover: locked ? nil : hover)
-            result.firstTimed = true
-            result.firstTitleHit = true
-            result.firstTitleEntering = locked || member == 1 || (member == 0 && labelTime < 750)
-            if member == 0 || member == 1 || locked {
-                let end: Int32 = member == 0 ? 750 : 500
-                if member == 1 && labelTime >= end { return nil }
-                guard let key = recipe.motionKeys(source, selectedMember: member, time: min(labelTime, end))?
-                        .first(where: { $0.type == 4 }),
-                      let alpha = recipe.composedOpacity(texture: key, states: []) else {
-                    throw ResourceError.rejected("first_title_label_motion")
-                }
-                let t = Float(min(labelTime, end)) / Float(end)
-                let scale: SIMD2<Float>
-                switch member {
-                case 0:
-                    let rest = pow(1 - t, 2.4)
-                    scale = SIMD2(100 + 300 * rest, 100 - 100 * rest)
-                case 1:
-                    scale = SIMD2(100 + 60 * pow(t, 2.4), 100)
-                default:
-                    scale = SIMD2(100 + 60 * pow(1 - t, 1.7), 100)
-                }
-                result.sampledScale = scale
-                result.opacity = UInt8((Int(layer.opacity) * Int(alpha) + 127) / 255)
-            }
-            return result
-        case .shake, .shakeShort, .shakeLong:
-            // The controller brackets an inactive sample bitmap with state
-            // stack commands. Do not composite the embedded test texture.
-            guard recipe.motionLayerFlags(source, selectedMember: member) == [1, 0, 1],
-                  let keys = recipe.motionKeys(source, selectedMember: member, time: ticks),
-                  let active = recipe.scopedTextureKeys(keys), active.isEmpty else {
-                throw ResourceError.rejected("first_shake_draw_state")
-            }
-            return nil
-        case .speedLines:
-            // The literal loop runs from the first key at 6 ms to 150 ms.
-            let time = ticks < 150 ? ticks : 6 + (ticks - 150) % 144
-            guard let keys = recipe.motionKeys(source, selectedMember: member, time: time) else {
-                throw ResourceError.rejected("first_lines_motion")
-            }
-            guard let key = keys.first else { return nil }
-            guard key.type == 9, key.texture_numbers == [0, 1],
-                  let transfer = key.sampledDualTransferValue.flatMap(UInt8.init(exactly:)),
-                  let alpha = recipe.composedOpacity(texture: key, states: []) else {
-                throw ResourceError.rejected("first_lines_binding")
-            }
-            let a = try texture(0), b = try texture(1)
-            guard a.width == 1280, a.height == 720, a.width == b.width, a.height == b.height else {
-                throw ResourceError.rejected("first_lines_geometry")
-            }
-            var result = still(a, x: layer.x, y: layer.y, anchor: (50, 50),
-                               opacity: UInt8((Int(layer.opacity) * Int(alpha) + 127) / 255))
-            result.firstCrossfade = (b, transfer)
-            result.firstTimed = true
-            return result
-        case .selectButton:
-            var result = still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50), hover:try texture(1))
-            result.firstSelection = true
-            return result
-        case .selectBack:
-            let image = try texture(0)
-            var result = still(image, x:layer.x, y:layer.y, anchor:(50,50))
-            if let key = recipe.motionKeys(source, selectedMember: member, time: ticks)?.first,
-               let transform = recipe.axisAlignedState([key]) {
-                result.sampledScale = SIMD2(Float(transform.scaleX*100),Float(transform.scaleY*100))
-            }
-            return result
-        case .logo:
-            guard let key = recipe.motionKeys(source, selectedMember:member, time:ticks)?.first,
-                  key.type == 9, key.texture_numbers == [0,0],
-                  let alpha = recipe.composedOpacity(texture:key,states:[]) else { return nil }
-            return still(try texture(0),x:layer.x,y:layer.y,opacity:UInt8((Int(layer.opacity)*Int(alpha)+127)/255))
-        case .newSave:
-            return still(try texture(0), x:layer.x, y:layer.y)
-        case .cursor:
-            var marker = still(try texture(1), x:layer.x, y:layer.y, anchor:(50,50))
-            marker.isDialogueCursor = true
-            return marker
-        case .petals:
-            let values = try FirstTitlePetals(source: source, ticks: ticks, recipe: recipe,
-                                              first: texture(1), second: texture(2))
-            var result = still(try texture(1), x: 0, y: 0)
-            result.firstPetals = values
-            return result
-        case .intro:
-            if ticks >= 5000 { return still(try texture(1), x: 0, y: 0) }
-            if firstIntro == nil {
-                firstIntro = try FirstTitleIntro(recipe: recipe, source: source, container: rasterPayload(source))
-            }
-            let tick = min(116, ticks * 24 / 1000)
-            if let cached = firstLastFrame, cached.tick == tick { return still(cached.image, x: 0, y: 0) }
-            guard let firstIntro else { throw ResourceError.rejected("first_intro_unavailable") }
-            let image = try ResourceImage.decode(firstIntro.jpeg(at: ticks)).image
-            firstLastFrame = (tick, image)
-            return still(image, x: 0, y: 0)
-        case .illustration:
-            return still(try texture(0), x: 0, y: 0)
-        case .dialogSurface:
-            // The text renderer owns this script-provided message surface.
-            return nil
-        case .dialogFrame:
-            return still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50))
-        case .yes, .no:
-            return still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50), hover:try texture(1))
-        case .controller, .dialogController, .saveController, .selectController:
-            // The only raster layer in the window controller is disabled.
-            return nil
-        case .face:
-            guard !layer.clearedBoundTextureSlots.contains(0), layer.boundTextureLocations[0] != nil else { return nil }
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50,100))
-        case .window:
-            let alpha = machine.configurationMessageAlpha ?? 255
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (0,100),
-                         opacity: UInt8(clamping: (Int(layer.opacity) * Int(alpha) + 127) / 255))
-        case .upperBar:
-            var result = still(try texture(0), x: layer.x, y: layer.y)
-            result.isUpperDialogueMenu = true
-            return result
-        case .button:
-            guard let bound = layer.boundTextureLocations[0], layer.boundTextureLocations[1] != nil else {
-                throw ResourceError.rejected("first_window_button_unbound")
-            }
-            let skip = bound.sourceFile.hasSuffix("/スキップ_off.png")
-            let active = (skip && machine.liveDialogueSkipIsActive) ||
-                (bound.sourceFile.hasSuffix("/オートプレイ_off.png") && machine.isDialogueAutoActive)
-            var button = still(try texture(active ? 1 : 0), x: layer.x, y: layer.y,
-                               anchor:(50,50), hover:try texture(1))
-            button.isFastForwardButton = skip
-            return button
-        case .flash:
-            let keys = recipe.motionKeys(source, selectedMember: member, time: ticks) ?? []
-            guard let key = keys.first(where: { $0.type == 1 }),
-                  let flash = recipe.topLeftWhiteFlashPreview(key, container: source),
-                  let white = Self.whitePixel else { return nil }
-            var result = still(white, x: layer.x, y: layer.y, opacity: flash.alpha)
-            result.scaleXPercent = Int32(flash.size.x * 100)
-            result.scaleYPercent = Int32(flash.size.y * 100)
-            result.isWhiteFlash = true
-            result.isAdditiveFlash = flash.additive
-            return result
-        case .zoomInAlt, .zoomOutAlt:
-            // Both pinned tracks have a 1000 ms linear segment. The variable
-            // endpoint indexes exv[0...4] for geometry, raw alpha 0x105
-            // selects exv[5]. Read the live script bindings, never defaults
-            // from another scene or the embedded preview.
-            let entering = surface == .zoomInAlt
-            let endpoint: Int32 = entering ? 0 : 1_000
-            let values = layer.extendedMotionValues
-            guard member == 0,
-                  let key = recipe.motionKeys(source, selectedMember: member, time: endpoint)?.first,
-                  key.type == 4, key.texture_numbers?.first == 0,
-                  let fields = key.transform_fields,
-                  ["0x84","0x88","0x90","0x94","0xa4"].enumerated().allSatisfy({
-                      fields[$0.element] == 0x10000000 + Int32($0.offset)
-                  }), key.literal_opacity_input == nil, !layer.clearedBoundTextureSlots.contains(0),
-                  let x = values[0], let y = values[1], let sx = values[2], let sy = values[3],
-                  values[4] == 0, let opacity = values[5], (0...255).contains(opacity),
-                  (-32768...32767).contains(x), (-32768...32767).contains(y),
-                  (1...400).contains(sx), (1...400).contains(sy) else {
-                throw ResourceError.rejected("first_zoom_arguments")
-            }
-            let image = try texture(0)
-            let t = CGFloat(min(1_000, ticks)) / 1_000
-            let p = entering ? 1 - t : t
-            func sample(_ plain: CGFloat, _ extended: Int32) -> CGFloat {
-                plain + (CGFloat(extended) - plain) * p
-            }
-            let w = CGFloat(image.width) * sample(100, sx) / 100
-            let h = CGFloat(image.height) * sample(100, sy) / 100
-            let bounds = CGRect(x: CGFloat(layer.x) + sample(640, x) - w / 2,
-                                y: CGFloat(layer.y) + sample(360, y) - h / 2, width: w, height: h)
-            var result = still(image, x: layer.x, y: layer.y)
-            result.dialogueFrameTextures = [.init(image: image, bounds: bounds,
-                alpha: UInt8(clamping: Int(sample(255, opacity).rounded())))]
-            result.firstTimed = true
-            return result
-        case .caution, .wander, .eyeCatch, .zoomOut, .zoomIn:
-            break
-        }
-        guard let keys = recipe.motionKeys(source, selectedMember: member, time: ticks) else {
-            throw ResourceError.rejected("first_motion_sample_unavailable")
-        }
-        var textures: [DialogueFrameTexture] = []
-        let origin = CGAffineTransform(translationX: CGFloat(layer.x), y: CGFloat(layer.y))
-        for key in keys where key.type == 4 {
-            guard let slot = key.texture_numbers?.first, !layer.clearedBoundTextureSlots.contains(slot) else { continue }
-            if surface == .eyeCatch && (1...2).contains(slot) { continue } // 3D tracks are drawn together below.
-            guard let alpha = recipe.composedOpacity(texture: key, states: []) else {
-                throw ResourceError.rejected("first_texture_opacity_unavailable")
-            }
-            guard alpha > 0 else { continue }
-            let image = try texture(slot)
-            let size = CGSize(width: image.width, height: image.height)
-            let rotated = surface == .zoomIn && key.offset == 210
-            let rectangle = rotated
-                ? recipe.firstZoomRectangle(key, source: source, size: size, host: origin)
-                : recipe.fullTextureRectangle(key, size: size, host: origin)
-            guard let rectangle else { throw ResourceError.rejected("first_texture_rectangle_unavailable") }
-            textures.append(.init(image: image, bounds: rectangle, alpha: alpha,
-                                  rotation: rotated ? key.sampledRotationZ ?? 0 : 0,
-                                  beforePetals: surface == .eyeCatch && slot == 0))
-        }
-        guard let image = textures.first?.image else { return nil }
-        var result = still(image, x: layer.x, y: layer.y)
-        if surface == .eyeCatch {
-            result.firstPetals = try FirstTitlePetals(source: source, ticks: ticks, recipe: recipe,
-                                                       first: texture(1), second: texture(2))
-        }
-        result.firstTimed = surface.sampleDuration != nil
-        result.dialogueFrameTextures = textures
-        return result
+        try firstLayers.render(layer, surface: surface, recipe: recipe, machine: machine, accelerated: accelerated,
+            raster: { try staticRaster($0, selectedMember: nil).image },
+            payload: { try rasterPayload($0) },
+            labelSurface: { try buttonTextSurface($0, textWidthLimit: $1).context },
+            whitePixel: Self.whitePixel)
     }
 
     private func snapshot(movie: PlayerMovie? = nil, isSystemLoadFrame: Bool = false,
@@ -3001,9 +2621,7 @@ private actor PlayerSession {
         #endif
         let current = machine.playbackStatus.currentLocation?.sourceSHA256
         let firstAlbum = firstTitle && current == ScriptMachine.firstAlbumPage
-        if !firstTrackCaptions.isEmpty, current != ScriptMachine.firstMusicPage {
-            firstTrackCaptions.removeAll()
-        }
+        if firstTitle, current != ScriptMachine.firstMusicPage { firstLayers.leaveMusicPage() }
         let layers = firstTitle ? machine.firstTitleDisplayLayers.filter {
             !firstAlbum || machine.isVisibleInActiveOutputMask($0.id)
         } : machine.staticImageLayers
@@ -3645,7 +3263,7 @@ private actor PlayerSession {
                     (secondTitle && SecondLocalLaunch.dialogButtons.contains(layer.resource.sourceSHA256)) ||
                     isSystemLoadFrame && raster.originOffset == .zero &&
                         (layer.resource.sourceSHA256 == Self.saveSlotFrameDigest ||
-                         (firstTitle && layer.resource.sourceSHA256 == Self.firstSlotFrameDigest) ||
+                         (firstTitle && layer.resource.sourceSHA256 == FirstTitleSurface.slotFrameDigest) ||
                          Self.saveFooterButtonDigests.contains(layer.resource.sourceSHA256) ||
                          machine.isLoadPageChecked(layer.id)) {
                     // The dialog script positions these raw rasters by their center.
@@ -4840,11 +4458,7 @@ private actor PlayerSession {
     private func dialogBlackOpacity(_ layer: ScriptMachine.StaticImageLayer) -> UInt8? {
         let historyShade = fifthTitle != nil && layer.resource.sourceSHA256 ==
             "da37e8105ec5059b12fbc94c812a6e5b897891bcbf2e2a36275f080ee7484168"
-        let firstBackdrop = firstTitle && layer.resource.sourceSHA256 ==
-            "1c77971ab0c6952b111e0109919b93d4461fe8d9e623edf646845c3c82bc0606" &&
-            ["config", "log", "albummode", "replaymode"].contains {
-                layer.resource.sourceFile.hasPrefix("data7.pack/script/\($0)/")
-            }
+        let firstBackdrop = firstTitle && FirstTitleSurface.isBackdrop(layer.resource)
         guard layer.resource.sourceSHA256 == Self.dialogBlackDigest || historyShade || firstBackdrop,
               let member = layer.selectedMember ?? (firstBackdrop ? 0 : nil),
               let time = layer.motionElapsedTicks ?? (firstBackdrop ? 0 : nil),
@@ -6059,24 +5673,6 @@ private actor PlayerSession {
         return data.sha256Hex
     }
 
-    private func firstTrackInk(_ context: CGContext) throws -> CGImage {
-        // The script's text buffer has asymmetric line padding. Centre the
-        // visible rows, preserving the authored left inset and track bounds.
-        guard let image = context.makeImage(), let data = context.data else {
-            throw ResourceError.rejected("first_track_surface")
-        }
-        let bytes = data.assumingMemoryBound(to: UInt8.self)
-        func hasInk(_ y: Int) -> Bool {
-            let row = bytes.advanced(by: context.bytesPerRow * y)
-            return (0..<context.width).contains { row[$0 * 4 + 3] != 0 }
-        }
-        let rows = 0..<context.height
-        guard let top = rows.first(where: hasInk), let bottom = rows.last(where: hasInk),
-              let ink = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: bottom - top + 1))
-        else { throw ResourceError.rejected("first_track_label_empty") }
-        return ink
-    }
-
     private func buttonTextSurface(
         _ candidate: (layer: ScriptMachine.MessageTextLayer, leadingVerticalOffset: Int32),
         textWidthLimit: Int? = nil
@@ -6269,9 +5865,6 @@ private actor PlayerSession {
 
     private static let saveSlotFrameDigest =
         "95d1f278b398031e26ae93d5a7c40774979a79ce2012010e9708b99bc455c60d"
-    // Title 01 Button_Data.b has two 624 × 128 rasters with a (50, 50) anchor.
-    private static let firstSlotFrameDigest =
-        "f5d0f737188e3737d763e9c9a48ba38d96625e85c45d723c68d31fd457208f45"
     private static let saveFooterButtonDigests: Set<String> = [
         FifthTitleScene.saveFooter,
         "7e647f05361c5f4d828dc1c094ceb5da792c3d0f165d52fd2721ae45d775f7e4",
@@ -7997,6 +7590,9 @@ struct PlayerWindow: View {
         guard state.fifth ? (y > 520 || y < 470) : (x > 980 || x < 930) else { return }
         let reveal = state.fifth ? y > 520 : x > 980
         guard titleMenuVisible != reveal, work == nil else { return }
+        if state.first && FirstLocalLaunch.fastPreview {
+            writeDisplayConfigurationTrace("player_first_title_hover visible=\(reveal) ended=\(point == nil) steps=\(state.status.steps)")
+        }
         titleMenuVisible = reveal
         send(.titlePointer(x: x, y: y))
     }
@@ -8142,10 +7738,10 @@ struct PlayerWindow: View {
                         FileHandle.standardError.write(Data(
                             "player_script_button_queued=\(array):\(index) pointer:\(x),\(y)\n".utf8))
                     }
-                    // A music refresh may own a suspended ?sk callback. Let
-                    // that short event complete before replaying the input,
-                    // or the next click would run inside the old callback.
-                    if state?.first != true || (state?.musicRoom != true && state?.firstAlbumViewer != true) {
+                    // Finish the first title's short pointer, gallery and music
+                    // callbacks before delivering a click queued during the update.
+                    if state?.first != true || (state?.musicRoom != true && state?.firstAlbumViewer != true &&
+                                               state?.canStartFromTitle != true) {
                         work.cancel()
                     }
                 default:
@@ -8197,6 +7793,10 @@ struct PlayerWindow: View {
         idleVisuals?.cancel()
         switch input {
         case .timerTick, .dialogueClock, .musicRefresh, .albumPointer:
+            runningIdleTimer = true
+        case .titlePointer where state?.first == true:
+            // Keep the hover surface mounted during the title callback. Removing
+            // it emits .ended, then .active at the same stationary pointer.
             runningIdleTimer = true
         default:
             issue = nil
@@ -11057,18 +10657,8 @@ struct PlayerWindow: View {
                 try await Task.sleep(for: .milliseconds(250))
                 pending = .click
             } else if !next.choices.isEmpty,
-                      drivesReplay || (launch?.checkChoiceCount ?? 0) > 0 ||
+                      (next.first && FirstLocalLaunch.stopAtOptions) || drivesReplay || (launch?.checkChoiceCount ?? 0) > 0 ||
                       (launch?.advanceToOpacity == true && !observedOpacity) || launch?.checkAudioResume == true {
-                guard choiceCursor < session.replayChoices.count else {
-                    if launch?.replayRoute == true {
-                        throw ResourceError.rejected("player_replay_choices_exhausted: \(choiceCursor) choices, step \(next.status.steps)")
-                    }
-                    return
-                }
-                let choice = session.replayChoices[choiceCursor]
-                guard next.choices.contains(choice) else {
-                    throw ResourceError.rejected("player_replay_choice_unavailable")
-                }
                 if next.first && FirstLocalLaunch.isChecking {
                     guard next.choices == [0, 1], next.choicesOnCanvas else {
                         throw ResourceError.rejected("first_choice_presentation")
@@ -11090,6 +10680,24 @@ struct PlayerWindow: View {
                         throw ResourceError.rejected("first_choice_canvas_not_submitted")
                     }
                     FileHandle.standardError.write(Data("player_first_choice_drawn=\(choiceCursor + 1) labels=2 hit_targets=2 steps=\(canvas.step)\n".utf8))
+                    if FirstLocalLaunch.stopAtOptions {
+                        guard choiceCursor == 0, session.replayChoices.isEmpty else {
+                            throw ResourceError.rejected("first_options_require_empty_choices")
+                        }
+                        FileHandle.standardError.write(Data("player_first_options_stop=1 steps=\(canvas.step)\n".utf8))
+                        DispatchQueue.main.async { NSApp.terminate(nil) }
+                        return
+                    }
+                }
+                guard choiceCursor < session.replayChoices.count else {
+                    if launch?.replayRoute == true {
+                        throw ResourceError.rejected("player_replay_choices_exhausted: \(choiceCursor) choices, step \(next.status.steps)")
+                    }
+                    return
+                }
+                let choice = session.replayChoices[choiceCursor]
+                guard next.choices.contains(choice) else {
+                    throw ResourceError.rejected("player_replay_choice_unavailable")
                 }
                 if FifthRoute.selected != nil {
                     guard let target = next.layers.last(where: { next.choiceButtons[$0.id] == choice }),
@@ -11112,7 +10720,7 @@ struct PlayerWindow: View {
                       !next.canStartFromTitle, !next.waitingForChoice,
                       (drivesReplay && launchClicks < 24000 ||
                        launch?.dialogueLogProbe.map { launchClicks < $0.clicks } == true ||
-                       launch?.advanceToChoice == true && launchClicks < ((launch?.checkChoiceCount ?? 0) > 0 ? 24000 : 4000) ||
+                       launch?.advanceToChoice == true && launchClicks < ((launch?.checkChoiceCount ?? 0) > 0 || FirstLocalLaunch.stopAtOptions ? 24000 : 4000) ||
                        launch?.checkCutinLoad == true && !startedDialogueLoadProbe && launchClicks < 300 ||
                        launch?.advanceToDialogue == true && next.messages.isEmpty && launchClicks < 24 ||
                        launch?.checkAudioResume == true && launchClicks < 4000 ||
@@ -11587,7 +11195,8 @@ struct PlayerWindow: View {
                 let firstClock = state.first && state.musicRoom && layer.x == 300 && layer.y == 78 &&
                     layer.backgroundResource == nil
                 let firstPrompt = state.first && layer.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface
-                let slotText = state.firstSlotTextSize(layer)
+                let slotText = state.first && state.isSystemLoadFrame && !state.loadPageIndices.isEmpty
+                    ? FirstTitleSurface.slotTextSize(layer) : nil
                 let centered = firstClock || firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
                     layer.backgroundResource?.sourceSHA256 == SecondLocalLaunch.dialogText
                 for run in layer.runs {

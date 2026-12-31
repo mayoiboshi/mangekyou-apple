@@ -2,6 +2,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import MangekyouCore
+import MangekyouMedia
 
 /// Feed the compositor from one sequential decoder per active clip without an H.264 round trip.
 /// A caller may retain a frame. The decoder retains no earlier pixel buffers.
@@ -49,7 +50,7 @@ final class FifthSceneStream: @unchecked Sendable {
             embeddedFile = try Self.privateInput(bytes)
         } else {
             let acceptedPath = firstTitle
-                ? (source.sourceFile.hasPrefix("data1.pack/image/") || source.sourceFile == "movie/万華鏡.ogv")
+                ? FirstSceneVideo.accepts(source)
                 : source.sourceFile.hasPrefix("data3.pack/")
             guard acceptedPath, source.sourceFile.hasSuffix(".ogv") else {
                 throw ResourceError.rejected("fifth_scene_movie_path")
@@ -59,7 +60,7 @@ final class FifthSceneStream: @unchecked Sendable {
         }
         let (w,h) = try ScriptMovieHeader.theoraDimensions(bytes)
         let rate = try ScriptMovieHeader.theoraFrameRate(bytes)
-        frameRate = firstTitle ? 24 : FifthMotionVideo.frameRate
+        frameRate = firstTitle ? FirstSceneVideo.frameRate : FifthMotionVideo.frameRate
         if let member = second {
             guard w == member.width, h == member.height, w <= 1280, h <= 720,
                   rate.numerator == member.numerator, rate.denominator == member.denominator,
@@ -72,11 +73,7 @@ final class FifthSceneStream: @unchecked Sendable {
         let count: Int64
         if let second { count = second.frames }
         else if firstTitle {
-            let timing = try ScriptMovieHeader.theoraVideoTiming(bytes)
-            guard embedded == nil, h == 720, (1...720).contains(timing.frameCount) else {
-                throw ResourceError.rejected("first_scene_video_bounds")
-            }
-            count = timing.frameCount
+            count = try FirstSceneVideo.frameCount(bytes, height: h, embedded: embedded != nil)
         } else {
             count = try FifthMotionVideo.frameCount(source, bytes: bytes, height: h, embedded: embedded != nil)
         }

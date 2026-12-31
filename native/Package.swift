@@ -5,14 +5,16 @@ import Foundation
 // Keep title-specific files in their existing Swift modules. Each target owns
 // exactly its shared source directory and its explicitly registered title code.
 let title05 = "Sources/Titles/Title05"
-let core = ["Sources/MangekyouCore", "\(title05)/Core"]
-let media = ["Sources/MangekyouMedia", "\(title05)/Media"]
-let desktop = ["macOS", "\(title05)/macOS"]
+let titles = ["Sources/Titles/Title01", title05]
+let core = ["Sources/MangekyouCore"] + titles.map { "\($0)/Core" }
+let media = ["Sources/MangekyouMedia"] + titles.map { "\($0)/Media" }
+let desktop = ["macOS"] + titles.map { "\($0)/macOS" }
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let localTools = ["Sources/MangekyouScript", "Sources/MangekyouInspect"].filter {
     FileManager.default.fileExists(atPath: packageRoot.appendingPathComponent($0).path)
 }
-let extras = ["Tests", "iPad", "Title02Desktop", "\(title05)/Desktop", "\(title05)/Tools", "\(title05)/README.md"] + localTools
+let extras = ["Tests", "iPad", "Title02Desktop", "\(title05)/Desktop", "\(title05)/Tools"]
+    + titles.map { "\($0)/README.md" } + localTools
 
 let package = Package(
     name: "Mangekyou",

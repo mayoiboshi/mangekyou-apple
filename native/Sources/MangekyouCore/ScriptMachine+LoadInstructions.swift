@@ -12,9 +12,7 @@ extension ScriptMachine {
            step.storage.bars[handle] != nil {
             let layout = record.location.sourceSHA256
             let line = record.location.lineNumber
-            let first = usesFirstTitleWindow &&
-                layout == "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487" &&
-                [100,116,152,220,230,253,276,299,322].contains(line)
+            let first = usesFirstTitleWindow && FirstTitleProfile.isSettingsBar(record.location)
             let second = step.storage.isTitle02 && layout == SecondTitleProfile.configLayoutSHA &&
                 [46,56,66,76,86,96,106,116,126].contains(line)
             if first || second { return try loadBarResources(&step, configuration: true) }

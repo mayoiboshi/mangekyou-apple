@@ -1,17 +1,6 @@
 import Foundation
 import MangekyouCore
 
-enum BundledPlayer {
-    static let active = FirstLocalLaunch.isBundled || SecondLocalLaunch.isBundled || FifthLocalLaunch.isBundled
-}
-
-enum PlayerLanguage: String, CaseIterable, Sendable {
-    case chinese = "zh"
-    case japanese = "jp"
-
-    var label: String { self == .chinese ? "简体中文" : "日本語" }
-}
-
 private extension PlayerLanguage {
     var firstBank: String { self == .chinese ? "player-zh-Hans" : "player" }
 }
@@ -23,6 +12,7 @@ struct FirstLocalLaunch: Decodable {
     static let isChecking = isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
     static let checkSettings = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_SETTINGS"] == "1"
     static let fastPreview = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_PREVIEW"] == "1"
+    static let stopAtOptions = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_OPTIONS"] == "1"
     static let offersChinese = Bundle.main.object(forInfoDictionaryKey: "MangekyouFirstChinese") as? Bool == true
     static let displayName = "美少女万華鏡―呪われし伝説の少女―"
     static let chineseDisplayName = "美少女万华镜 01 · 简体中文"
@@ -32,6 +22,17 @@ struct FirstLocalLaunch: Decodable {
     let mount: String
     let manifest: [String:String]
     let chineseManifest: [String:String]?
+
+    static func loadTranslation(digest: String?, game: SafeDirectory, catalog: Data,
+                                readReplay: (String, Int) throws -> Data) throws -> FirstChinesePatch {
+        guard digest == FirstChinesePatch.mapDigest else {
+            throw ResourceError.rejected("first_chinese_profile_required")
+        }
+        return try FirstChinesePatch(
+            index: readReplay("first-zh.json", 2 * 1024 * 1024),
+            archive: game.read("GameData/data8.pack", limit: 16 * 1024 * 1024),
+            catalogSHA256: catalog.sha256Hex)
+    }
 
     // Finder and CLI launches share a preference outside both save banks.
     // Test windows never write this file.
