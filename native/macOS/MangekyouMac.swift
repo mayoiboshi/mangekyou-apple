@@ -147,7 +147,7 @@ private enum LibraryError: LocalizedError {
         #if TITLE05_CHECKS
         let checking = true
         #else
-        let checking = FifthLocalLaunch.selfCheck || FifthRoute.selected != nil || ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
+        let checking = SecondLocalLaunch.checking || FifthLocalLaunch.selfCheck || FifthRoute.selected != nil || ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
         #endif
         if FifthRoute.selected != nil {
             NSWindow.allowsAutomaticWindowTabbing = false
@@ -167,9 +167,9 @@ private enum LibraryError: LocalizedError {
                 launch = nil
                 FileHandle.standardError.write(Data("player_first_launch_issue=\(error)\n".utf8))
             }
-        } else if FifthLocalLaunch.isBundled {
+        } else if FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled {
             do {
-                launch = try FifthLocalLaunch.load()
+                launch = try SecondLocalLaunch.isBundled ? SecondLocalLaunch.load() : FifthLocalLaunch.load()
             } catch {
                 launch = nil
                 FileHandle.standardError.write(Data("player_launch_profile_issue=\(error)\n".utf8))
@@ -177,8 +177,8 @@ private enum LibraryError: LocalizedError {
         } else {
             launch = PlayerLaunch(arguments: arguments)
         }
-        if (FifthLocalLaunch.selfCheck || FifthRoute.selected != nil) && launch == nil { exit(66) }
-        if !FirstLocalLaunch.isBundled, !FifthLocalLaunch.isBundled, launch == nil, arguments.contains(where: { $0.hasPrefix("--") }) {
+        if (FifthLocalLaunch.selfCheck || SecondLocalLaunch.checking || FifthRoute.selected != nil) && launch == nil { exit(66) }
+        if !BundledPlayer.active, launch == nil, arguments.contains(where: { $0.hasPrefix("--") }) {
             let usage = "试玩启动参数无效。请提供绝对路径，并确认 ffmpeg 可执行。\n"
             FileHandle.standardError.write(Data(usage.utf8))
             exit(64)
@@ -186,25 +186,25 @@ private enum LibraryError: LocalizedError {
     }
 
     var body: some Scene {
-        WindowGroup(FirstLocalLaunch.isBundled ? FirstLocalLaunch.displayName : (FifthLocalLaunch.isBundled ? FifthTitle.displayName : (launch == nil ? "游戏库" : "万華鏡"))) {
+        WindowGroup(FirstLocalLaunch.isBundled ? FirstLocalLaunch.displayName : SecondLocalLaunch.isBundled ? SecondLocalLaunch.displayName : (FifthLocalLaunch.isBundled ? FifthTitle.displayName : (launch == nil ? "游戏库" : "万華鏡"))) {
             if let launch {
                 PlayerWindow(launch: launch, applicationExit: applicationExit)
             } else if FirstLocalLaunch.isBundled {
                 ContentUnavailableView("无法载入第一作", systemImage: "folder.badge.questionmark",
                     description: Text("请检查 Orchard 的原版挂载和播放配置，或在工作区运行 bin/mangekyou gui。"))
-            } else if FifthLocalLaunch.isBundled {
-                ContentUnavailableView("无法载入第五作", systemImage: "folder.badge.questionmark",
+            } else if FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled {
+                ContentUnavailableView(SecondLocalLaunch.isBundled ? "无法载入第二作" : "无法载入第五作", systemImage: "folder.badge.questionmark",
                     description: Text("找不到本机播放配置或媒体工具。请检查工作目录是否已移动。"))
             } else {
                 libraryView
             }
         }
         .defaultSize(width: FifthRoute.selected != nil ? 640 : launch == nil ? 760 : 1280,
-                     height: FifthRoute.selected != nil ? 360 : launch == nil ? 480 : (FifthLocalLaunch.isBundled || FirstLocalLaunch.isBundled ? 720 : 800))
+                     height: FifthRoute.selected != nil ? 360 : launch == nil ? 480 : (BundledPlayer.active ? 720 : 800))
         .commands {
             PlayerCommands()
             CommandGroup(replacing: .newItem) {
-                if launch == nil && !FifthLocalLaunch.isBundled && !FirstLocalLaunch.isBundled {
+                if launch == nil && !BundledPlayer.active {
                     Button("导入游戏…") { library.importGame() }
                         .keyboardShortcut("o")
                         .disabled(library.validating)

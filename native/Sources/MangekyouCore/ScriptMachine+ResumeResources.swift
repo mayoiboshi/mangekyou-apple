@@ -155,6 +155,7 @@ extension ScriptMachine {
         var savedButtonSounds: [Int: [Int32: ScriptLocation]] = [:]
         var savedVisualResources: [Int: ScriptStorage.SavedImageResource] = [:]
         var savedTheoraResources: [Int: ScriptStorage.SavedTheoraResource] = [:]
+        var unbackedClears = Set<Int>()
         if !summary.buttonPayloads.isEmpty || !summary.imagePayloads.isEmpty || !summary.messagePayloads.isEmpty {
             var remaining = 32 * 1024 * 1024
             var remainingVideoBytes = ScriptMovieHeader.standaloneVideoByteLimit
@@ -312,6 +313,14 @@ extension ScriptMachine {
                             resource: .init(status: .verified,
                                 resolution: "empty_filename_and_no_serialized_texture_slots"))
                     }
+                    if step.storage.isTitle02, slot.headerVersion == 10,
+                       SaveVariableArrays.ImagePayload.isUnbackedSlotClear(
+                        source: image.imageSource, textureSlots: image.textureSlots, state: state) {
+                        unbackedClears.insert(image.decodedOffset)
+                        return SaveResumeBoundary.SavedButtonImageCheck(
+                            objectDecodedOffset: image.decodedOffset,
+                            resource: .init(status: .verified, resolution: "empty_filename_and_verified_clear"))
+                    }
                     return checkImage(offset: image.decodedOffset, source: image.imageSource, imageObject: true)
                 }
                 saveResumeBoundary?.savedImageResourceChecks = checks
@@ -349,7 +358,8 @@ extension ScriptMachine {
                 // Slot-zero motion videos use the separate bounded video budget.
                 let slotHeaderVersion = slot.headerVersion
                 let imageOffsets = Set(summary.imagePayloads.map(\.decodedOffset))
-                let owners = summary.imagePayloads.map { ($0.decodedOffset, $0.textureSlots) } +
+                let owners = summary.imagePayloads.filter { !unbackedClears.contains($0.decodedOffset) }
+                    .map { ($0.decodedOffset, $0.textureSlots) } +
                     summary.buttonPayloads.map { button in
                         let digest = savedVisualResources[button.decodedOffset]?.location.sourceSHA256
                         let windowButton = slotHeaderVersion == 11 && digest.map(Self.windowButtonContainers.contains) == true
@@ -556,7 +566,8 @@ extension ScriptMachine {
             }
         }
         return ResumeMedia(textures: savedTextureData, buttonSounds: savedButtonSounds,
-                           visualResources: savedVisualResources, theoraResources: savedTheoraResources)
+                           visualResources: savedVisualResources, theoraResources: savedTheoraResources,
+                           unbackedClears: unbackedClears)
     }
 }
 

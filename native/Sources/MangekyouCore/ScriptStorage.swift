@@ -38,6 +38,8 @@ struct ScriptFrame: Sendable {
 
 /// Explicit experimental storage profile; does not reproduce native object ownership/ABI.
 struct ScriptStorage: Sendable {
+    // Keep the earlier script dialect local to its verified configuration.
+    var isTitle02 = false
     var visualTicks: Int64 = 0
     var drawRequestCount: Int32?
     static let cameraHandle = UInt64.max-8

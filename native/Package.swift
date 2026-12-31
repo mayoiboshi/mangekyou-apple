@@ -12,7 +12,7 @@ let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let localTools = ["Sources/MangekyouScript", "Sources/MangekyouInspect"].filter {
     FileManager.default.fileExists(atPath: packageRoot.appendingPathComponent($0).path)
 }
-let extras = ["Tests", "iPad", "\(title05)/Desktop", "\(title05)/Tools", "\(title05)/README.md"] + localTools
+let extras = ["Tests", "iPad", "Title02Desktop", "\(title05)/Desktop", "\(title05)/Tools", "\(title05)/README.md"] + localTools
 
 let package = Package(
     name: "Mangekyou",

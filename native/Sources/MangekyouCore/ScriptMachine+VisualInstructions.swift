@@ -104,10 +104,20 @@ extension ScriptMachine {
         guard entryScope.count == 1,
               let handle = entryScope.first,
               let image = step.storage.images[handle], image.resource != nil,
-              !image.hasExtendedContainerMetadata,
               let width = image.width, let height = image.height,
               (1...8192).contains(width), (1...8192).contains(height) else {
             throw ResourceError.rejected("image_dimensions_query_outside_profile")
+        }
+        if image.hasExtendedContainerMetadata {
+            // All 34 moving album entries in this edition are single-member
+            // movies. The checked Theora size and motion canvas are identical.
+            // Do not infer the dimensions of arbitrary composite containers.
+            guard step.storage.isTitle02, record.location.sourceSHA256 == SecondTitleProfile.viewerSHA,
+                  record.location.lineNumber == 243, image.memberCount == 1, width == 1280, height == 720,
+                  let source = image.resource, source.sourceSHA256 == source.rangeSHA256,
+                  source.sourceFile.hasPrefix("data3.pack/image/ev/"), source.sourceFile.hasSuffix(".b") else {
+                throw ResourceError.rejected("image_dimensions_query_outside_profile")
+            }
         }
         // 0x6c87e3/0x6c87fa query the loaded image's two dimensions.
         // Standalone Theora uses 0x5803d0/0x580490 and the
@@ -349,7 +359,12 @@ extension ScriptMachine {
         let value = try record.readOperand(0, in: step.storage, rejectingMutation: "mutating_timer_interval_operand")
         guard let interval = value.integer else { throw ResourceError.rejected("timer_interval_requires_integer") }
         // 0x6ac954 writes the interval field without enabling the timer.
-        guard interval > 0 else { throw ResourceError.rejected("timer_interval_outside_profile") }
+        // Second title Script\Title\main.s:172 writes \t,0 on a freshly created,
+        // not-yet-enabled timer. Accept zero for a disabled timer; an enabled
+        // timer still requires a positive interval.
+        guard interval > 0 || (step.storage.isTitle02 && interval == 0 && step.storage.timers[handle]?.enabled == false) else {
+            throw ResourceError.rejected("timer_interval_outside_profile")
+        }
         step.storage.timers[handle]?.interval = interval
         step.storage.timers[handle]?.elapsed = 0
         step.action = "timer_interval_candidate"

@@ -17,7 +17,7 @@ final class PlayerApplicationExit: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        FifthLocalLaunch.isBundled || FirstLocalLaunch.isBundled
+        BundledPlayer.active
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

@@ -338,7 +338,7 @@ extension ScriptRecord {
               entryScope.count == 1,
               handle == ScriptStorage.cameraHandle ||
                 candidate.images[handle] != nil ||
-                (command == "alg2" && candidate.messages[handle] != nil) ||
+                ((command == "alg2" || (candidate.isTitle02 && command == "alg")) && candidate.messages[handle] != nil) ||
                 (command == "mm" && candidate.buttonResources[handle] != nil) else {
             throw ResourceError.rejected("motion_mode_requires_loaded_scope")
         }

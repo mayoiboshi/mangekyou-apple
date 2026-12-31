@@ -291,6 +291,8 @@ struct PlayerLayer: Sendable, Identifiable {
     var isAdditiveFlash = false
     var isAdditiveParticleOverlay = false
     var isScreenParticleOverlay = false
+    var isSecondMotion = false
+    var secondTitleButton = false
     var noiseMovieFrameIndex: Int? = nil
     var noiseMovieTicks: Int32? = nil
     var linearNoise: FifthLinearLight? = nil
@@ -314,7 +316,9 @@ struct PlayerLayer: Sendable, Identifiable {
     var firstTitleHit = false
     var firstTitleEntering = false
     var fifthSelection = false
-    var choiceTransition: FifthChoiceMotion? = nil
+    var secondSelection = false
+    var groupedSelection: Bool { secondSelection || fifthSelection }
+    var choiceTransition: ChoiceGroupMotion? = nil
 
     var bounds: CGRect {
         if let firstHitSize { return CGRect(origin: CGPoint(x: Int(x), y: Int(y)), size: firstHitSize) }
@@ -332,6 +336,9 @@ struct PlayerLayer: Sendable, Identifiable {
         // SelectButton.b: the type-6 hit key is 570 × 50 inside 576 × 64.
         let box = bounds
         if firstSelection { return box.insetBy(dx: box.width * 6 / 576, dy: box.height * 10 / 64).contains(point) }
+        if secondTitleButton {
+            return CGRect(x: box.midX - 80, y: box.midY - 20, width: 160, height: 40).contains(point)
+        }
         return fifthSelection
             ? box.insetBy(dx:box.width * 3 / 576,dy:box.height * 7 / 64).contains(point)
             : box.contains(point)
@@ -370,6 +377,9 @@ private struct PlayerState: Sendable {
         ? 0 : DispatchTime.now().uptimeNanoseconds
     let first: Bool
     let firstChinese: Bool
+    let second: Bool
+    let secondChinese: Bool
+    var hasGameControls: Bool { first || second || fifth }
     let firstMenuKeys: ScriptMachine.FirstMenuKeys?
     let firstAlbumViewer: Bool
     let canHideFirstWindow: Bool
@@ -395,6 +405,9 @@ private struct PlayerState: Sendable {
     let choiceTextSizes: [UInt64: CGSize]
     let choiceTextStyles: [UInt64: ScriptMachine.ChoiceTextStyle]
     let waitingForChoice: Bool
+    let secondCanAdvance: Bool
+    let secondOnlyRead: Bool
+    let secondAutoAvailable: Bool
     let windowViewButton: UInt64?
     let windowLoadButton: UInt64?
     let windowSaveButton: UInt64?
@@ -450,7 +463,7 @@ private struct PlayerState: Sendable {
                 ScriptMachine.firstMusicPage].contains(page) ? .firstMenuEscape : nil
     }
     func interactiveTrack(_ bar: ScriptMachine.SoundmodeBarControl) -> CGRect {
-        if fifth, bar.knob != nil, let track = layers.first(where: { $0.id == bar.handle }) {
+        if fifth || second, bar.knob != nil, let track = layers.first(where: { $0.id == bar.handle }) {
             return track.bounds
         }
         return CGRect(x:Int(bar.origin.x),y:Int(bar.origin.y),width:Int(bar.trackSize.x),height:Int(bar.trackSize.y))
@@ -461,21 +474,24 @@ private struct PlayerState: Sendable {
     var musicRoom: Bool {
         status.phase == .waitingForEvent && !soundmodeBarControls.isEmpty &&
             ((fifth && status.currentLocation?.sourceSHA256 == FifthTitleScene.music) ||
-             (first && status.currentLocation?.sourceSHA256 == ScriptMachine.firstMusicPage))
+             (first && status.currentLocation?.sourceSHA256 == ScriptMachine.firstMusicPage) ||
+             (second && status.currentLocation?.sourceSHA256 == SecondTitleProfile.musicSHA))
     }
-    var fifthAlbumViewer: Bool {
-        fifth && status.currentLocation?.sourceSHA256 ==
+    var albumViewer: Bool {
+        (fifth && status.currentLocation?.sourceSHA256 ==
             "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
-            status.currentLocation?.lineNumber == 199
+            status.currentLocation?.lineNumber == 199) ||
+        (second && status.currentLocation?.sourceSHA256 == SecondTitleProfile.viewerSHA &&
+            status.currentLocation?.lineNumber == 183)
     }
     var dialogOnCanvas: Bool {
-        guard first || fifth, isWaitingForLoadConfirmation, loadConfirmationButtons.count == 2 else { return false }
+        guard hasGameControls, isWaitingForLoadConfirmation, loadConfirmationButtons.count == 2 else { return false }
         return loadConfirmationButtons.keys.allSatisfy { id in
             layers.contains { $0.id == id && $0.opacity != 0 && $0.bounds.intersects(CGRect(x: 0, y: 0, width: 1280, height: 720)) }
         }
     }
     var choicesOnCanvas: Bool {
-        guard first || fifth, !choices.isEmpty else { return false }
+        guard hasGameControls, !choices.isEmpty else { return false }
         return choices.allSatisfy { choice in
             choiceText[choice]?.isEmpty == false && layers.contains {
                 choiceButtons[$0.id] == choice && $0.opacity != 0 && $0.bounds.intersects(CGRect(x: 0, y: 0, width: 1280, height: 720))
@@ -600,7 +616,7 @@ private func writeDisplayConfigurationTrace(_ message: String) {
 }
 
 private actor PlayerSession {
-    #if TITLE05_DESKTOP || TITLE01_DESKTOP
+    #if TITLE05_DESKTOP || TITLE01_DESKTOP || TITLE02_DESKTOP
     nonisolated var unownedExecutor: UnownedSerialExecutor {
         FifthPlayerExecutor.shared.asUnownedSerialExecutor()
     }
@@ -608,6 +624,8 @@ private actor PlayerSession {
 
     fileprivate static func startupWaitCanBeSkipped(_ location: ScriptLocation?) -> Bool {
         guard let location else { return false }
+        if location.sourceSHA256 == SecondTitleProfile.titleSHA256 { return location.lineNumber == 24 }
+        if location.sourceSHA256 == SecondLocalLaunch.cautionScript { return location.lineNumber == 29 }
         switch (location.sourceFile, location.lineNumber) {
         case ("data8.pack/script/caution/main.s", 29), ("data8.pack/script/title/main.s", 26),
              ("data7.pack/script/caution/main.s", 29), ("data7.pack/script/title/main.s", 27),
@@ -762,6 +780,7 @@ private actor PlayerSession {
         case click
         case timerTick
         case dialogueClock(Int32)
+        case secondAuto
         case canvasClick(x: Int32, y: Int32, titleButton: Int32?)
         case scriptButtonClick(x: Int32, y: Int32, array: String, index: Int32)
         case scriptBarValueChange(handle: UInt64, value: Int32)
@@ -818,6 +837,10 @@ private actor PlayerSession {
     private let firstTranslation: FirstChinesePatch?
     private var seenChineseRasters = Set<String>()
     private let fifthTitle: FifthTitle?
+    private let secondTitle: Bool
+    private let secondClips: [String:SecondClip]
+    private var autoAnchor: ScriptLocation?
+    private let chinese: SecondLocalization?
     private var preferencesSHA: String?
     private let recipe: ScriptImageRecipe
     private let cutinSource: PlayerCutinSource?
@@ -1001,7 +1024,16 @@ private actor PlayerSession {
         let receipts: [Data: ScriptModuleReference]
         if let images = selection.image_resources, let audio = selection.audio_resources,
            let waves = selection.wave_resources {
-            receipts = try Self.resourceReceipts(images + audio + waves)
+            var all = images + audio + waves
+            if selection.profile == SecondLocalLaunch.profile {
+                struct AlbumAssets: Decodable { let additions: [ScriptModuleReference] }
+                let dir = try SafeDirectory(replay.root.deletingLastPathComponent().appendingPathComponent("gallery-02"))
+                let extra = try dir.read("gallery.json",limit:512*1024)
+                guard extra.sha256Hex == "037d822b1804f32487c61ce438a50da51599ecfd199d96d0aaca6de456fb8347"
+                    else { throw ResourceError.rejected("second_gallery_profile") }
+                all += try decoder.decode(AlbumAssets.self,from:extra).additions
+            }
+            receipts = try Self.resourceReceipts(all)
         } else {
             guard let attempt = selection.attempts.last?.attempt, (0...128).contains(attempt) else {
                 throw ResourceError.rejected("player_replay_attempt_missing")
@@ -1020,8 +1052,8 @@ private actor PlayerSession {
         guard configurationData.sha256Hex == reference.sha256 else {
             throw ResourceError.rejected("player_configuration_identity_mismatch")
         }
-        let chinese = selection.profile == FirstChinesePatch.profile
-        let firstTitle = selection.profile == "title01-jp-v1" || chinese
+        let firstChinese = selection.profile == FirstChinesePatch.profile
+        let firstTitle = selection.profile == "title01-jp-v1" || firstChinese
         self.firstTitle = firstTitle
         if firstTitle {
             guard configurationData.sha256Hex == "7b4c68ccc67cbb52f93f45c0bffa7b6f10d3642a9e5977ce785c14b97c3919ad",
@@ -1035,7 +1067,7 @@ private actor PlayerSession {
         let configuration = try ScriptTable(data: configurationData, relativePath: configurationPath)
         try Task.checkCancellation()
         var catalog = try ScriptModuleCatalog(entries: file.items, indexedResourceNames: file.indexedResourceNames)
-        if chinese {
+        if firstChinese {
             guard selection.first_chinese_sha256 == FirstChinesePatch.mapDigest else {
                 throw ResourceError.rejected("first_chinese_profile_required")
             }
@@ -1049,7 +1081,7 @@ private actor PlayerSession {
             firstTranslation = nil
         }
         if firstTitle && FirstLocalLaunch.isChecking {
-            writeDisplayConfigurationTrace("player_first_language=\(chinese ? "zh" : "jp") bank=\(saveURL?.lastPathComponent ?? "-")")
+            writeDisplayConfigurationTrace("player_first_language=\(firstChinese ? "zh" : "jp") bank=\(saveURL?.lastPathComponent ?? "-")")
         }
         if let host = selection.derived_host_selection {
             guard host.strategy == "select data8.pack member for each conflicting logical path; otherwise retain the uniquely selected source",
@@ -1113,6 +1145,21 @@ private actor PlayerSession {
         }()
         try Task.checkCancellation()
         let recipeData = try readReplay("image-recipe.json", limit: 4 * 1024 * 1024)
+        let second = selection.profile == SecondLocalLaunch.profile
+        guard !SecondLocalLaunch.isBundled || second else { throw ResourceError.rejected("second_player_profile") }
+        if second {
+            guard resourceProvider == nil, !FirstLocalLaunch.isBundled, !FifthLocalLaunch.isBundled else {
+                throw ResourceError.rejected("second_player_external_provider")
+            }
+            try SecondLocalLaunch.verify(catalog: catalogData, summary: summaryData, recipe: recipeData,
+                                         game: game, configuration: configurationData, decoder: ffmpeg)
+        }
+        let secondLanguage = second ? try SecondLocalLaunch.language(at: saveURL) : .japanese
+        let language = second && secondLanguage == .chinese ? try SecondLocalization(game:game,
+            profile:SafeDirectory(replay.root.deletingLastPathComponent().appendingPathComponent("localization-103"))) : nil
+        self.chinese = language
+        secondTitle = second
+        secondClips = second ? try SecondClip.load(from: replay.root.deletingLastPathComponent()) : [:]
         let fifth: FifthTitle?
         if selection.profile == FifthTitle.profileID {
             guard resourceProvider == nil else { throw ResourceError.rejected("fifth_external_provider") }
@@ -1153,7 +1200,7 @@ private actor PlayerSession {
         } else {
             fallback = nil
         }
-        let repository = try ScriptRepository(directory: assets, catalog: catalog,
+        var repository = try ScriptRepository(directory: assets, catalog: catalog,
                                               materializePinnedResource: { reference in
             try provider?.materialize(reference, in: assets)
         }, loadPinnedResourceData: fallback) { logical in
@@ -1166,6 +1213,7 @@ private actor PlayerSession {
             }
             return entry
         }
+        repository.secondLocalization = language
         let path = "data0.pack/startup.s"
         try Task.checkCancellation()
         guard let startupReference = catalog.reference(forPhysical: path) else {
@@ -1193,7 +1241,10 @@ private actor PlayerSession {
         if fifth == nil && (!firstTitle || saveURL != nil) {
             do {
                 let directory: SafeDirectory
-                if firstTitle, let saveDirectory {
+                if second {
+                    guard let saveDirectory else { throw ResourceError.rejected("second_settings_missing_bank") }
+                    directory = try saveDirectory.ensureSubdirectory("SecondTitleConfiguration")
+                } else if firstTitle, let saveDirectory {
                     directory = try saveDirectory.ensureSubdirectory("FirstTitleConfiguration")
                 } else {
                     directory = try Self.openConfigurationDirectory(saveDirectory: saveDirectory,
@@ -1210,7 +1261,7 @@ private actor PlayerSession {
             configurationDirectory = nil
             configurationRestoreIssue = nil
         }
-        if firstTitle || fifth != nil {
+        if firstTitle || second || fifth != nil {
             try machine.configureHeadlessDirectSound(channelCount: 15, lockMilliseconds: 50)
         } else if let directSoundSettings {
             try machine.configureDirectSoundHost(channelCount: directSoundSettings.channelCount,
@@ -1237,19 +1288,25 @@ private actor PlayerSession {
             let data = try assets.read(source.sourceFile, limit: 16 * 1024 * 1024)
             _ = try ResourceImage.savedBlurRaster(data, source: source, descriptor: descriptor)
         }
-        if firstTitle {
+        if firstTitle || second {
             machine.listNameLocale = Locale(identifier: "ja_JP")
             machine.allowLabelHistoryCandidate = true
             machine.allowLabelProgressCandidate = true
             machine.allowImageFileLogCandidate = true
             machine.allowAudioFileLogCandidate = true
-            machine.initializeFreshFileLogLockIfUnset()
+            if firstTitle { machine.initializeFreshFileLogLockIfUnset() }
+            if second {
+                machine.allowLiveSoundFilterHandoff = true
+                machine.allowResearchSkipFrameCandidate = true
+                machine.allowLiveSoundFilterChainHandoff = true
+            }
             machine.enableDeterministicSaveTextureCache()
             try machine.supplyInitialPointerSample((640, 360))
         }
         try fifth?.configure(&machine, assets: assets)
         if let directory = saveDirectory {
-            let executable = firstTitle ? "美少女万華鏡－１－.exe" : (fifth == nil ? "美少女万華鏡４.exe" : FifthTitle.executable)
+            let executable = firstTitle ? "美少女万華鏡－１－.exe" :
+                second ? SecondLocalLaunch.executable : (fifth == nil ? "美少女万華鏡４.exe" : FifthTitle.executable)
             do {
                 machine.mergeObservedDialogueReadHistory(try ObservedDialogueReadHistory.load(from: directory))
             } catch {
@@ -1467,10 +1524,10 @@ private actor PlayerSession {
             try machine.advancePlacementClock(ticks: duration)
         case .start:
             prepareTitleExit()
-            if firstTitle {
+            if firstTitle || secondTitle {
                 guard let button = machine.titleStartButton, let index = machine.titleButtons[button],
                       let layer = machine.staticImageLayers.first(where: { $0.id == button }) else {
-                    throw ResourceError.rejected("first_title_start_unavailable")
+                    throw ResourceError.rejected(firstTitle ? "first_title_start_unavailable" : "second_player_start_missing")
                 }
                 try machine.dispatchStopCallback(pointer: (layer.x, layer.y), buttonIndex: index,
                                                  buttonArray: machine.titleButtonArrayName, click: true)
@@ -1478,10 +1535,12 @@ private actor PlayerSession {
                 try machine.dispatchStopCallback(pointer: fifthTitle == nil ? (1100, 360) : (640, 604), buttonIndex: 0)
             }
         case .chooseFont(let name):
-            if firstTitle, var task = systemLoadTask {
-                try task.chooseFirstDialogueFont(name)
+            if firstTitle || secondTitle {
+                guard var task = systemLoadTask else { throw ResourceError.rejected("font_menu_not_active") }
+                if firstTitle { try task.chooseFirstDialogueFont(name) }
+                else { try task.chooseSecondDialogueFont(name) }
                 systemLoadTask = task
-                guard let frame = systemLoadFrame() else { throw ResourceError.rejected("first_font_preview") }
+                guard let frame = systemLoadFrame() else { throw ResourceError.rejected("font_preview") }
                 return frame
             }
             #if TITLE05_DESKTOP
@@ -1501,7 +1560,7 @@ private actor PlayerSession {
         case .musicRefresh(let x, let y):
             let script = machine.playbackStatus.currentLocation?.sourceSHA256
             guard machine.phase == .waitingForEvent,
-                  script == FifthTitleScene.music || (firstTitle && script == ScriptMachine.firstMusicPage),
+                  script == FifthTitleScene.music || (secondTitle && script == SecondTitleProfile.musicSHA) || (firstTitle && script == ScriptMachine.firstMusicPage),
                   systemLoadTask == nil else { return snapshot() }
             try machine.dispatchStopCallback(pointer: (x, y))
         case .albumViewerKey(let key):
@@ -1535,6 +1594,11 @@ private actor PlayerSession {
             }
             try machine.dispatchSoundmodeBarValueChange(handle: handle, value: value)
         case .click:
+            if secondTitle, machine.isDialogueAutoActive {
+                machine.cancelDialogueAuto()
+                autoAnchor = nil
+                break
+            }
             if FifthRoute.selected?.stage == "strict", machine.isResearchMessageAutoWait,
                machine.researchMessageWaitPlayMode == 0, machine.researchCurrentStoryDialoguePosition != nil,
                let index = try? machine.value(named: "#VoicePlaySoundChannel").integer {
@@ -1592,6 +1656,11 @@ private actor PlayerSession {
                     let selectedHandle = machine.titleButtons.first { $0.value == titleButton }?.key
                     traceTitleButtonRouting(
                         "player_title_button_core_dispatch=index:\(titleButton) handle:\(selectedHandle.map(String.init) ?? "none") target:\(selectedHandle.flatMap(machine.titleButtonTarget) ?? "none") pointer:\(x),\(y) phase:\(machine.phase.rawValue)")
+                }
+                if secondTitle, titleButton == nil, machine.isDialogueAutoActive {
+                    machine.cancelDialogueAuto()
+                    autoAnchor = nil
+                    break
                 }
                 if titleButton == nil { acknowledgeVisibleDialogue() }
                 try machine.dispatchStopCallback(pointer: (x, y),
@@ -1653,8 +1722,20 @@ private actor PlayerSession {
         case .restoreDialogueWindow:
             machine.restoreDialogueWindow()
             machine.cancelDialogueAuto()
+        case .secondAuto:
+            guard secondTitle, let handle = machine.researchWindowAutoButton else {
+                throw ResourceError.rejected("second_auto_control_not_ready")
+            }
+            autoAnchor = nil
+            try machine.dispatchResearchWindowAutoButton(handle)
         case .dialogueClock(let ticks):
-            if isAutomaticDialogueWait {
+            if secondTitle && machine.isDialogueAutoActive && machine.isResearchMessageAutoWait {
+                let position = machine.researchCurrentStoryDialoguePosition
+                let fresh = autoAnchor == nil || autoAnchor != position
+                if fresh { acknowledgeVisibleDialogue() }
+                autoAnchor = position
+                try machine.advanceSecondAuto(ticks:ticks,newLine:fresh)
+            } else if isAutomaticDialogueWait {
                 let elapsed = try machine.sampleLiveDialogueSkipClock(ticks: ticks)
                 try machine.dispatchStopCallback(elapsedTicks: elapsed)
             }
@@ -1822,7 +1903,9 @@ private actor PlayerSession {
                         status.currentLocation?.sourceFile == "data7.pack/script/makerlogo/main.s" &&
                         status.currentLocation?.sourceSHA256 == "3857a5781b82dabaf8e845959de233d1a113b801e32b49d9ac483d37e36d6818" &&
                         status.currentLocation?.lineNumber == 30
-                    if remaining == duration, machine.isMakerLogoPlaybackWait || fifthLogo {
+                    let secondLogo = secondTitle && status.currentLocation?.sourceSHA256 ==
+                        "a41ba7dc86dfbefbbe0d34e1e175cf75876ff07580d5069dfbadb9a3482bd7a3" && status.currentLocation?.lineNumber == 30
+                    if remaining == duration, machine.isMakerLogoPlaybackWait || fifthLogo || secondLogo {
                         // AVPlayer has already spent these ticks on the logo and
                         // delivered its completion before the script resumes.
                         try machine.advanceClickWait(ticks: remaining)
@@ -1858,7 +1941,7 @@ private actor PlayerSession {
                         }
                     }
                 }
-                let frameStart = !accelerated && (firstTitle || fifthTitle != nil || isTitleEntranceWait || isTitleExitWait)
+                let frameStart = !accelerated && (firstTitle || secondTitle || fifthTitle != nil || isTitleEntranceWait || isTitleExitWait)
                     ? ProcessInfo.processInfo.systemUptime : nil
                 let sample = samplesAcceleratedVisualWait
                 if !accelerated || sample || sampledPreviousWait { await presentTimedFrame(playbackSnapshot()) }
@@ -1874,7 +1957,7 @@ private actor PlayerSession {
                 try machine.consumePendingEventWaitSkipTime(allowHeadlessMovies: true)
             }
             if machine.phase == .waitingForEvent, let request = machine.timedStopRequest, request.duration >= 0 {
-                let frameStart = !accelerated && (fifthTitle != nil || isDialoguePresentationWait)
+                let frameStart = !accelerated && (secondTitle || fifthTitle != nil || isDialoguePresentationWait)
                     ? ProcessInfo.processInfo.systemUptime : nil
                 if traceStartup, request.duration >= 250,
                    let location = machine.playbackStatus.currentLocation, location != tracedWait {
@@ -1929,6 +2012,10 @@ private actor PlayerSession {
                 try machine.acknowledgeSoundPlayback()
                 continue
             }
+            if secondTitle, machine.isWaitingForStoryChoice || machine.canStartFromTitle {
+                machine.stopDialoguePlaybackMode()
+                autoAnchor = nil
+            }
             let movie: PlayerMovie?
             if firstTitle, let request = machine.moviePlaybackRequest,
                request.resource.sourceFile.hasPrefix("data1.pack/image/") || request.resource.sourceFile == "movie/万華鏡.ogv" {
@@ -1955,7 +2042,11 @@ private actor PlayerSession {
                 continue
             }
             if let request = machine.moviePlaybackRequest {
-                movie = try await PlayerMovie.prepare(request, assets: assets, ffmpeg: ffmpeg)
+                if let chinese, request.resource.sourceSHA256 == SecondLocalization.originalMovie {
+                    movie = try await PlayerMovie.prepare(resource:chinese.ending,assets:chinese.game,ffmpeg:ffmpeg)
+                } else {
+                    movie = try await PlayerMovie.prepare(request, assets: assets, ffmpeg: ffmpeg)
+                }
             } else {
                 movie = nil
             }
@@ -2142,6 +2233,8 @@ private actor PlayerSession {
         let candidates = movie == nil ? machine.staticImageLayers.filter {
             if firstTitle && $0.resource.sourceSHA256 == Self.makerLogoMovieDigest { return false }
             if fifthTitle != nil, FifthMotionVideo($0) != nil { return true }
+            if secondClips[$0.resource.sourceSHA256] != nil, $0.selectedMember == 0,
+               $0.motionElapsedTicks != nil, !$0.unappliedTransform { return true }
             return $0.isTheoraResource && $0.selectedMember == 0 && $0.motionElapsedTicks != nil &&
                 (!$0.unappliedTransform || (fifthTitle != nil && $0.fractionalScalePercent != nil &&
                     $0.unappliedTransformReasons == ["placement_scale_transition"])) && $0.boundRasterPreview == nil
@@ -2210,6 +2303,10 @@ private actor PlayerSession {
     }
 
     private func prepareSceneVideo(_ source: ScriptLocation) async throws -> SceneVideo {
+        if let clip = secondClips[source.sourceSHA256] {
+            let stream = try FifthSceneStream(source,assets:assets,ffmpeg:ffmpeg,second:clip)
+            return SceneVideo(movie:nil,asset:nil,frames:stream.frames,original:stream)
+        }
         if firstTitle || fifthTitle != nil {
             let original = try FifthSceneStream(source,assets:assets,ffmpeg:ffmpeg,firstTitle:firstTitle)
             if FifthRoute.selected != nil {
@@ -2258,9 +2355,10 @@ private actor PlayerSession {
         }
         let rate = video.original?.frameRate ?? 30
         let absoluteFrame = Int64(binding?.childTime ?? elapsed) * rate / 1000
-        let cycle = absoluteFrame / video.frames
         let ticks = binding?.childTime ?? layer.standaloneVideoLayerTicks ?? elapsed
-        let index = (Int64(ticks) * rate / 1000) % video.frames
+        let sample = secondClips[source.sourceSHA256]?.sample(at: ticks)
+        let cycle = sample?.cycle ?? (absoluteFrame / video.frames)
+        let index = sample?.index ?? ((Int64(ticks) * rate / 1000) % video.frames)
         let image = try await video.frame(at: index)
         sceneVideos[source] = video
         if let previous = sceneVideoCycles.updateValue(cycle, forKey: layer.id) {
@@ -2279,11 +2377,13 @@ private actor PlayerSession {
     }
 
     private static let dialogueFrameDigest = "4cc07581ee78126b0bbbafb7dfd9dbbcdb78d025ec687f0d910e22f79fea9b5b"
-    private static let selectionTransitionDigest = "fb5447fa373ecc9aef1718d2cb2ff5f4b44f77c5e302bf88ac526cadb38208bb"
+    private static let selectionTransitionDigest = ChoiceGroupMotion.source
 
     private func dialogueSurfaceOrigin(_ layer: ScriptMachine.StaticImageLayer) -> CGPoint? {
-        guard layer.resource.sourceSHA256 == "4cc07581ee78126b0bbbafb7dfd9dbbcdb78d025ec687f0d910e22f79fea9b5b",
-              let member = layer.selectedMember, let ticks = layer.motionElapsedTicks,
+        let secondWindow = secondTitle && layer.resource.sourceSHA256 == SecondLocalLaunch.windowFrame
+        guard layer.resource.sourceSHA256 == Self.dialogueFrameDigest || secondWindow,
+              let member = layer.selectedMember ?? (secondWindow ? 0 : nil),
+              let ticks = layer.motionElapsedTicks ?? (secondWindow ? 0 : nil),
               let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
               let entry = recipe.scopedTextureKeys(keys)?.first(where: {
                   $0.texture.texture_numbers?.first == 1 && $0.states.isEmpty
@@ -2303,13 +2403,14 @@ private actor PlayerSession {
             firstTitle && layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationFontPreview ||
             layer.resource.sourceSHA256 == ScriptMachine.configurationFontPreviewDigest ||
             fifthTitle != nil && layer.resource.sourceSHA256 == FifthTitleScene.fontPreview
-        let alphaOnly = fifthTitle != nil && layer.unappliedTransformReasons == ["config_message_alpha_pending"] &&
-            (configurationPreview || layer.resource.sourceSHA256 == Self.dialogueFrameDigest)
-        guard layer.resource.sourceSHA256 == Self.dialogueFrameDigest || selectionTransition || configurationPreview,
+        let secondWindow = secondTitle && layer.resource.sourceSHA256 == SecondLocalLaunch.windowFrame
+        let alphaOnly = (fifthTitle != nil || secondWindow) && layer.unappliedTransformReasons == ["config_message_alpha_pending"] &&
+            (configurationPreview || secondWindow || layer.resource.sourceSHA256 == Self.dialogueFrameDigest)
+        guard layer.resource.sourceSHA256 == Self.dialogueFrameDigest || secondWindow || selectionTransition || configurationPreview,
               !layer.unappliedTransform || alphaOnly,
               layer.alignmentXPercent == 0, layer.alignmentYPercent == 0,
               layer.scaleXPercent == 100, layer.scaleYPercent == 100 else { return nil }
-        let defaultTime: Int32? = configurationPreview ? 0 : nil
+        let defaultTime: Int32? = configurationPreview || secondWindow ? 0 : nil
         guard let member = layer.selectedMember ?? defaultTime,
               let ticks = layer.motionElapsedTicks ?? defaultTime,
               let keys = recipe.motionKeys(layer.resource, selectedMember: member, time: ticks),
@@ -2340,7 +2441,7 @@ private actor PlayerSession {
             // WindowFrame_Window's *MesSurface is a script-owned text
             // surface. Its embedded sample contains placeholder squares.
             // The canvas draws live text when the next message is committed.
-            if layer.resource.sourceSHA256 == Self.dialogueFrameDigest &&
+            if (secondWindow || layer.resource.sourceSHA256 == Self.dialogueFrameDigest) &&
                 texture.name.hasPrefix("*MesSurface") { continue }
             guard texture.hasZeroAnchorOffset else { return nil }
             let source = layer.boundTextureLocations[slot] ?? texture.location
@@ -2360,7 +2461,7 @@ private actor PlayerSession {
             let previewAlpha: UInt8?
             if opacityPreview && slot == (firstTitle ? 1 : 0) {
                 previewAlpha = machine.configurationMessageAlpha
-            } else if fifthTitle != nil, layer.resource.sourceSHA256 == Self.dialogueFrameDigest,
+            } else if (fifthTitle != nil && layer.resource.sourceSHA256 == Self.dialogueFrameDigest) || secondWindow,
                       texture.name == "*MesAlpha.png", let setting = machine.researchMessageAlphaSettings["MessageAlpha"] {
                 previewAlpha = UInt8(clamping: (Int(setting) * Int(alpha) + 127) / 255)
             } else { previewAlpha = nil }
@@ -2374,7 +2475,10 @@ private actor PlayerSession {
         -> (videos: [ScriptLocation: SceneVideo], frame: PlayerState) {
         try Task.checkCancellation()
         let visible = restored.staticImageLayers.filter { $0.opacity > 0 && $0.priority <= priority }
-        let videoLayers = visible.filter { $0.isTheoraResource || (fifthTitle != nil && FifthMotionVideo($0) != nil) }
+        let videoLayers = visible.filter {
+            $0.isTheoraResource || (fifthTitle != nil && FifthMotionVideo($0) != nil) ||
+                secondClips[$0.resource.sourceSHA256] != nil
+        }
         guard videoLayers.count <= 2 else { throw ResourceError.rejected("scene_video_layer_budget_exceeded") }
         var prepared: [ScriptLocation: SceneVideo] = [:]
         var frames: [UInt64: CGImage] = [:]
@@ -2389,7 +2493,8 @@ private actor PlayerSession {
             let source = binding?.movie ?? layer.resource
             guard layer.selectedMember == 0, !layer.unappliedTransform,
                   layer.boundRasterPreview == nil || binding != nil,
-                  let ticks = binding?.childTime ?? layer.standaloneVideoLayerTicks else {
+                  let ticks = binding?.childTime ?? layer.standaloneVideoLayerTicks ??
+                    (secondClips[source.sourceSHA256] == nil ? nil : layer.motionElapsedTicks) else {
                 throw ResourceError.rejected("saved_scene_video_layer_outside_profile")
             }
             if prepared[source] == nil {
@@ -2409,7 +2514,7 @@ private actor PlayerSession {
                 }
             }
             guard var video = prepared[source] else { throw ResourceError.rejected("saved_scene_video_missing") }
-            let index = Int64(ticks) * (video.original?.frameRate ?? 30) / 1000
+            let index = secondClips[source.sourceSHA256]?.sample(at:ticks).index ?? Int64(ticks) * (video.original?.frameRate ?? 30) / 1000
             frames[layer.id] = try await video.frame(at: index)
             prepared[source] = video
             FileHandle.standardError.write(Data("player_saved_scene_video_prepared=\(source.sourceSHA256) ticks=\(ticks) frame=\(index) advancing=\(layer.motionIsAdvancing)\n".utf8))
@@ -2869,6 +2974,7 @@ private actor PlayerSession {
         let systemTaskMenuButtons = machine.systemTaskMenuButtons
         let confirmationButtons = machine.loadConfirmationButtons
         var reducedResolution = firstTitle && machine.takeFirstRenderQuality()
+        if secondTitle { reducedResolution = machine.secondRenderQuality() }
         #if TITLE05_DESKTOP
         if fifthTitle != nil { reducedResolution = machine.takeFifthRenderQuality() }
         #endif
@@ -2898,13 +3004,13 @@ private actor PlayerSession {
             points[handle] = CGPoint(x: CGFloat(x), y: CGFloat(y))
         }
         #if TITLE05_DESKTOP
-        let messages = firstTitle ? machine.firstDisplayMessages :
+        let messages = firstTitle ? machine.firstDisplayMessages : secondTitle ? machine.secondDisplayMessages :
             (fifthTitle == nil ? machine.messageTextLayers : machine.fifthDisplayMessages)
-        let selectedFont = firstTitle ? machine.firstDialogueFont : (fifthTitle == nil ? nil : machine.fifthDialogueFont)
+        let selectedFont = firstTitle ? machine.firstDialogueFont : secondTitle ? machine.secondDialogueFont : (fifthTitle == nil ? nil : machine.fifthDialogueFont)
         #else
-        let messages = (firstTitle ? machine.firstDisplayMessages : machine.messageTextLayers)
+        let messages = (firstTitle ? machine.firstDisplayMessages : secondTitle ? machine.secondDisplayMessages : machine.messageTextLayers)
             .filter { !firstAlbum || machine.isVisibleInActiveOutputMask($0.id) }
-        let selectedFont: String? = firstTitle ? machine.firstDialogueFont : nil
+        let selectedFont: String? = firstTitle ? machine.firstDialogueFont : secondTitle ? machine.secondDialogueFont : nil
         #endif
         let openingWhite = layers.contains { $0.resource.sourceSHA256 == Self.openingWhiteDigest }
         let openingBamboo = layers.first { $0.resource.sourceSHA256 == Self.openingBambooDigest }
@@ -2917,7 +3023,8 @@ private actor PlayerSession {
             openingPresentationPending = false
         }
         let windowAnimation = windowControlState
-        let selectionMotion = fifthTitle == nil ? nil : layers.lazy.compactMap(FifthChoiceMotion.init).first
+        let useChoiceGroup = secondTitle || fifthTitle != nil
+        let selectionMotion = useChoiceGroup ? layers.compactMap { ChoiceGroupMotion($0, second: secondTitle) }.first : nil
         var unavailableLayers: [String] = []
         let camera: V11CameraSaveState.RenderSample?
         do { camera = fifthTitle != nil && !isSystemLoadFrame ? try machine.sampleFifthTitleCameraForDrawing() : nil }
@@ -2959,9 +3066,26 @@ private actor PlayerSession {
                     }
                 }
             }
+            if useChoiceGroup, ChoiceGroupMotion(layer, second: secondTitle) != nil,
+               let ref = recipe.embeddedTexture(layer.resource,slot:0),
+               ref.location.rangeSHA256 == "61ae34b4f81013fb72105d737736d5326b5a29848df4e2690be17f8e4d7b00c5" {
+                // This member controls the transform of the live option buttons.
+                // Its embedded editor sample is not an independent game layer.
+                return nil
+            }
+            if fifthTitle != nil || secondTitle {
+                // A prepared movie has its own video view. Only exclude the matching
+                // movie object from raster decoding, never other Theora image layers.
+                if movie != nil, layer.isTheoraResource,
+                   let request = machine.moviePlaybackRequest, layer.resource == request.resource {
+                    let owners = machine.theoraObjectSnapshots.filter {
+                        $0.enabled && $0.sourceFile == request.resource.sourceFile && $0.placement == request.placement
+                    }
+                    if owners.count == 1, owners[0].id == layer.id { return nil }
+                }
+            }
             if fifthTitle != nil {
-                if FifthLayerRenderer.shouldOmit(layer, recipe: recipe, moviePrepared: movie != nil,
-                                                 machine: machine, messages: messages,
+                if FifthLayerRenderer.shouldOmit(layer, recipe: recipe, messages: messages,
                                                  textEffect: textEffectTime(layer) != nil) { return nil }
                 do {
                     if let effect = FifthEffect(layer) { return try fifthEffectLayer(effect, layer) }
@@ -3078,8 +3202,27 @@ private actor PlayerSession {
                 let channel = layer.drawChannel.map { " · ABMP 音频通道 \($0)" } ?? ""
                 return "图层 \(layer.id) · \(source.sourceFile) · offset \(source.byteOffset), length \(source.byteLength), SHA-256 \(source.sourceSHA256)\(member)\(channel) · \(reason)"
             }
+            if secondTitle {
+                let sha = layer.resource.sourceSHA256
+                if sha == SecondLocalLaunch.dialogText, messages.contains(where: { $0.id == layer.id }) {
+                    // The message surface replaces slot 0, including its example graphic.
+                    return nil
+                }
+                if secondEffectApplies(layer) || sha == FifthInterlude.secondSHA || sha == SecondLocalLaunch.caution ||
+                   sha == SecondLocalLaunch.titleButton || sha == SecondLocalLaunch.titleFrame ||
+                   sha == SecondLocalLaunch.dialogFrame || sha == SecondLocalLaunch.portrait {
+                    do { return try secondInterfaceLayer(layer) }
+                    catch {
+                        let detail = layerIssue(layer.resource, String(describing: error))
+                        unavailableLayers.append(detail)
+                        unavailableLayerFailures[layer.id] = detail
+                        unimplementedAnimationCount += 1
+                        return nil
+                    }
+                }
+            }
             if let windowAnimation, recipe.windowTextureIsOffCanvas(layer, offsetY: windowAnimation.y, canvasHeight: Int(PlayerViewport.height)) {
-                if fifthTitle == nil {
+                if fifthTitle == nil && !(secondTitle && layer.resource.sourceSHA256 == SecondLocalLaunch.windowMotion) {
                     unavailableLayers.append(layerIssue(layer.resource, "窗口纹理位于画布外，跨图层合成仅应用于已核对的控件"))
                 }
                 return nil
@@ -3127,6 +3270,18 @@ private actor PlayerSession {
             if layer.resource.sourceSHA256 == Self.portraitTransitionDigest {
                 do {
                     return try portraitTransitionLayer(layer)
+                } catch {
+                    let detail = layerIssue(layer.resource, String(describing: error))
+                    unavailableLayers.append(detail)
+                    unavailableLayerFailures[layer.id] = detail
+                    unimplementedAnimationCount += 1
+                    return nil
+                }
+            }
+            if secondTitle, layer.resource.sourceSHA256 != SecondLocalLaunch.windowFrame,
+               isTitleSceneMotion(layer) || ScriptImageRecipe.hasSecondSceneLayer(layer) {
+                do {
+                    return try isTitleSceneMotion(layer) ? titleSceneFrame(layer) : secondStoryLayer(layer)
                 } catch {
                     let detail = layerIssue(layer.resource, String(describing: error))
                     unavailableLayers.append(detail)
@@ -3435,7 +3590,7 @@ private actor PlayerSession {
                     } catch {
                         unavailableLayers.append(layerIssue(layer.resource, "悬停图层 · \(error)"))
                     }
-                } else if fifthTitle != nil, dialogButtonTexture != nil, layer.researchButtonLocked != true,
+                } else if fifthTitle != nil || secondTitle, dialogButtonTexture != nil, layer.researchButtonLocked != true,
                           let hover = layer.boundTextureLocations[1] {
                     do { hoverImage = try staticRaster(hover, selectedMember: nil).image }
                     catch { unavailableLayers.append(layerIssue(hover, "悬停图层 · \(error)")) }
@@ -3463,7 +3618,10 @@ private actor PlayerSession {
                 var alignmentY = layer.alignmentYPercent
                 let fifthSelection = fifthTitle != nil && isChoiceRaster &&
                     layer.resource.sourceSHA256 == "7cbf1ca856c1e8718daed56cebd044adf3e3b132b440130a638462565510d401"
-                if fifthSelection || usesBoundRaster && dialogButtonTexture != nil ||
+                let secondSelection = secondTitle && isChoiceRaster &&
+                    layer.resource.sourceSHA256 == "65158f5c7c6854bdf90fba7d96f562b7231511c0837464bebf7b24412b3549e9"
+                if fifthSelection || secondSelection || usesBoundRaster && dialogButtonTexture != nil ||
+                    (secondTitle && SecondLocalLaunch.dialogButtons.contains(layer.resource.sourceSHA256)) ||
                     isSystemLoadFrame && raster.originOffset == .zero &&
                         (layer.resource.sourceSHA256 == Self.saveSlotFrameDigest ||
                          (firstTitle && layer.resource.sourceSHA256 == Self.firstSlotFrameDigest) ||
@@ -3527,7 +3685,7 @@ private actor PlayerSession {
                         opacity = UInt8(clamping: Int64(opacity) * Int64(min(max(ticks, 0), duration)) / Int64(duration))
                     }
                 }
-                if fifthTitle != nil, dialogButtonTexture != nil, layer.researchButtonLocked == true,
+                if fifthTitle != nil || secondTitle, dialogButtonTexture != nil, layer.researchButtonLocked == true,
                    let action = layer.selectedMember,
                    let key = recipe.motionKeys(layer.resource, selectedMember: action, time: 0)?
                         .first(where: { $0.type == 4 }),
@@ -3553,7 +3711,8 @@ private actor PlayerSession {
                                     layer.boundTextureLocations[0]?.sourceFile.hasSuffix("/スキップ_off.png") == true,
                                    isDialogueCursor: isDialogueCursor,
                                    titleHoverMark: titleIdleTexture != nil ? titleHoverMark(layer.resource) : nil,
-                                   fifthSelection: fifthSelection, choiceTransition:fifthSelection ? selectionMotion : nil)
+                                   fifthSelection: fifthSelection, secondSelection: secondSelection,
+                                   choiceTransition: (fifthSelection || secondSelection) ? selectionMotion : nil)
                 if renderedLayer.isFastForwardButton, !isSystemLoadFrame, machine.hidesUnreadDialogueSkipButton {
                     return nil
                 }
@@ -3605,7 +3764,7 @@ private actor PlayerSession {
             }
         }
         let barControls = machine.soundmodeBarControls
-        for bar in barControls where bar.knob != nil || fifthTitle != nil ||
+        for bar in barControls where bar.knob != nil || secondTitle || fifthTitle != nil ||
                 (firstTitle && current == ScriptMachine.firstMusicPage) {
             do {
                 if bar.knob == nil {
@@ -3620,7 +3779,8 @@ private actor PlayerSession {
         if !isSystemLoadFrame, isTitleExitWait, let remaining = machine.clickWaitRemaining,
            let black = Self.blackPixel,
            !titleExitLayers.isEmpty {
-            let opacity = UInt8(clamping: (1100 - Int(remaining)) * 255 / 1000)
+            let opacity = secondTitle ? UInt8(clamping: (2500 - Int(remaining)) * 255 / 2000)
+                : UInt8(clamping: (1100 - Int(remaining)) * 255 / 1000)
             rendered.append(contentsOf: titleExitLayers)
             rendered.append(PlayerLayer(id: UInt64.max - 1, image: black, hoverImage: nil,
                 x: 0, y: 0, priority: Int32.max, opacity: opacity,
@@ -3758,11 +3918,11 @@ private actor PlayerSession {
         }
         var buttonSounds: [UInt64: [Int32: PlayerButtonAudio]] = [:]
         let hoverableLayers = rendered.filter { $0.hoverImage != nil }.map(\.id)
-        var stopCallbackButtons = (firstTitle || fifthTitle != nil) && machine.isWaitingForLoadConfirmation
+        var stopCallbackButtons = (firstTitle || secondTitle || fifthTitle != nil) && machine.isWaitingForLoadConfirmation
             ? [:] : machine.stopCallbackButtons
         let firstCollections = firstTitle && (firstAlbum || current == ScriptMachine.firstReplayPage ||
                                                 current == ScriptMachine.firstMusicPage)
-        if firstCollections || fifthTitle != nil, !machine.isWaitingForLoadConfirmation, !isSystemLoadFrame,
+        if firstCollections || secondTitle || fifthTitle != nil, !machine.isWaitingForLoadConfirmation, !isSystemLoadFrame,
            let script = machine.playbackStatus.currentLocation?.sourceFile.lowercased(),
            ["/script/memorymode/", "/script/replaymode/", "/script/albummode/", "/script/soundmode/"].contains(where: script.contains) {
             // Index-only callback tables carry their array and row in the
@@ -3776,18 +3936,18 @@ private actor PlayerSession {
             .union(systemTaskMenuButtons).union(machine.loadConfirmationButtons.keys).union(hoverableLayers) {
             let sounds = [Int32(0), 1].reduce(into: [Int32: PlayerButtonAudio]()) { sounds, slot in
                 guard let source = machine.buttonSound(handle, slot: slot) else { return }
-                let bus = fifthTitle != nil ? try? machine.researchButtonSound(handle, slot: slot) : nil
+                let bus = fifthTitle != nil || secondTitle ? try? machine.researchButtonSound(handle, slot: slot) : nil
                 sounds[slot] = PlayerButtonAudio(source: source, gain: Float(bus?.categoryGain ?? 256) / 256)
             }
             if !sounds.isEmpty { buttonSounds[handle] = sounds }
         }
         let channelMix: [UInt64: Int32]
-        do { channelMix = fifthTitle != nil ? try machine.soundCategoryGains() : [:] }
+        do { channelMix = fifthTitle != nil || secondTitle ? try machine.soundCategoryGains() : [:] }
         catch {
             channelMix = Dictionary(uniqueKeysWithValues: machine.activeSoundChannels.map { ($0, 0) })
             unavailableLayers.append("声道音量无法确认 · \(error)")
         }
-        let channelFilter: FifthAudioFilter = fifthTitle != nil
+        let channelFilter: FifthAudioFilter = fifthTitle != nil || secondTitle
             ? .current(in: machine, channel: machine.soundPlaybackChannel) : .dry
         let choiceText = Dictionary(uniqueKeysWithValues: visibleChoiceButtons.values.compactMap { index in
             machine.storyChoiceText(index).map { (index, $0) }
@@ -3801,13 +3961,12 @@ private actor PlayerSession {
            !machine.theoraObjectSnapshots.contains(where: { $0.id == sound.handle && $0.playing }) {
             firstSceneAudio = nil
         }
-        // The first music script asks for ?sk several times between issuing
-        // a fade and returning to its controls. The sound-position handshake
-        // is consumed before the host applies mixer changes, so it must not
-        // drain the one-shot volume request for the next playable frame.
-        let musicHandshake = firstTitle && current == ScriptMachine.firstMusicPage &&
+        // The music rooms ask for the cursor after issuing a fade.
+        // The host applies mixer changes only on a published frame.
+        let queryingCursor = (secondTitle || (firstTitle && current == ScriptMachine.firstMusicPage)) &&
             (machine.phase == .waitingForSoundPosition || machine.phase == .waitingForSoundSeek)
         return PlayerState(first: firstTitle, firstChinese: firstTranslation != nil,
+                           second: secondTitle, secondChinese: secondTitle && chinese != nil,
                            firstMenuKeys: firstTitle ? machine.firstMenuKeys : nil,
                            firstAlbumViewer: firstTitle && machine.isFirstAlbumViewer,
                            canHideFirstWindow: firstTitle && !isSystemLoadFrame && machine.firstCanHideWindow,
@@ -3818,6 +3977,10 @@ private actor PlayerSession {
                            channelMix: channelMix, channelFilter: channelFilter, choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
                            choiceTextStyles: visibleChoiceButtons.keys.reduce(into: [:]) { $0[$1] = machine.storyChoiceTextStyle($1) },
                            waitingForChoice: machine.isWaitingForStoryChoice,
+                           secondCanAdvance: secondTitle && !isSystemLoadFrame && machine.isResearchMessageAutoWait &&
+                                !machine.isDialogueWindowHidden && !machine.isWaitingForLoadConfirmation,
+                           secondOnlyRead: secondTitle && (try? machine.value(named:"#SkipMode").integer) == 1,
+                           secondAutoAvailable: secondTitle && machine.researchWindowAutoButton != nil,
                            windowViewButton: machine.windowViewButton,
                            windowLoadButton: machine.windowLoadButton,
                            windowSaveButton: machine.windowSaveButton,
@@ -3879,11 +4042,11 @@ private actor PlayerSession {
                            soundPreservesPosition: machine.soundPlaybackPreservesPosition,
                            soundRepeatCount: machine.soundPlaybackRepeatCount, soundInitialVolume: machine.soundPlaybackInitialVolume, activeSoundChannels: machine.activeSoundChannels,
                            immediateSoundVolumes: machine.immediateSoundVolumes,
-                           soundVolumeChanges: musicHandshake ? [:] : machine.takeSoundVolumeChanges(),
+                           soundVolumeChanges: queryingCursor ? [:] : machine.takeSoundVolumeChanges(),
                            immediateSoundPans: machine.immediateSoundPans,
-                           soundPanChanges: machine.takeSoundPanChanges(),
-                           soundSeeks: machine.takeActiveSoundSeeks(),
-                           soundSeekSeconds: machine.takeActiveSoundSeekSeconds(),
+                           soundPanChanges: queryingCursor ? [:] : machine.takeSoundPanChanges(),
+                           soundSeeks: queryingCursor ? [:] : machine.takeActiveSoundSeeks(),
+                           soundSeekSeconds: queryingCursor ? [:] : machine.takeActiveSoundSeekSeconds(),
                            audioCacheHits: audioCacheHits, audioConversions: audioConversions)
     }
 
@@ -3930,8 +4093,8 @@ private actor PlayerSession {
         let track = try raster(bar.track, member: name)
         let thumb = try raster(knob, member: "メーターつまみ_off.png")
         var origin = bar.origin
-        if firstTitle || fifthTitle != nil {
-            // Both layouts store the start of the visible rail.
+        if firstTitle || fifthTitle != nil || secondTitle {
+            // Placement stores the start of the visible rail.
             // Its texture also contains transparent margins and a shadow.
             guard track.width == Int(bar.trackSize.x), track.height == Int(bar.trackSize.y),
                   thumb.width == 32, thumb.height == 32,
@@ -3941,7 +4104,7 @@ private actor PlayerSession {
                   let shift = recipe.axisAlignedState([key]), shift.scaleX == 1, shift.scaleY == 1,
                   let dx = Int32(exactly:shift.x), let dy = Int32(exactly:shift.y),
                   dx == (firstTitle ? (bar.trackSize.x == 480 ? -8 : -6) : (bar.trackSize.x == 480 ? -10 : -8)),
-                  dy == (firstTitle && bar.trackSize.x == 256 ? -10 : -11) else {
+                  dy == ((firstTitle || secondTitle) && bar.trackSize.x == 256 ? -10 : -11) else {
                 throw ResourceError.rejected("control_track_geometry")
             }
             origin = SIMD2(Int32(clamping:Int64(origin.x)+Int64(dx)), Int32(clamping:Int64(origin.y)+Int64(dy)))
@@ -4094,7 +4257,9 @@ private actor PlayerSession {
             if firstTitle, layer.motionIsAdvancing, (layer.motionElapsedTicks ?? .max) < 1000,
                FirstTitleSurface.portraits.contains(layer.resource.sourceSHA256) { return true }
             if layer.motionIsAdvancing, isTitleSceneMotion(layer) { return true }
-            if fifthTitle != nil, layer.motionIsAdvancing, FifthChoiceMotion(layer) != nil,
+            if secondTitle, layer.motionIsAdvancing, secondEffectApplies(layer) || ScriptImageRecipe.isSecondTimedLayer(layer) ||
+                layer.resource.sourceSHA256 == FifthInterlude.secondSHA { return true }
+            if fifthTitle != nil || secondTitle, layer.motionIsAdvancing, ChoiceGroupMotion(layer, second: secondTitle) != nil,
                (layer.motionElapsedTicks ?? .max) < 200 { return true }
             if fifthTitle != nil, layer.motionIsAdvancing, let effect = FifthEffect(layer),
                effect != .bars { return true }
@@ -4151,6 +4316,9 @@ private actor PlayerSession {
 
     private var isTitleEntranceWait: Bool {
         guard let location = machine.playbackStatus.currentLocation else { return false }
+        if secondTitle {
+            return location.sourceSHA256 == SecondTitleProfile.titleSHA256 && location.lineNumber == 24
+        }
         if fifthTitle != nil, location.sourceSHA256 == FifthTitleScene.script {
             return [27, 32].contains(location.lineNumber)
         }
@@ -4161,6 +4329,9 @@ private actor PlayerSession {
 
     private var isTitleExitWait: Bool {
         guard let location = machine.playbackStatus.currentLocation else { return false }
+        if secondTitle {
+            return location.sourceSHA256 == SecondTitleProfile.titleSHA256 && location.lineNumber == 64
+        }
         if fifthTitle != nil, location.sourceSHA256 == FifthTitleScene.script {
             return [91].contains(location.lineNumber)
         }
@@ -4174,7 +4345,7 @@ private actor PlayerSession {
         // The start handler clears the title objects before its 1000 ms fade.
         // Keep the outgoing surfaces available until that fade has finished.
         titleExitLayers = snapshot().layers
-        openingPresentationPending = true
+        openingPresentationPending = !secondTitle
     }
 
     private func acknowledgeVisibleDialogue() {
@@ -4194,7 +4365,177 @@ private actor PlayerSession {
     }
     private var completedMakerLogoDuration: Int32?
 
+    private static let secondScreenEffect = "2f1b5f23d5addc9e3443d6d6cff8aa7f46b7755d4ea06ba6355f4ba1cc90d6f5"
+    private func secondEffectApplies(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
+        let ref = layer.resource
+        return secondTitle && ref.byteOffset == 0 && ref.sourceSHA256 == ref.rangeSHA256 &&
+            ((ref.sourceSHA256 == Self.secondScreenEffect && ref.byteLength == 67_338) ||
+             (ref.sourceSHA256 == Self.whiteFlashDigest && ref.byteLength == 766))
+    }
+
+    private func secondEffect(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        let source = layer.resource
+        guard secondEffectApplies(layer), let member = layer.selectedMember, let time = layer.motionElapsedTicks,
+              let keys = recipe.motionKeys(source,selectedMember:member,time:time),
+              layer.filterOverrides.isEmpty, !layer.unappliedTransform else {
+            throw ResourceError.rejected("second_effect_binding")
+        }
+        let sx = CGFloat(layer.scaleXPercent) / 100
+        let sy = CGFloat(layer.scaleYPercent) / 100
+        let left = CGFloat(layer.x) - CGFloat(layer.alignmentXPercent) * 12.8 * sx
+        let top = CGFloat(layer.y) - CGFloat(layer.alignmentYPercent) * 7.2 * sy
+        let host = CGAffineTransform(translationX:left,y:top).scaledBy(x:sx,y:sy)
+        var commands = [(Int32,FifthDraw)]()
+        var stack = [ScriptImageRecipe.MotionKey]()
+        for key in keys {
+            let z = key.transform_fields?["0xa8"] ?? 0
+            switch key.type {
+            case 0: continue
+            case 15: stack.removeAll(keepingCapacity:true)
+            case 16: stack.append(key)
+            case 17: _ = stack.popLast()
+            case 4:
+                if recipe.isEmptyFlashTexture(key,layer:layer) { continue }
+                guard key.texture_numbers?.first == 0,
+                      let texture = layer.boundTextureLocations[0] ?? layer.boundRasterPreview ??
+                          recipe.embeddedTexture(source,slot:0)?.location,
+                      let alpha = recipe.composedOpacity(texture:key,states:stack),
+                      let modes = recipe.composedRasterModes(texture:key,states:stack),
+                      [1,3,4,5].contains(modes.blend) else {
+                    throw ResourceError.rejected("second_effect_texture")
+                }
+                let image = try staticRaster(texture,selectedMember:nil).image
+                let size = CGSize(width:image.width,height:image.height)
+                guard let raw = recipe.fullTextureRectangle(key,size:size,host:.identity),
+                      let box = recipe.applyingAxisAlignedState(stack,to:raw,target:CGSize(width:1280,height:720)) else {
+                    throw ResourceError.rejected("second_effect_geometry")
+                }
+                commands.append((z,.init(image:image,rect:box.applying(host),alpha:alpha,
+                    blend:modes.blend,sampling:Int32(modes.sampling))))
+            case 1:
+                guard let alpha = recipe.composedOpacity(texture:key,states:stack),
+                      key.transform_fields?["0x90"] == 0x10000107,
+                      key.transform_fields?["0x94"] == 0x10000108 else {
+                    throw ResourceError.rejected("second_effect_solid")
+                }
+                let rect = CGRect(x:0,y:0,width:1280,height:720).applying(host)
+                if source.sourceSHA256 == Self.whiteFlashDigest, let pixel = Self.whitePixel,
+                   recipe.whiteFlashPreview(key,container:source) != nil {
+                    commands.append((z,.init(image:pixel,rect:rect,alpha:alpha,blend:3)))
+                } else if source.sourceSHA256 == Self.secondScreenEffect && member == 10 {
+                    // The second-title flash has black and white end colors.
+                    let pixel = try SecondLocalLaunch.image((0..<256).map { row in
+                        [SIMD4<UInt8>(UInt8(row),UInt8(row),UInt8(row),255)]
+                    })
+                    commands.append((z,.init(image:pixel,rect:rect,alpha:alpha,blend:4)))
+                } else { throw ResourceError.rejected("second_effect_style") }
+            default: throw ResourceError.rejected("second_effect_key")
+            }
+        }
+        let draws = commands.sorted { $0.0 < $1.0 }.map { $0.1 }
+        guard let first = draws.first else { return nil }
+        return PlayerLayer(id:layer.id,image:first.image,hoverImage:nil,x:layer.x,y:layer.y,
+            priority:layer.priority,opacity:layer.opacity,scaleXPercent:100,scaleYPercent:100,
+            fifthDraws:draws,alignmentXPercent:0,alignmentYPercent:0,
+            usesVolumeButtonOffsets:false,isWindowControl:false,isSecondMotion:true)
+    }
+
+    private let secondInterlude = FifthInterlude()
+    private var observedInterlude = Set<Int32>()
+
+    private func secondInterfaceLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        let ref = layer.resource
+        if secondEffectApplies(layer) { return try secondEffect(layer) }
+        if ref.sourceSHA256 == FifthInterlude.secondSHA {
+            let draws = try secondInterlude.secondDraws(layer,recipe:recipe,
+                texture:{ try fifthTexture(ref,$0) },raster:{ try staticRaster($0,selectedMember:nil).image })
+            guard let first = draws.first else { return nil }
+            if SecondLocalLaunch.checking, let time = layer.motionElapsedTicks,
+               observedInterlude.insert(time / 500).inserted {
+                let count = draws.filter { $0.blend == 5 }.count
+                FileHandle.standardError.write(Data("second_interlude time=\(time) draws=\(draws.count) film=\(count)\n".utf8))
+            }
+            return PlayerLayer(id:layer.id, image:first.image, hoverImage:nil, x:layer.x, y:layer.y,
+                priority:layer.priority,opacity:layer.opacity,scaleXPercent:100,scaleYPercent:100,fifthDraws:draws,
+                alignmentXPercent:0,alignmentYPercent:0,usesVolumeButtonOffsets:false,isWindowControl:false)
+        }
+        if ref.sourceSHA256 == SecondLocalLaunch.caution {
+            guard layer.selectedMember == 0, let time = layer.motionElapsedTicks, layer.x == 0, layer.y == 0,
+                  let sprite = recipe.embeddedTexture(ref, slot:0), sprite.size == CGSize(width:1280,height:720) else {
+                throw ResourceError.rejected("second_caution_binding")
+            }
+            guard time < 4000 else { return nil }
+            let image = try staticRaster(sprite.location, selectedMember:nil).image
+            return PlayerLayer(id:layer.id, image:image, hoverImage:nil, x:0,y:0, priority:layer.priority,
+                opacity:layer.opacity,scaleXPercent:100,scaleYPercent:100,alignmentXPercent:0,alignmentYPercent:0,
+                usesVolumeButtonOffsets:false,isWindowControl:false)
+        }
+        let title = ref.sourceSHA256 == SecondLocalLaunch.titleButton
+        let portrait = ref.sourceSHA256 == SecondLocalLaunch.portrait
+        if portrait && recipe.isUnusedSecondPortrait(layer) { return nil }
+        let disabled = title && layer.researchButtonLocked == true
+        let member = disabled ? Int32(6) : (layer.selectedMember ?? 0)
+        let time = layer.motionElapsedTicks ?? 0
+        let sample = portrait ? time : min(time,ref.sourceSHA256 == SecondLocalLaunch.dialogFrame ? 250 : 500)
+        guard let keys = recipe.motionKeys(ref, selectedMember: member, time: sample),
+              let scoped = recipe.scopedTextureKeys(keys.filter { $0.type != 6 }) else {
+            throw ResourceError.rejected("second_interface_timeline")
+        }
+        guard !scoped.isEmpty else { return nil }
+        guard scoped.count == 1, let draw = scoped.first,
+              draw.texture.texture_numbers?.first == 0, draw.texture.source_areas?.first == [0,0,0,0],
+              let transform = recipe.axisAlignedState(draw.states + [draw.texture]),
+              let alpha = recipe.composedOpacity(texture: draw.texture, states: draw.states),
+              let modes = recipe.composedRasterModes(texture: draw.texture, states: draw.states),
+              modes.blend == 1, let anchor = draw.texture.literalAnchorRatio,
+              !layer.unappliedTransform || (layer.fractionalScalePercent != nil &&
+                  layer.unappliedTransformReasons == ["placement_scale_transition"]) else {
+            throw ResourceError.rejected("second_interface_transform")
+        }
+        let bound = layer.boundTextureLocations[0] ?? layer.boundRasterPreview
+        guard let origin = bound ?? recipe.embeddedTexture(ref,slot:0)?.location, !title || bound != nil else {
+            throw ResourceError.rejected("second_interface_texture")
+        }
+        let image = try staticRaster(origin,selectedMember:nil).image
+        let sx = Double(layer.fractionalScalePercent?.x ?? Float(layer.scaleXPercent))
+        let sy = Double(layer.fractionalScalePercent?.y ?? Float(layer.scaleYPercent))
+        var hover: CGImage?
+        var mark: CGImage?
+        if title && !disabled {
+            guard let lit = layer.boundTextureLocations[1], let flower = recipe.embeddedTexture(ref,slot:2) else {
+                throw ResourceError.rejected("second_title_hover")
+            }
+            hover = try staticRaster(lit, selectedMember:nil).image
+            mark = try staticRaster(flower.location, selectedMember:nil).image
+        }
+        return PlayerLayer(id: layer.id, image: image, hoverImage: hover, x: layer.x, y: layer.y,
+            priority: layer.priority, opacity: UInt8(clamping: Int(layer.opacity) * Int(alpha) / 255),
+            scaleXPercent: layer.scaleXPercent, scaleYPercent: layer.scaleYPercent,
+            motionOffset: CGPoint(x:transform.x*sx/100,y:transform.y*sy/100),
+            sampledScale: SIMD2(Float(transform.scaleX*sx),Float(transform.scaleY*sy)),
+            alignmentXPercent: Int32((anchor.x * 100).rounded()), alignmentYPercent: Int32((anchor.y * 100).rounded()),
+            textureFilter:Int32(modes.sampling), usesVolumeButtonOffsets:false, isWindowControl:false,
+            isSecondMotion:portrait, secondTitleButton:title, titleHoverMark:mark)
+    }
+
+    private var secondSceneSources: [ScriptLocation:Data] = [:]
+    private func secondStoryLayer(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        let bytes: Data
+        if let cached = secondSceneSources[layer.resource] { bytes = cached }
+        else {
+            bytes = try rasterPayload(layer.resource)
+            if secondSceneSources.count < 4 { secondSceneSources[layer.resource] = bytes }
+        }
+        guard let sample = try recipe.secondPresentation(layer, data: bytes, table: machine.particleRandomTable())
+            else { return nil }
+        return PlayerLayer(id: layer.id, image: try SecondLocalLaunch.image(sample.pixels), hoverImage: nil,
+            x: sample.x, y: sample.y, priority: layer.priority, opacity: 255, scaleXPercent: 100, scaleYPercent: 100,
+            alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false, isWindowControl: false,
+            isScreenParticleOverlay: sample.screen, isSecondMotion: true)
+    }
+
     private func isTitleSceneMotion(_ layer: ScriptMachine.StaticImageLayer) -> Bool {
+        if secondTitle { return ScriptImageRecipe.isSecondTitleBackdrop(layer.resource) }
         if fifthTitle != nil { return layer.resource.sourceSHA256 == FifthTitleScene.background }
         return layer.resource.sourceSHA256 == "e3ef4e84d81ebcb0b3d2c3e9773146d034111937c9f3a66d4a8fbe1533eaf4bc" &&
             layer.selectedMember == 0 && layer.x == 0 && layer.y == 0 &&
@@ -4217,7 +4558,7 @@ private actor PlayerSession {
             titleSceneSample = (layer.id, tick, frame)
             return frame
         }
-        let tick = elapsed / Self.titleFrameInterval
+        let tick = elapsed / (secondTitle ? 33 : Self.titleFrameInterval)
         if let sample = titleSceneSample, sample.id == layer.id, sample.tick == tick { return sample.frame }
         titleSceneSample = (layer.id, tick, nil)
         let trace = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_SCENE"] == "1"
@@ -4227,6 +4568,16 @@ private actor PlayerSession {
         } else {
             payload = try rasterPayload(layer.resource)
             titleScenePayload = (layer.resource, payload)
+        }
+        if secondTitle {
+            let canvas = try recipe.secondTitleBackdrop(layer, data: payload,
+                table: machine.particleRandomTable(), cache: titleTexturePixels, localization:chinese)
+            let frame = PlayerLayer(id: layer.id, image: try SecondLocalLaunch.image(canvas), hoverImage: nil,
+                x: 0, y: 0, priority: layer.priority, opacity: 255, scaleXPercent: 100, scaleYPercent: 100,
+                alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false, isWindowControl: false,
+                titleSceneTick: elapsed)
+            titleSceneSample = (layer.id, tick, frame)
+            return frame
         }
         let renderStart = trace ? ProcessInfo.processInfo.systemUptime : 0
         let image = try recipe.particleOverlay(layer, data: payload,
@@ -4661,7 +5012,7 @@ private actor PlayerSession {
         machine.cancelLiveDialogueSkip()
     }
 
-    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, openingOverlapOpacity: UInt8?, timerDue: Bool, automaticDialogue: Bool, timedImageLayers: [PlayerLayer], camera: V11CameraSaveState.RenderSample?)? {
+    func advanceIdleVisuals(ticks: Int32, cutinID: UInt64?, pointer: CGPoint?) async -> (sceneFrames: [UInt64: CGImage], sceneIssues: [String], dialogueFrames: [UInt64: [DialogueFrameTexture]], layers: [UInt64: ScriptMachine.StaticImageLayer], motions: [UInt64: (offset: CGPoint, sampling: Int32?)], dialogBlackAlphas: [UInt64: UInt8], fullTextAlphas: [UInt64: UInt8], centerTextMasks: [UInt64: CGImage], whiteFlashes: [UInt64: UInt8], windowAnimation: (y: CGFloat, alpha: UInt8)?, pendingOpacity: Set<UInt64>, expiredTextEffects: Set<UInt64>, cutin: PlayerCutin?, savedCaptureOpacity: UInt8?, openingOverlapOpacity: UInt8?, timerDue: Bool, automaticDialogue: Bool, timedImageLayers: [PlayerLayer], camera: V11CameraSaveState.RenderSample?)? {
         // The load screen is rendered by a separate machine with its own layer IDs.
         guard !Task.isCancelled, !accelerated, systemLoadTask == nil, machine.moviePlaybackRequest == nil,
               machine.phase == .waitingForEvent || (machine.phase == .waiting && machine.clickWaitRemaining == -1),
@@ -4671,6 +5022,9 @@ private actor PlayerSession {
                 machine.savedCaptureFade != nil || isAutomaticDialogueWait ||
                 (fifthTitle != nil && machine.isDialogueAutoActive && machine.dialogueVoiceWaitChannel != nil) ||
                 (openingPresentationPending && machine.linearSceneOverlap != nil) else { return nil }
+        if secondTitle, let pointer {
+            machine.updateSecondTitlePointer(x: Int32(pointer.x), y: Int32(pointer.y))
+        }
         machine.advanceTimerClock(ticks: ticks)
         machine.advanceVisualClock(ticks: ticks)
         let layers = (firstTitle ? machine.firstTitleDisplayLayers : machine.staticImageLayers)
@@ -4708,7 +5062,23 @@ private actor PlayerSession {
         }
         for layer in layers where isTitleSceneMotion(layer) {
             if fifthTitle != nil { await sampleFifthMovie(layer) }
-            if let frame = try? titleSceneFrame(layer) { timedImageLayers.append(frame) }
+            do {
+                if let frame = try titleSceneFrame(layer) { timedImageLayers.append(frame) }
+            } catch {
+                sceneIssues.append("标题背景无法绘制 · \(error)")
+            }
+        }
+        if secondTitle {
+            for layer in layers where ScriptImageRecipe.isSecondTimedLayer(layer) || secondEffectApplies(layer) ||
+                layer.resource.sourceSHA256 == FifthInterlude.secondSHA {
+                do {
+                    let frame = try (layer.resource.sourceSHA256 == FifthInterlude.secondSHA || secondEffectApplies(layer))
+                        ? secondInterfaceLayer(layer) : secondStoryLayer(layer)
+                    if let frame { timedImageLayers.append(frame) }
+                } catch {
+                    sceneIssues.append("第二作动态图层无法绘制 · \(error)")
+                }
+            }
         }
         for layer in layers where layer.resource.sourceSHA256 == ScriptImageRecipe.noiseMovieDigest {
             do {
@@ -4757,7 +5127,7 @@ private actor PlayerSession {
         var dialogueFrames: [UInt64: [DialogueFrameTexture]] = [:]
         for layer in layers where layer.resource.sourceSHA256 == Self.dialogueFrameDigest ||
             layer.resource.rangeSHA256 == Self.selectionTransitionDigest {
-            if fifthTitle != nil, FifthChoiceMotion(layer) != nil { continue }
+            if fifthTitle != nil || secondTitle, ChoiceGroupMotion(layer, second: secondTitle) != nil { continue }
             do {
                 dialogueFrames[layer.id] = try dialogueFrameTextures(layer)
             } catch {
@@ -4789,6 +5159,70 @@ private actor PlayerSession {
         try machine.injectMacExceptionBackupFailureForTesting(reason: "controlled_mac_exception_backup_probe")
     }
 
+    func secondWaitsForSpeech() -> Bool {
+        secondTitle && (try? machine.value(named:"#AutoPlayVoiceWait").integer) == 1
+    }
+
+    func checkSecondReturnImages(_ layer: PlayerLayer) throws {
+        guard let chinese, let hover = layer.hoverImage else {
+            throw ResourceError.rejected("second_config_return_hover")
+        }
+        func pixels(_ image: CGImage) throws -> Data {
+            guard image.width == 128, image.height == 48, let data=image.dataProvider?.data else {
+                throw ResourceError.rejected("second_config_return_dimensions")
+            }
+            return data as Data
+        }
+        for (state,rendered) in [("off",layer.image),("on",hover)] {
+            let file="data7.pack/script/config/戻る_"+state+".png"
+            guard let expected=try chinese.picture(file:file,offset:0,hash:""),
+                  try pixels(rendered)==pixels(ResourceImage.decode(expected).image) else {
+                throw ResourceError.rejected("second_config_return_mismatch_"+state)
+            }
+            FileHandle.standardError.write(Data("second_return_texture state=\(state) image=\(expected.sha256Hex)\n".utf8))
+        }
+    }
+
+    func secondMusicLoopFlag() throws -> Bool {
+        guard secondTitle, let key = machine.stopCallbackButtons.first(where: {
+            $0.value.array == "controlbutton" && $0.value.index == 3
+        })?.key, let row = machine.staticImageLayers.first(where: { $0.id == key }) else {
+            throw ResourceError.rejected("second_music_loop_button")
+        }
+        return row.researchButtonChecked == true
+    }
+
+    func verifySecondAlbumMotion() async throws -> String {
+        guard secondTitle, let (handle,source) = activeSceneVideos.first(where: {
+            $0.value.sourceFile.hasPrefix("data3.pack/image/ev/") && secondClips[$0.value.sourceSHA256] != nil
+        }), let first = sceneVideos[source]?.lastIndex,
+           let sample = await advanceIdleVisuals(ticks:125,cutinID:nil,pointer:nil),
+           sample.sceneIssues.isEmpty, let decoded = sample.sceneFrames[handle],
+           decoded.width == 1280, decoded.height == 720,
+           let second = sceneVideos[source]?.lastIndex, first != second else {
+            throw ResourceError.rejected("second_motion_sample")
+        }
+        return "clip=\(source.sourceSHA256) first=\(first) second=\(second)"
+    }
+
+    func historyForReader() -> [ScriptMachine.DialogueHistoryLine] {
+        secondTitle ? machine.secondReadingHistory : machine.recentDialogueHistory
+    }
+
+    func secondHistoryAudio(_ voice: String) throws -> (Data,Float) {
+        let path = voice.replacingOccurrences(of:"\\",with:"/").lowercased()
+        guard secondTitle, path.hasPrefix("voice/"), path.hasSuffix(".ogg"),
+              (try SafeDirectory.components(path)).count == 2,
+              let line = machine.secondReadingHistory.last(where: { $0.voice == voice }),
+              var repository = machine.repositoryForPreparation else {
+            throw ResourceError.rejected("second_history_voice_binding")
+        }
+        let (entry,data) = try repository.readResource(path,byteLimit:16*1024*1024)
+        let source = entry.wholeFileLocation(byteLength:data.count)
+        guard source.rangeSHA256 == data.sha256Hex else { throw ResourceError.rejected("second_history_voice_identity") }
+        return (try convertedAudio(source), try machine.secondHistoryGain(speaker:line.speaker))
+    }
+
     func dialogueHistory() -> [ScriptMachine.DialogueHistoryLine] {
         machine.recentDialogueHistory
     }
@@ -4815,7 +5249,7 @@ private actor PlayerSession {
     func refreshMenuVolume() {
         guard let preview = menuPreview else { return }
         let preferences = UserDefaults.standard
-        let muted = preferences.bool(forKey: "player.isMuted")
+        let muted = SecondLocalLaunch.checking || preferences.bool(forKey: "player.isMuted")
         let master = preferences.object(forKey: "player.masterVolume") as? Double ?? 1
         preview.player.volume = muted ? 0 : min(1, Float(min(1, max(0, master))) * preview.gain)
     }
@@ -4882,8 +5316,8 @@ private actor PlayerSession {
         var deadline = clock.now
         while true {
             try Task.checkCancellation()
-            if firstTitle || fifthTitle != nil, var task = systemLoadTask,
-               let sound = try FifthMenuSound(task, entry: systemLoadTaskEntryLabel) {
+            if firstTitle || secondTitle || fifthTitle != nil, var task = systemLoadTask,
+               let sound = try FifthMenuSound(task, entry: systemLoadTaskEntryLabel, secondTitle: secondTitle) {
                 if sound.isVoice {
                     if firstTitle, let index = try? machine.value(named: "#VoicePlaySoundChannel").integer,
                        let story = machine.activeStreamPlaybackSnapshots.keys.first(where: {
@@ -5006,7 +5440,7 @@ private actor PlayerSession {
         var task = initial
         do {
             let observation: (@Sendable (ScriptMachine) -> SystemSaveAudioObservation)?
-            if firstTitle || fifthTitle != nil, let sampler = fifthSampler {
+            if firstTitle || secondTitle || fifthTitle != nil, let sampler = fifthSampler {
                 let directory = assets
                 observation = { snapshot in sampler.observe(snapshot, assets: directory) }
             } else {
@@ -5446,6 +5880,28 @@ private actor PlayerSession {
             }
             return localized
         }
+        if let chinese {
+            if let overlay = try chinese.picture(file:source.sourceFile,
+                offset:source.byteOffset,hash:source.rangeSHA256) { return overlay }
+            // This button's li resolves its own embedded 戻る textures before
+            // the identically named sibling files. 1.03 supplies the siblings.
+            // Bind only a verified member of this container in the same folder.
+            if source.sourceSHA256 == SecondLocalLaunch.configButton, source.byteOffset > 0,
+               let slash = source.sourceFile.lastIndex(of:"/") {
+                let container = ScriptLocation(sourceFile:source.sourceFile,sourceSHA256:source.sourceSHA256,
+                    byteOffset:0,byteLength:data.count,rangeSHA256:source.sourceSHA256,lineNumber:1)
+                for slot: Int32 in [0,1] {
+                    guard let entry = recipe.embeddedTexture(container,slot:slot), entry.location==source,
+                          entry.name == (slot==0 ? "戻る_off.png" : "戻る_on.png") else { continue }
+                    let sibling = String(source.sourceFile[...slash]) + entry.name
+                    guard let overlay = try chinese.picture(file:sibling,offset:0,hash:source.rangeSHA256),
+                          payload.count >= 24, overlay.count >= 24, overlay[16..<24] == payload[16..<24] else {
+                        throw ResourceError.rejected("second_config_return_texture")
+                    }
+                    return overlay
+                }
+            }
+        }
         return payload
     }
 
@@ -5530,7 +5986,7 @@ private actor PlayerSession {
         "5d6b0bb46f7cb15e04705d2fc00b50d716119fcf72874f244efcf41c9bec2778",
         "5a5fefc836d3fe21cbedd8894500b6913bc4f9d2fb32d373229756a3dc241faf",
         titleButtonContainerDigest,
-        configurationVoiceCheckDigest, FifthTitleScene.voiceCheck, FifthTitleScene.trackButton,
+        configurationVoiceCheckDigest, FifthTitleScene.voiceCheck, FifthTitleScene.trackButton, SecondTitleProfile.trackSHA,
         "b5589cbe4ac3b1d21fa5e1ae94cdd3f8e94c3ed85080bdb7fec456ec81b492d6",
         "c2aefb35556c243767e41d161ae1e610bcef639d0b1f15f5d343e08029fbd61e",
         "030ca1235e047865d56449e19f1a2e84f9927494c328eee1a5e9ef6a6ea7549d",
@@ -5655,7 +6111,8 @@ private actor PlayerSession {
         // A fifth-title button remains enabled across script waits. Use
         // the steady Enable keys after the first cycle, including when
         // an audio preview advances the host clock by a full second.
-        let steady = fifthTitle != nil && layer.selectedMember == 0 && machine.isButtonLayer(layer.id)
+        let steady = (fifthTitle != nil || (secondTitle && layer.resource.sourceSHA256 == SecondTitleProfile.trackSHA))
+            && layer.selectedMember == 0 && machine.isButtonLayer(layer.id)
         let motionTime = timeOverride ?? (steady ? 0 : layer.motionElapsedTicks)
         // The fifth title's log enables this motion button only when older rows remain.
         // Keep its centered, scaled type-4 texture separate from the type-6 hit key.
@@ -5723,7 +6180,8 @@ private actor PlayerSession {
                     "030ca1235e047865d56449e19f1a2e84f9927494c328eee1a5e9ef6a6ea7549d", // button_l.b
                     "508b32bd4d6b346e428f85fbfe86c04a034dc7ec2670db8f687b2e8b984b085e"  // soundbutton.b
                 ].contains(layer.resource.sourceSHA256)
-                let textWidthLimit = layer.resource.sourceSHA256 == FifthTitleScene.trackButton ? 316 :
+                let textWidthLimit = layer.resource.sourceSHA256 == SecondTitleProfile.trackSHA ? 298 :
+                    layer.resource.sourceSHA256 == FifthTitleScene.trackButton ? 316 :
                     (isSoundModeTrackButton ? 220 : nil)
                 let textRaster = try buttonTextSurfacePNG(buttonText, textWidthLimit: textWidthLimit)
                 boundTextures[slot] = textRaster.data
@@ -5800,6 +6258,13 @@ private actor PlayerSession {
     ]
 
     private func dialogButtonBaseRasterSource(_ layer: ScriptMachine.StaticImageLayer) -> ScriptLocation? {
+        if secondTitle, SecondLocalLaunch.dialogButtons.contains(layer.resource.sourceSHA256) {
+            return recipe.embeddedTexture(layer.resource,slot:0)?.location
+        }
+        if secondTitle, layer.resource.sourceSHA256 == SecondLocalLaunch.configButton {
+            let checked = layer.researchButtonChecked == true && layer.researchButtonLocked != true
+            return layer.boundTextureLocations[checked ? 1 : 0]
+        }
         if fifthTitle != nil, FifthLayerRenderer.isDialogControl(layer.resource.sourceSHA256) {
             return FifthLayerRenderer.dialogTexture(layer, recipe: recipe)
         }
@@ -5829,7 +6294,8 @@ private actor PlayerSession {
         }
         let preview = try recipe.interfaceBackgroundPreview(payload, sourceFile: sourceFile)
         let bytes = try preview ?? recipe.staticRasterPayload(payload, sourceFile: sourceFile, selectedMember: selectedMember)
-        return Raster(image: try ResourceImage.decode(bytes).image, isInterfaceBackgroundPreview: preview != nil)
+        let visible = try chinese?.staticMember(file:sourceFile,container:payload,member:bytes) ?? bytes
+        return Raster(image: try ResourceImage.decode(visible).image, isInterfaceBackgroundPreview: preview != nil)
     }
 
     private var samplesAcceleratedVisualWait: Bool {
@@ -5857,7 +6323,10 @@ private actor PlayerSession {
 
     private func waitTicks(_ remaining: Int32, sampleAccelerated: Bool = false,
                            frameStart: Double? = nil) async throws -> Int32 {
-        let ticks = min(remaining, machine.ticksUntilTimer ?? remaining)
+        // A zero-period ViewScroll timer samples each delivered frame. Do
+        // not turn a five-second cinematic into 5,000 separately drawn frames.
+        let sampleOnFrame = secondTitle && !accelerated && machine.secondTitleViewTimerActive
+        let ticks = sampleOnFrame ? remaining : min(remaining, machine.ticksUntilTimer ?? remaining)
         if FifthRoute.selected?.stage == "strict" {
             guard machine.pendingResearchSkipTime == 0 && !machine.liveDialogueSkipIsActive else {
                 throw ResourceError.rejected("fifth_route_skip_active")
@@ -6233,6 +6702,24 @@ struct PlayerWindow: View {
     @State private var routeInteractions = 0
     @State private var launched = false
     @State private var startedFromLaunch = false
+    private enum DeferredSecondControl {
+        case history, forward(Bool), stopAuto
+    }
+    @State private var deferredSecondControl: DeferredSecondControl?
+    @State private var secondAdvancing = false
+    @State private var pendingForward: Bool?
+    @State private var stopRequested = false
+    @State private var secondMessageCount = 0
+    @State private var secondCaption = ""
+    @State private var secondInfo: String?
+    @State private var secondRouteIndex = 0
+    @State private var secondInterruptObserved = false
+    @State private var secondGalleryStep = 0
+    @State private var secondAutoTest = 0
+    @State private var secondAutoBodies = [String]()
+    @State private var secondAutoStart: Double = 0
+    @State private var secondVoiceAutoLine = 0
+    @State private var secondVoiceRemaining: Double = 0
     @State private var namedAutosaveRouteAdopted = false
     @State private var requestedLaunchAutosave = false
     @State private var reportedRouteReturn = false
@@ -6254,7 +6741,8 @@ struct PlayerWindow: View {
     @State private var settingsPanel: FifthSettingsPanel?
     @State private var titleMenuVisible: Bool?
     @State private var checkedText = Set<String>()
-    @State private var lastFirstLanguage: FirstLanguage?
+    @State private var lastFirstLanguage: PlayerLanguage?
+    @State private var pendingSecondLanguage: PlayerLanguage?
     @State private var titleButtonGroup: UInt64?
     @State private var launchClicks = 0
     @State private var observedOpacity = false
@@ -6265,6 +6753,7 @@ struct PlayerWindow: View {
     @State private var session: PlayerSession?
     @State private var history: [ScriptMachine.DialogueHistoryLine] = []
     @State private var showingHistory = false
+    @State private var historySpeech: (UInt64,AVAudioPlayer,UUID)?
     @State private var work: Task<Void, Never>?
     @State private var idleVisuals: Task<Void, Never>?
     @State private var workID: UUID?
@@ -6362,7 +6851,7 @@ struct PlayerWindow: View {
                     sendWindowTask(.load, handle: handle, from: frame)
                 })
             }
-            if frame.fifth, !frame.isSystemLoadFrame, frame.windowSaveButton != nil,
+            if frame.fifth || frame.second, !frame.isSystemLoadFrame, frame.windowSaveButton != nil,
                frame.status.phase == .waitingForEvent, !frame.isWaitingForLoadConfirmation {
                 playbackItems.append(.init(id: "player.quickSave", title: "快速保存",
                     enabled: work == nil && frame.canDispatchQuickSave) { send(.quickSave) })
@@ -6393,6 +6882,20 @@ struct PlayerWindow: View {
                     }
                 }
             }
+            if frame.secondCanAdvance, frame.secondAutoAvailable, !secondAdvancing {
+                playbackItems.append(.init(id:"player.second.auto",title:frame.dialogueAutoActive ? "停止自动播放" : "自动播放",
+                    enabled:work == nil || runningIdleTimer, isSelected:frame.dialogueAutoActive) { send(.secondAuto) })
+            }
+            if SecondLocalLaunch.isBundled, secondAdvancing {
+                playbackItems.append(.init(id:"player.forward.stop",title:"停止快进",enabled:true, perform:cancelSecondForward))
+            } else if frame.secondCanAdvance {
+                playbackItems.append(.init(id:"player.forward.all",title:"快进全部",enabled:work == nil || runningIdleTimer) {
+                    requestSecondForward(readOnly:false)
+                })
+                playbackItems.append(.init(id:"player.forward.read",title:"仅快进已读",enabled:work == nil || runningIdleTimer) {
+                    requestSecondForward(readOnly:true)
+                })
+            }
             if frame.dialogueFastForwardActive {
                 playbackItems.append(.init(id: "player.stopFastForward", title: "停止快进", enabled: true) {
                     Task { await session?.stopDialogueFastForward() }
@@ -6418,7 +6921,7 @@ struct PlayerWindow: View {
                 }
             }
         }
-        if FifthLocalLaunch.isBundled && !FifthLocalLaunch.selfCheck, let active = currentReplay?.saveURL {
+        if (FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled) && !FifthLocalLaunch.selfCheck && !SecondLocalLaunch.checking, let active = currentReplay?.saveURL {
             if state?.fifthTitleMenu == true && state?.canStartFromTitle == true {
                 if let chinese = launch?.simplifiedChineseSaves {
                     let onChinese = active == chinese
@@ -6447,7 +6950,8 @@ struct PlayerWindow: View {
             })
         }
         playbackItems.append(.init(id: "player.history", title: "对话记录",
-                                   enabled: work == nil && session != nil && video == nil, perform: openHistory))
+                                   enabled: (work == nil || SecondLocalLaunch.isBundled && runningIdleTimer) &&
+                                    !secondAdvancing && session != nil && video == nil, perform: openHistory))
         if let video {
             playbackItems.append(.init(id: "player.movie", title: videoPaused ? "继续影片" : "暂停影片", enabled: true) {
                 if videoPaused { video.play() } else { video.pause() }
@@ -6457,18 +6961,21 @@ struct PlayerWindow: View {
         playbackItems.append(.init(id: "player.diagnostics", title: "运行诊断", enabled: state != nil) {
             showingDiagnostics = true
         })
-        if !FifthLocalLaunch.isBundled && !FirstLocalLaunch.isBundled {
+        if !BundledPlayer.active {
             playbackItems.append(.init(id: "player.stop", title: "停止试玩",
                                        enabled: work != nil || session != nil, perform: stopSession))
         }
         var languages: [PlayerMenuItem] = []
-        if FirstLocalLaunch.isBundled, FirstLocalLaunch.offersChinese, let frame = state, frame.first {
-            let selected: FirstLanguage = frame.firstChinese ? .chinese : .japanese
-            for choice in FirstLanguage.allCases {
-                languages.append(.init(id: "player.first.language." + choice.rawValue,
+        if let frame = state, (FirstLocalLaunch.isBundled && FirstLocalLaunch.offersChinese && frame.first) ||
+            (SecondLocalLaunch.isBundled && frame.second) {
+            let selected: PlayerLanguage = frame.firstChinese || frame.secondChinese ? .chinese : .japanese
+            let prefix = frame.first ? "player.first.language." : "player.second.language."
+            for choice in PlayerLanguage.allCases {
+                languages.append(.init(id: prefix + choice.rawValue,
                     title: choice.label, enabled: frame.canStartFromTitle && !frame.isSystemLoadFrame &&
-                        work == nil && selected != choice, isSelected: selected == choice) {
-                    switchPlayback(to: .firstLanguage(choice))
+                    !frame.isWaitingForLoadConfirmation && work == nil && selected != choice,
+                    isSelected: selected == choice) {
+                    switchPlayback(to: .language(choice))
                 })
             }
         }
@@ -6476,7 +6983,7 @@ struct PlayerWindow: View {
     }
 
     var body: some View {
-        let bundledPlayer = FifthLocalLaunch.isBundled || FirstLocalLaunch.isBundled
+        let bundledPlayer = BundledPlayer.active
         VStack(spacing: 8) {
             if session == nil, !bundledPlayer {
                 Text("万華鏡").font(.largeTitle)
@@ -6744,17 +7251,17 @@ struct PlayerWindow: View {
                                                             if let title = state.titleButtonLabels[handle] { return title }
                                                             switch target.array {
                                                             case "screenbutton": return target.index == (state.first ? 0 : 1) ? "全屏模式" : "窗口模式"
-                                                            case "qualitybutton": return target.index == (state.first || state.fifth ? 0 : 1) ? "高画质" : "低画质"
+                                                            case "qualitybutton": return target.index == (state.hasGameControls ? 0 : 1) ? "高画质" : "低画质"
                                                             case "voicebutton" where state.first && state.isDialogueLogFrame:
                                                                 return "重播第 \(target.index + 1) 条语音"
                                                             case "voicebutton": return "角色语音 \(target.index + 1)"
                                                             case "soundtestbutton": return "试听 \(target.index + 1)"
                                                             case "button" where state.first && target.index == 2: return "返回"
-                                                            case "button" where (state.first || state.fifth) && target.index == 0: return "返回"
+                                                            case "button" where (state.hasGameControls) && target.index == 0: return "返回"
                                                             case "button" where state.first && target.index == 1 &&
                                                                 state.status.currentLocation?.sourceFile.contains("/script/config/") == true:
                                                                 return "恢复默认设置"
-                                                            case "button" where state.fifth && !state.isSystemLoadFrame:
+                                                            case "button" where (state.fifth || state.second) && !state.isSystemLoadFrame:
                                                                 switch target.index {
                                                                 case 1: return "音乐鉴赏"
                                                                 case 2: return "回想"
@@ -6765,7 +7272,7 @@ struct PlayerWindow: View {
                                                             case "controlbutton":
                                                                 switch target.index {
                                                                 case 0: return "上一曲"
-                                                                case 1: return "播放或暂停"
+                                                                case 1: return SecondLocalLaunch.isBundled ? "播放或停止" : "播放或暂停"
                                                                 case 2: return "下一曲"
                                                                 case 3: return "循环模式"
                                                                 default: return "播放控制"
@@ -6782,13 +7289,14 @@ struct PlayerWindow: View {
                                                                     "CG 第 \(target.index + 1) 页"
                                                             case "font_configbutton": return "选择字体"
                                                             case "systembutton": return "系统信息"
-                                                            case "clickvoicebutton": return target.index == (state.first ? 1 : 0) ? "点击时停止语音" : "点击时继续语音"
-                                                            case "voicestaybutton": return target.index == 0 ? "等待语音播放完毕" : "不等待语音播放完毕"
+                                                            case "clickvoicebutton": return target.index == (state.first || state.second ? 1 : 0) ? "点击时停止语音" : "点击时继续语音"
+                                                            case "voicestaybutton": return target.index == (state.second ? 1 : 0) ? "等待语音播放完毕" : "不等待语音播放完毕"
                                                             case "extendbutton" where state.fifth && state.isDialogueLogFrame:
                                                                 return "加载更早的对白"
                                                             case "button" where state.isDialogueLogFrame:
                                                                 return target.index == 2 ? "返回剧情" : "记录按钮 \(target.index + 1)"
-                                                            case "button" where state.isSystemLoadFrame && state.fifth:
+                                                            case "button" where state.isSystemLoadFrame && (state.fifth || SecondLocalLaunch.isBundled):
+                                                                if target.index == 0 { return "返回" }
                                                                 if state.status.currentLocation?.sourceFile.contains("/config/") == true {
                                                                     switch target.index {
                                                                     case 1: return "恢复默认设置"
@@ -6879,14 +7387,14 @@ struct PlayerWindow: View {
                                         hoveredButton = nil
                                         if pendingFirstDisplay == nil { firstKeyFocus = nil }
                                     }
-                                    .focusable(state.first || state.fifth || state.acceptsLoadEscape || state.canOpenDialogueLog)
-                                    .focusEffectDisabled(state.first || state.fifth)
+                                    .focusable(state.hasGameControls || state.acceptsLoadEscape || state.canOpenDialogueLog)
+                                    .focusEffectDisabled(state.hasGameControls)
                                     .focused($loadMenuFocused)
-                                    .onChange(of: state.first || state.fifth || state.acceptsLoadEscape || state.canOpenDialogueLog, initial: true) { _, active in
+                                    .onChange(of: state.hasGameControls || state.acceptsLoadEscape || state.canOpenDialogueLog, initial: true) { _, active in
                                         loadMenuFocused = active
                                     }
                                     .onKeyPress(keys: [.space, .return]) { press in
-                                        guard state.first || state.fifth else { return .ignored }
+                                        guard state.hasGameControls else { return .ignored }
                                         if press.key == .return, let handle = firstKeyFocus,
                                            let action = state.firstKeyAction(handle) {
                                             playButtonAudio(state.buttonSounds[handle]?[1])
@@ -6919,8 +7427,12 @@ struct PlayerWindow: View {
                                         return .handled
                                     }
                                     .onKeyPress(.tab) {
+                                        if SecondLocalLaunch.isBundled, state.secondCanAdvance {
+                                            openHistory()
+                                            return .handled
+                                        }
                                         if state.first { return .ignored }
-                                        if state.first || state.fifth, state.isDialogueLogFrame, !state.isWaitingForLoadConfirmation {
+                                        if state.fifth, state.isDialogueLogFrame, !state.isWaitingForLoadConfirmation {
                                             send(.loadMenuEscape)
                                             return .handled
                                         }
@@ -6930,7 +7442,7 @@ struct PlayerWindow: View {
                                     }
                                     .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow, .pageUp, .pageDown]) { press in
                                         let horizontal = press.key == .leftArrow || press.key == .rightArrow
-                                        if !horizontal, state.firstAlbumViewer || state.fifthAlbumViewer {
+                                        if !horizontal, state.firstAlbumViewer || state.albumViewer {
                                             send(.albumViewerKey(press.key == .upArrow || press.key == .pageUp ? 0x400f0 : 0x400f1))
                                             return .handled
                                         }
@@ -6964,11 +7476,11 @@ struct PlayerWindow: View {
                                                                     array: pair.value.array, index: 0))
                                             return .handled
                                         }
-                                        if state.firstAlbumViewer || state.fifthAlbumViewer {
+                                        if state.firstAlbumViewer || state.albumViewer {
                                             send(.albumViewerKey(0x1001b))
                                             return .handled
                                         }
-                                        if state.first || state.fifth, !state.canStartFromTitle, !state.titleButtons.isEmpty,
+                                        if state.hasGameControls, !state.canStartFromTitle, !state.titleButtons.isEmpty,
                                            let item = state.titleButtonLabels.first(where: { $0.value == "返回" }),
                                            let index = state.titleButtons[item.key],
                                            let layer = state.layers.first(where: { $0.id == item.key }) {
@@ -6976,7 +7488,7 @@ struct PlayerWindow: View {
                                                               titleButton: index))
                                             return .handled
                                         }
-                                        if state.fifth, !state.acceptsLoadEscape,
+                                        if state.fifth || SecondLocalLaunch.isBundled, !state.acceptsLoadEscape,
                                            let source = state.status.currentLocation?.sourceFile.lowercased(),
                                            ["/script/config/", "/script/memorymode/", "/script/replaymode/", "/script/albummode/", "/script/soundmode/"]
                                              .contains(where: source.contains),
@@ -7110,7 +7622,7 @@ struct PlayerWindow: View {
                             .keyboardShortcut(KeyEquivalent(Character(String(choice + 1))), modifiers: [])
                         }
                     }.disabled(work != nil)
-                } else if !state.fifth && !state.isWaitingForLoadConfirmation && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
+                } else if !state.fifth && !state.second && !state.isWaitingForLoadConfirmation && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
                             (result.phase == .waitingForEvent || state.waitingForClick) {
                     Button(state.dialogueWindowHidden ? "恢复对话窗口" : "继续") { send(.click) }
                         .keyboardShortcut(.space, modifiers: [])
@@ -7141,15 +7653,16 @@ struct PlayerWindow: View {
                 }
             }
         }
+        .overlay { secondForwardView }
         .padding(bundledPlayer || state?.fifth == true ? 0 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(bundledPlayer ? Color.black : Color.clear)
         .preferredColorScheme(bundledPlayer ? .dark : nil)
-        .firstPlayerTitle(chinese: state?.firstChinese == true)
+        .playerTitle(chinese: state?.firstChinese == true || state?.secondChinese == true)
         .focusedSceneValue(\.playerMenu, playerMenuContext)
         .sheet(item: $settingsPanel) { panel in
             FifthSettings(panel: panel, initial: state?.fifthFont, first: state?.first == true,
-                          chinese: state?.firstChinese == true) { font in
+                          chinese: state?.firstChinese == true || state?.secondChinese == true) { font in
                 send(.chooseFont(font))
             }
         }
@@ -7237,7 +7750,16 @@ struct PlayerWindow: View {
                 }
             }
         }
-        .sheet(isPresented: $showingHistory, onDismiss: { history = [] }) {
+        .sheet(isPresented: $showingHistory, onDismiss: {
+            history = []
+            resumeHistorySpeech()
+        }) {
+            if SecondLocalLaunch.isBundled {
+                SecondHistoryView(lines:history,gain:masterGain) { voice in
+                    guard let session else { throw ResourceError.rejected("second_history_session") }
+                    return try await session.secondHistoryAudio(voice)
+                }
+            } else {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     Text("对话记录").font(.title2)
@@ -7260,6 +7782,7 @@ struct PlayerWindow: View {
             }
             .padding(20)
             .frame(minWidth: 480, minHeight: 380)
+            }
         }
         .background {
             PlayerWindowCloseHook(applicationExit: applicationExit,
@@ -7446,7 +7969,7 @@ struct PlayerWindow: View {
         }
         canvasPointer = point
         updateHoveredButton(point, state: state)
-        guard state.canStartFromTitle || state.fifthTitleMenu else { return }
+        guard !SecondLocalLaunch.isBundled, state.canStartFromTitle || state.fifthTitleMenu else { return }
         let x = Int32(point?.x ?? 0)
         let y = Int32(point?.y ?? 0)
         // Match the title script's two thresholds, retaining the current state between them.
@@ -7539,6 +8062,22 @@ struct PlayerWindow: View {
 
     private func send(_ input: PlayerSession.Input) {
         guard pendingFirstDisplay == nil else { return }
+        if secondAdvancing { cancelSecondForward(); return }
+        if SecondLocalLaunch.isBundled, case .click = input, runningIdleTimer, state?.dialogueAutoActive == true {
+            deferredSecondControl = .stopAuto
+            return
+        }
+        if SecondLocalLaunch.isBundled, case .openDialogueLog = input { openHistory(); return }
+        if SecondLocalLaunch.isBundled, state?.secondCanAdvance == true, state?.secondAutoAvailable == true,
+           case .scriptButtonClick(_,_,let buttonGroup,2) = input, buttonGroup.lowercased() == "sysbutton" {
+            send(.secondAuto)
+            return
+        }
+        if SecondLocalLaunch.isBundled, state?.secondCanAdvance == true,
+           case .scriptButtonClick(_,_,let array,3) = input, array.lowercased() == "sysbutton" {
+            requestSecondForward(readOnly: state?.secondOnlyRead == true)
+            return
+        }
         let traceDisplayConfiguration = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DISPLAY_CONFIGURATION"] == "1"
         if traceDisplayConfiguration, case .scriptButtonClick(let x, let y, let array, let index) = input {
             traceDisplayConfigurationEvent(
@@ -7557,9 +8096,10 @@ struct PlayerWindow: View {
             if array == "font_configbutton" { settingsPanel = .typeface; return }
             if array == "systembutton" { settingsPanel = .system; return }
         }
-        #if TITLE05_DESKTOP
-        if let state, state.fifth, state.isSystemLoadFrame, !state.isWaitingForLoadConfirmation,
-           state.status.currentLocation?.sourceSHA256 == "8683107c6c64219d222e04402d635b4d366b3968b7fb9d0b3fd0769e9729e462",
+        #if TITLE05_DESKTOP || TITLE02_DESKTOP
+        if let state, state.isSystemLoadFrame, !state.isWaitingForLoadConfirmation,
+           ((state.fifth && state.status.currentLocation?.sourceSHA256 == "8683107c6c64219d222e04402d635b4d366b3968b7fb9d0b3fd0769e9729e462") ||
+            (SecondLocalLaunch.isBundled && state.status.currentLocation?.sourceSHA256 == SecondTitleProfile.configScriptSHA)),
            case .scriptButtonClick(_, _, let array, 0) = input {
             if array == "font_configbutton" { settingsPanel = .typeface; return }
             if array == "systembutton" { settingsPanel = .system; return }
@@ -7569,7 +8109,7 @@ struct PlayerWindow: View {
             if (runningIdleTimer || (state?.isSystemLoadFrame == true && state?.status.phase == .waitingForEvent)),
                inputDuringIdleTimer == nil {
                 switch input {
-                case .scriptButtonClick, .scriptBarValueChange, .canvasClick, .windowViewButton, .restoreDialogueWindow,
+                case .secondAuto, .scriptButtonClick, .scriptBarValueChange, .canvasClick, .windowViewButton, .restoreDialogueWindow,
                      .toggleFirstWindow, .openDialogueLog, .windowTask,
                      .loadMenuButton, .loadConfirmation, .loadMenuEscape, .firstMenuEscape, .albumViewerKey:
                     inputDuringIdleTimer = input
@@ -7839,6 +8379,8 @@ struct PlayerWindow: View {
         runningIdleTimer = false
         let queuedInput = inputDuringIdleTimer
         inputDuringIdleTimer = nil
+        let secondControl = deferredSecondControl
+        deferredSecondControl = nil
         acceptsTimedWindowControl = false
         let queuedChoice = choiceDuringTimer
         choiceDuringTimer = nil
@@ -7861,6 +8403,14 @@ struct PlayerWindow: View {
             }
             send(queuedInput)
             return
+        }
+        if let secondControl, state?.secondCanAdvance == true, !showingHistory, issue == nil {
+            switch secondControl {
+            case .history: openHistory()
+            case .forward(let read): requestSecondForward(readOnly:read); return
+            case .stopAuto:
+                if state?.dialogueAutoActive == true { send(.click); return }
+            }
         }
         if let queuedChoice, !showingHistory, state?.waitingForChoice == true,
            state?.choiceButtons[queuedChoice.handle] == queuedChoice.index {
@@ -7922,7 +8472,7 @@ struct PlayerWindow: View {
                     let parts = elapsed.components
                     let ticks = Int32(parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000)
                     lastTick = lastTick.advanced(by: .milliseconds(Int64(ticks)))
-                    guard let values = await session.advanceIdleVisuals(ticks: ticks, cutinID: state?.cutin?.id),
+                    guard let values = await session.advanceIdleVisuals(ticks: ticks, cutinID: state?.cutin?.id, pointer: canvasPointer),
                           !Task.isCancelled, self.session === session, work == nil else { return }
                     guard var next = state else { return }
                     if ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_IMOAVI_FRAME_TICKS"] != nil,
@@ -7935,7 +8485,7 @@ struct PlayerWindow: View {
                         }
                     }
                     let refreshedTitleLayers = Set(values.timedImageLayers.compactMap { frame in
-                        frame.titleSceneTick != nil || frame.isSampledPortrait ? frame.id : nil
+                        frame.titleSceneTick != nil || frame.isSampledPortrait || frame.isSecondMotion ? frame.id : nil
                     })
                     let firstFrame = next.first
                     next.layers.removeAll { layer in
@@ -7999,8 +8549,11 @@ struct PlayerWindow: View {
                             }
                         }
                         next.layers[index].opacity = values.whiteFlashes[layer.id] ?? layer.opacity
-                        if next.layers[index].fifthSelection {
-                            next.layers[index].choiceTransition = values.layers.values.lazy.compactMap(FifthChoiceMotion.init).first
+                        if next.layers[index].groupedSelection {
+                            let isSecond = next.second
+                            next.layers[index].choiceTransition = values.layers.values.lazy.compactMap {
+                                ChoiceGroupMotion($0, second: isSecond)
+                            }.first
                         }
                         if layer.priority == 1550, let animation = values.windowAnimation,
                            next.layers[index].isWindowControl {
@@ -8051,6 +8604,7 @@ struct PlayerWindow: View {
                     }
                     next.cutin = values.cutin
                     state = next
+                    if SecondLocalLaunch.checking { observeSecondWindow(next) }
                     updateHoveredButton(canvasPointer, state: next)
                     updateCutin(next)
                     if values.timerDue, !showingHistory {
@@ -8261,7 +8815,7 @@ struct PlayerWindow: View {
         return "\(explanation)\n\(reason)"
     }
 
-    private var masterGain: Float { isMuted || FifthLocalLaunch.selfCheck || FifthRoute.selected != nil || launch?.dialogueLogProbe != nil ? 0 : Float(min(1, max(0, masterVolume))) }
+    private var masterGain: Float { isMuted || FifthLocalLaunch.selfCheck || SecondLocalLaunch.checking || FifthRoute.selected != nil || launch?.dialogueLogProbe != nil ? 0 : Float(min(1, max(0, masterVolume))) }
 
     private func masterVolumeChanged() {
         applyMasterVolume()
@@ -8304,18 +8858,47 @@ struct PlayerWindow: View {
         Float(min(256, max(-256, value))) / 256
     }
 
+    private func pauseHistorySpeech() {
+        guard SecondLocalLaunch.isBundled, historySpeech == nil, let id = state?.playbackIdentity,
+              let handle = audioSources.first(where: { source in
+                  source.value.sourceFile.lowercased().contains("/voice/") && audio[source.key]?.isPlaying == true
+              })?.key, let player = audio[handle] else { return }
+        player.pause()
+        historySpeech = (handle,player,id)
+    }
+
+    private func resumeHistorySpeech() {
+        guard let (handle,player,id) = historySpeech else { return }
+        historySpeech = nil
+        guard let frame = state, frame.playbackIdentity == id, !frame.isTerminal,
+              frame.activeSoundChannels.contains(handle), audio[handle] === player, !player.isPlaying else { return }
+        if !player.play() { issue = "无法继续播放当前对白的语音。" }
+    }
+
     private func openHistory() {
-        guard let session, work == nil, video == nil, !showingHistory else { return }
+        guard let session, video == nil, !showingHistory, !secondAdvancing else { return }
+        if SecondLocalLaunch.isBundled, runningIdleTimer, state?.secondCanAdvance == true {
+            deferredSecondControl = .history
+            return
+        }
+        guard work == nil else { return }
+        if SecondLocalLaunch.isBundled {
+            // Hold the next automatic tick before awaiting the actor. Never
+            // let a history sheet advance the line it was opened on.
+            pauseHistorySpeech()
+            showingHistory = true
+        }
         Task {
-            let entries = await session.dialogueHistory()
-            guard self.session === session, work == nil, video == nil, !showingHistory else { return }
+            let entries = await session.historyForReader()
+            guard self.session === session, work == nil, video == nil,
+                  showingHistory == SecondLocalLaunch.isBundled else { return }
             history = entries
             showingHistory = true
         }
     }
 
     private enum PlaybackTarget: Sendable {
-        case firstLanguage(FirstLanguage)
+        case language(PlayerLanguage)
         case fifthBank(FifthSaveLibrary.Bank)
     }
 
@@ -8328,16 +8911,27 @@ struct PlayerWindow: View {
         let prepare: @Sendable () throws -> (replay: URL, saves: URL)
         let chineseSaves = launch?.simplifiedChineseSaves
         switch target {
-        case .firstLanguage(let language):
-            guard FirstLocalLaunch.isBundled, frame.first,
-                  (language == .chinese) != frame.firstChinese else { return }
+        case .language(let language):
+            let first = FirstLocalLaunch.isBundled && frame.first && FirstLocalLaunch.offersChinese
+            let second = SecondLocalLaunch.isBundled && frame.second
+            guard first || second, (language == .chinese) != (frame.firstChinese || frame.secondChinese) else { return }
             let testSlots = FirstLocalLaunch.isChecking ? launch?.saveURL : nil
             prepare = {
-                let next = try FirstLocalLaunch.load(language: language, testSlots: testSlots)
-                // Both languages must refer to the same mounted game and media tools.
+                let next = try first ? FirstLocalLaunch.load(language: language, testSlots: testSlots)
+                                     : SecondLocalLaunch.load(language: language)
                 guard let saves = next.saveURL, next.assets.path == current.assets.root.path,
                       next.game.path == current.game.path, next.ffmpeg.path == current.ffmpeg.path else {
-                    throw ResourceError.rejected("first_mount_changed")
+                    throw ResourceError.rejected(first ? "first_mount_changed" : "second_mount_changed")
+                }
+                if second {
+                    guard try SecondLocalLaunch.language(at: saves) == language else {
+                        throw ResourceError.rejected("second_language_invalid_bank")
+                    }
+                    if language == .chinese {
+                        // Refuse a missing or changed patch before closing a working session.
+                        _ = try SecondLocalization(game: SafeDirectory(next.game),
+                            profile: SafeDirectory(next.replay.deletingLastPathComponent().appendingPathComponent("localization-103")))
+                    }
                 }
                 return (next.replay, saves)
             }
@@ -8380,6 +8974,9 @@ struct PlayerWindow: View {
                 }
                 work = nil
                 stopSession()
+                if case .language(let language) = target, frame.second {
+                    pendingSecondLanguage = language
+                }
                 openReplay(assets: current.assets, replayURL: next.replay, gameURL: current.game,
                            ffmpeg: current.ffmpeg, saveURL: next.saves)
             } catch is CancellationError {
@@ -8388,7 +8985,7 @@ struct PlayerWindow: View {
                 guard workID == id, !Task.isCancelled else { return }
                 let detail = Self.playbackMessage(String(describing: error))
                 switch target {
-                case .firstLanguage:
+                case .language:
                     issue = "无法切换语言，请检查补丁和本机配置。\n\(detail)"
                 case .fifthBank:
                     issue = "无法切换存档，原版文件保持不变。\n\(detail)"
@@ -8416,6 +9013,11 @@ struct PlayerWindow: View {
         pendingLogDrag = nil
         timedWaitSaveProbeTriggered = false
         dialogueSaveProbeCompleted = false
+        pendingForward = nil
+        pendingSecondLanguage = nil
+        deferredSecondControl = nil
+        secondAdvancing = false
+        stopRequested = false
         pendingMovieCompletion = nil
         work?.cancel()
         work = nil
@@ -8464,6 +9066,7 @@ struct PlayerWindow: View {
         sceneAudioPlayer?.stop()
         sceneAudioPlayer = nil
         sceneAudioID = nil
+        historySpeech = nil
         pausedStoryVoice = nil
         firstPausedTrack = nil
         buttonAudioTask?.cancel()
@@ -8538,6 +9141,12 @@ struct PlayerWindow: View {
               !current.isSystemLoadFrame, issue == nil else { throw ResourceError.rejected("fifth_section_failed") }
         FifthRoute.record("sectionEnd",["choices":current.choices,"step":current.status.steps,"clicks":clicks,
             "title":current.canStartFromTitle,"phase":current.status.phase.rawValue])
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+
+    private func finishSecondCheck(_ label: String) {
+        guard SecondLocalLaunch.checking else { return }
+        FileHandle.standardError.write(Data("second_check_completed=\(label)\n".utf8))
         DispatchQueue.main.async { NSApp.terminate(nil) }
     }
 
@@ -8747,6 +9356,7 @@ struct PlayerWindow: View {
         }
         var pending = input
         var choiceAwaitingReceipt: Int32?
+        var waitedForSecondWindow = false
         var beforeDialogueLoad: PlayerState?
         var beforeQuickSave: PlayerState?
         var beforeQuickLoad: PlayerState?
@@ -8823,6 +9433,11 @@ struct PlayerWindow: View {
                 positions = (try? sampledStreamPositions(for: Set(audio.keys))) ?? [:]
             }
             try Task.checkCancellation()
+            if let readOnly = pendingForward {
+                pendingForward = nil
+                pending = nil
+                try await performSecondForward(session,readOnly:readOnly)
+            }
             if case .choice(let selectedIndex) = pending {
                 choiceAwaitingReceipt = selectedIndex
             }
@@ -9269,6 +9884,13 @@ struct PlayerWindow: View {
                 continue
             }
             if launch?.checkQuickSave == true, next.systemTaskRequest == nil {
+                let afterSkip = SecondLocalLaunch.checking && SecondLocalLaunch.checkMode == "skip-save"
+                if afterSkip, !secondInterruptObserved, next.secondCanAdvance {
+                    secondInterruptObserved = true
+                    pendingForward = false
+                    pending = nil
+                    continue
+                }
                 if let before = beforeQuickSave {
                     let receipt = try await session.saveSlotWriteReceipt(named: "SelectSaveData.svd")
                     guard next.playbackIdentity == before.playbackIdentity, !next.isTerminal,
@@ -9277,9 +9899,19 @@ struct PlayerWindow: View {
                         throw ResourceError.rejected("player_quick_save_probe_failed")
                     }
                     FileHandle.standardError.write(Data("player_quick_save_resumed=1 steps=\(next.status.steps) sha256=\(receipt.sha256)\n".utf8))
+                    finishSecondCheck(afterSkip ? "skip-save" : "quick-save")
                     return
                 }
-                if next.windowSaveButton != nil, next.status.phase == .waitingForEvent, !next.messages.isEmpty {
+                if next.windowSaveButton != nil, next.status.phase == .waitingForEvent, !next.messages.isEmpty,
+                   !afterSkip || secondInterruptObserved {
+                    if afterSkip {
+                        let streams = try await sampledLiveStreamPositions(in:session,identity:next.playbackIdentity)
+                        guard next.canDispatchQuickSave, next.secondCanAdvance, !streams.isEmpty else {
+                            throw ResourceError.rejected("second_skip_not_savable")
+                        }
+                        FileHandle.standardError.write(Data("second_skip_save streams=\(streams.count)\n".utf8))
+                        observeSecondWindow(next,override:"after-skip")
+                    }
                     beforeQuickSave = next
                     pending = .quickSave
                     continue
@@ -9371,6 +10003,34 @@ struct PlayerWindow: View {
                         try Task.checkCancellation()
                         show(frame)
                         issue = nil
+                        if SecondLocalLaunch.checking, SecondLocalLaunch.checkMode == "option" {
+                            let bars = frame.soundmodeBarControls.filter { $0.knob != nil }
+                            let available = bars.filter { bar in frame.layers.contains(where: { $0.id == bar.handle }) }
+                            let fields = "bars=\(bars.count) drawn=\(available.count) controls=\(frame.stopCallbackButtons.count) missing=\(frame.unavailableLayers.count)"
+                            FileHandle.standardError.write(Data("second_option \(fields)\n".utf8))
+                            guard bars.count == 9, available.count == 9, frame.unavailableLayers.isEmpty,
+                                  let speed = bars.first(where: { $0.callbackName == "@@!textspeed" }),
+                                  let back = frame.stopCallbackButtons.first(where: {
+                                      $0.value.array == "button" && $0.value.index == 0
+                                  }), let layer = frame.layers.first(where: { $0.id == back.key }) else {
+                                throw ResourceError.rejected("second_option_incomplete")
+                            }
+                            if frame.secondChinese { try await session.checkSecondReturnImages(layer) }
+                            let value = speed.value == speed.maximum ? speed.value - 1 : speed.value + 1
+                            let changed = try await run(input:.scriptBarValueChange(handle:speed.handle,value:value))
+                            guard changed.soundmodeBarControls.first(where: { $0.handle == speed.handle })?.value == value
+                                else { throw ResourceError.rejected("second_option_slider") }
+                            show(changed)
+                            let returned = try await run(input:.scriptButtonClick(x:Int32(layer.bounds.midX),
+                                y:Int32(layer.bounds.midY),array:back.value.array,index:back.value.index))
+                            guard returned.canStartFromTitle, !returned.isSystemLoadFrame else {
+                                throw ResourceError.rejected("second_option_return")
+                            }
+                            show(returned)
+                            FileHandle.standardError.write(Data("second_slider before=\(speed.value) after=\(value) title=1\n".utf8))
+                            finishSecondCheck("option")
+                            return
+                        }
                         if let page = FifthRoute.selected?.manualPage {
                             let config = await session.isConfigurationTask
                             guard page == "option" ? config : !config && !frame.loadMenuButtons.isEmpty else {
@@ -9516,6 +10176,7 @@ struct PlayerWindow: View {
                                     FileHandle.standardError.write(Data("player_named_autosave_adopted=\(slot)\n".utf8))
                                 } else {
                                     FileHandle.standardError.write(Data("player_quick_load_adopted=1\n".utf8))
+                                    finishSecondCheck(SecondLocalLaunch.checking && SecondLocalLaunch.checkMode == "skip-load" ? "skip-load" : "quick-load")
                                 }
                             } else {
                                 let returned = try await run(input: .loadConfirmation(false))
@@ -9588,6 +10249,7 @@ struct PlayerWindow: View {
                             }
                             dialogueSaveProbeCompleted = true
                             if FirstLocalLaunch.isChecking { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                            finishSecondCheck("save")
                             return
                         } else if let before = beforeDialogueLoad {
                             guard launch?.checkDialogueLoadStartupFailure != true else {
@@ -9636,6 +10298,7 @@ struct PlayerWindow: View {
                                     try await verifySaveAdoptionContinuation(in: session,
                                                                              clicks: launch?.continueAfterSaveAdoptionClicks ?? 0)
                                     if FirstLocalLaunch.isChecking { DispatchQueue.main.async { NSApp.terminate(nil) } }
+                                    finishSecondCheck("load-in-game")
                                     return
                                 }
                                 let expected = launch?.expectedLoadRecoveryCause ?? "save_restore_execution_state_unsupported"
@@ -9678,6 +10341,7 @@ struct PlayerWindow: View {
                                 throw ResourceError.rejected("load_menu_reopen_buttons_unavailable")
                             }
                             FileHandle.standardError.write(Data("player_load_reopened steps=\(frame.status.steps) buttons=\(frame.loadMenuButtons.count)\n".utf8))
+                            finishSecondCheck("escape")
                         } else if let slot = launch?.timedWaitSourceSlot ?? launch?.checkLoadConfirmationSlot {
                             var slotFrame = frame
                             #if TITLE05_DESKTOP
@@ -9726,6 +10390,10 @@ struct PlayerWindow: View {
                                 updateHoveredButton(nil, state: dialog)
                                 try await driveWithSaveRecovery(session, input: .loadConfirmation(true))
                                 try await verifySaveAdoptionPlayback(in: session)
+                                if SecondLocalLaunch.checking {
+                                    try await verifySaveAdoptionContinuation(in: session, clicks:3)
+                                    finishSecondCheck("load")
+                                }
                                 if FifthRoute.selected?.section == true { try await playChoiceSection(session) }
                                 if FirstLocalLaunch.isChecking { DispatchQueue.main.async { NSApp.terminate(nil) } }
                                 return
@@ -9996,6 +10664,19 @@ struct PlayerWindow: View {
                     selectableCutinWaits += 1
                 }
             }
+            if SecondLocalLaunch.checking, launch?.checkDialogueLoad == true,
+               !startedDialogueLoadProbe, next.status.phase == .waitingForEvent,
+               let handle = next.windowLoadButton, !next.messages.isEmpty,
+               next.layers.contains(where: { $0.id == handle && $0.opacity == 0 }) {
+                // Wait for the script's window entrance before testing a visible control.
+                guard !waitedForSecondWindow else { throw ResourceError.rejected("second_load_button_hidden") }
+                waitedForSecondWindow = true
+                try await Task.sleep(for:.milliseconds(250))
+                if await session.advanceIdleVisuals(ticks: 250, cutinID:next.cutin?.id, pointer:nil) != nil {
+                    pending = .timerTick
+                    continue
+                }
+            }
             if launch?.checkDialogueLoad == true, !startedDialogueLoadProbe, !next.messages.isEmpty,
                launch?.checkCutinLoad != true || ((next.cutin?.opacity ?? 0) > 0 && cutinVideo?.currentItem?.status == .readyToPlay),
                let handle = next.windowLoadButton,
@@ -10082,7 +10763,215 @@ struct PlayerWindow: View {
                 titleButtonGroup = first
                 titleMenuVisible = next.layers.contains { next.titleButtons[$0.id] != nil && $0.bounds.minY < 720 } ? true : nil
             }
-            if next.canStartFromTitle || next.fifthTitleMenu,
+            if SecondLocalLaunch.checking, let section = SecondLocalLaunch.galleryMode,
+               next.status.phase == .waitingForEvent, !next.isSystemLoadFrame {
+                let target = secondGalleryStep == 0 ? "相册" : section
+                if secondGalleryStep < 2 {
+                    guard let handle = next.titleButtonLabels.first(where: { $0.value == target })?.key,
+                          let index = next.titleButtons[handle],
+                          let control = next.layers.first(where: { $0.id == handle }) else {
+                        throw ResourceError.rejected("second_gallery_target_unavailable_\(secondGalleryStep)")
+                    }
+                    secondGalleryStep += 1
+                    pending = .canvasClick(x:Int32(control.bounds.midX),y:Int32(control.bounds.midY),titleButton:index)
+                    continue
+                }
+                if secondGalleryStep == 2 {
+                    let targets = next.stopCallbackButtons.values.map { "\($0.array).\($0.index)" }.sorted()
+                    let page = next.status.currentLocation?.sourceFile ?? "-"
+                    let note = "second_gallery page=\(page) step=\(secondGalleryStep) controls=\(targets.joined(separator:",")) missing=\(next.unavailableLayers.count) bars=\(next.soundmodeBarControls.count)"
+                    FileHandle.standardError.write(Data((note+"\n").utf8))
+                    guard let current = currentReplay?.saveURL, let tag = CommandLine.arguments.last else {
+                        throw ResourceError.rejected("second_gallery_save_dir")
+                    }
+                    let folder = current.deletingLastPathComponent().appendingPathComponent(tag)
+                    let png = try captureScenePNG(next,through:.max,showPointerHover:false)
+                    try png.write(to:folder.appendingPathComponent("gallery.png"),options:.withoutOverwriting)
+                }
+                if let action = try await verifySecondGalleryAction(next) {
+                    secondGalleryStep += 1
+                    pending = action
+                    continue
+                }
+                finishSecondCheck(SecondLocalLaunch.checkMode)
+                return
+            }
+            if SecondLocalLaunch.checking, startedFromLaunch, next.secondCanAdvance,
+               SecondLocalLaunch.checkMode == "voice-auto" {
+                let entries = await session.historyForReader()
+                guard let line = entries.last, entries.count <= 24 else {
+                    throw ResourceError.rejected("second_auto_voice_position")
+                }
+                if secondAutoTest == 0 {
+                    if line.voice.isEmpty {
+                        pending = .click
+                        continue
+                    }
+                    let path = line.voice.replacingOccurrences(of:"\\",with:"/").lowercased()
+                    guard next.secondAutoAvailable, await session.secondWaitsForSpeech(),
+                          let handle = audioSources.first(where: {
+                              $0.value.sourceFile.lowercased().hasSuffix("/"+path)
+                          })?.key,let voice = audio[handle],voice.isPlaying else {
+                        throw ResourceError.rejected("second_auto_voice_not_playing")
+                    }
+                    pauseHistorySpeech()
+                    let pausedTime = voice.currentTime
+                    guard historySpeech?.0 == handle, !voice.isPlaying else {
+                        throw ResourceError.rejected("second_history_pause")
+                    }
+                    try await Task.sleep(for:.milliseconds(150))
+                    guard abs(voice.currentTime-pausedTime)<0.05 else { throw ResourceError.rejected("second_history_pause_drift") }
+                    resumeHistorySpeech()
+                    guard historySpeech == nil, voice.isPlaying else {
+                        throw ResourceError.rejected("second_history_resume")
+                    }
+                    FileHandle.standardError.write(Data("second_history_pause stopped=1 resumed=1\n".utf8))
+                    secondVoiceRemaining = voice.duration - voice.currentTime
+                    secondVoiceAutoLine = entries.count
+                    secondAutoStart = ProcessInfo.processInfo.systemUptime
+                    secondAutoTest = 1
+                    pending = .secondAuto
+                    continue
+                }
+                if secondAutoTest == 1, next.dialogueAutoActive {
+                    if entries.count == secondVoiceAutoLine { return }
+                    let elapsed = ProcessInfo.processInfo.systemUptime - secondAutoStart
+                    guard entries.count == secondVoiceAutoLine + 1, secondVoiceRemaining > 0,
+                          elapsed + 0.12 >= secondVoiceRemaining else {
+                        throw ResourceError.rejected("second_auto_cut_off_voice")
+                    }
+                    FileHandle.standardError.write(Data("second_auto_voice row=\(secondVoiceAutoLine) remaining=\(secondVoiceRemaining) elapsed=\(elapsed)\n".utf8))
+                    secondAutoTest = 2
+                    pending = .click
+                    continue
+                }
+                guard secondAutoTest == 2, !next.dialogueAutoActive, entries.count == secondVoiceAutoLine + 1 else {
+                    throw ResourceError.rejected("second_auto_cancel_advanced")
+                }
+                finishSecondCheck("voice-auto")
+                return
+            }
+            if SecondLocalLaunch.checking, startedFromLaunch, next.secondCanAdvance,
+               SecondLocalLaunch.checkMode == "automatic" {
+                let entries = await session.dialogueHistory()
+                guard let line = entries.last, !line.text.isEmpty,
+                      next.messageLayers.contains(where: { $0.isVisible && $0.text.contains(line.text) }) else {
+                    throw ResourceError.rejected("second_auto_missing_text")
+                }
+                let h = Data(line.text.utf8).sha256Hex
+                if secondAutoBodies.last != h {
+                    secondAutoBodies.append(h)
+                    FileHandle.standardError.write(Data("second_auto row=\(entries.count) text=\(h) enabled=\(next.dialogueAutoActive)\n".utf8))
+                }
+                if secondAutoTest == 0 {
+                    guard next.secondAutoAvailable else { throw ResourceError.rejected("second_auto_missing_button") }
+                    secondAutoTest = 1
+                    secondAutoStart = ProcessInfo.processInfo.systemUptime
+                    pending = .secondAuto
+                    continue
+                }
+                if secondAutoTest == 1 && next.dialogueAutoActive {
+                    if secondAutoBodies.count < 4 { return }
+                    secondAutoTest = 2
+                    pending = .secondAuto
+                    continue
+                }
+                guard secondAutoTest == 2, !next.dialogueAutoActive, secondAutoBodies.count == 4 else {
+                    throw ResourceError.rejected("second_auto_not_stopped")
+                }
+                let dt = ProcessInfo.processInfo.systemUptime - secondAutoStart
+                FileHandle.standardError.write(Data("second_auto_stopped elapsed=\(dt) lines=\(entries.count)\n".utf8))
+                finishSecondCheck("automatic")
+                return
+            }
+            if SecondLocalLaunch.checking, startedFromLaunch, next.secondCanAdvance,
+               SecondLocalLaunch.checkMode == "history" {
+                let entries = await session.historyForReader()
+                if entries.count < 21 {
+                    pending = .click
+                    continue
+                }
+                guard entries.count == 21, let voiced = entries.first(where:{ !$0.voice.isEmpty }),
+                      !voiced.speaker.isEmpty, SecondHistoryView.matches(voiced,query:voiced.speaker,voicedOnly:true),
+                      !SecondHistoryView.matches(entries[0],query:"",voicedOnly:true) else {
+                    throw ResourceError.rejected("second_history_binding")
+                }
+                let (bytes,gain) = try await session.secondHistoryAudio(voiced.voice)
+                guard (0...1).contains(gain) else { throw ResourceError.rejected("second_history_mix") }
+                let replay = try AVAudioPlayer(data:bytes)
+                replay.volume = 0
+                guard replay.play() else { throw ResourceError.rejected("second_history_play") }
+                try await Task.sleep(for:.milliseconds(220))
+                let played = replay.currentTime
+                replay.stop()
+                guard played > 0, state?.status.steps == next.status.steps else { throw ResourceError.rejected("second_history_seek") }
+                FileHandle.standardError.write(Data("second_history lines=\(entries.count) voices=\(entries.filter{ !$0.voice.isEmpty }.count) seconds=\(played) gain=\(gain) preserved=1\n".utf8))
+                finishSecondCheck("history")
+                return
+            }
+            if SecondLocalLaunch.checking, next.canStartFromTitle, !startedFromLaunch,
+               SecondLocalLaunch.checkMode.hasPrefix("cold-") {
+                let flags = await session.secondFlags()
+                FileHandle.standardError.write(Data("second_cold flags=\(flags.map(String.init).joined(separator:","))\n".utf8))
+            }
+            if SecondLocalLaunch.checking, let plan = SecondLocalLaunch.fastChoices, startedFromLaunch {
+                if next.canStartFromTitle {
+                    let flags = await session.secondFlags()
+                    guard secondRouteIndex == plan.count else { throw ResourceError.rejected("second_fast_premature_return") }
+                    let result = "second_route title=1 steps=\(next.status.steps) flags=\(flags.map(String.init).joined(separator:",")) choices=\(secondRouteIndex)"
+                    FileHandle.standardError.write(Data((result+"\n").utf8))
+                    finishSecondCheck(SecondLocalLaunch.checkMode)
+                    return
+                } else if next.waitingForChoice {
+                    guard secondRouteIndex < plan.count, next.choices == [0,1],
+                          next.choices.allSatisfy({ next.choiceText[$0]?.isEmpty == false }) else {
+                        throw ResourceError.rejected("second_choice_binding")
+                    }
+                    let command = plan[secondRouteIndex]
+                    let hashes = next.choices.map { Data((next.choiceText[$0] ?? "").utf8).sha256Hex }
+                    let triggers = next.layers.filter { next.choiceButtons[$0.id] != nil && $0.opacity > 0 }
+                    let receipt = "second_choice index=\(secondRouteIndex) value=\(command) labels=\(hashes.joined(separator:",")) drawn=\(triggers.count) missing=\(next.unavailableLayers.count)"
+                    FileHandle.standardError.write(Data((receipt+"\n").utf8))
+                    secondRouteIndex += 1
+                    pending = .choice(command)
+                    continue
+                } else if next.secondCanAdvance {
+                    pendingForward = false
+                    pending = nil
+                    continue
+                } else if let entry = next.textInput {
+                    pending = .submitText(entry.initialText.isEmpty ? "検証" : entry.initialText,true)
+                    continue
+                }
+            }
+            if SecondLocalLaunch.checking, ["interrupt","read-only"].contains(SecondLocalLaunch.checkMode),
+               startedFromLaunch, next.secondCanAdvance {
+                if !secondInterruptObserved {
+                    secondInterruptObserved = true
+                    pendingForward = SecondLocalLaunch.checkMode == "read-only"
+                    pending = nil
+                    continue
+                }
+                let positions = try await sampledLiveStreamPositions(in:session,identity:next.playbackIdentity)
+                let current = await session.dialogueHistory()
+                guard let body = current.last?.text, next.messageLayers.contains(where: { $0.isVisible && $0.text.contains(body) }) else {
+                    throw ResourceError.rejected("second_skip_transfer_visibility")
+                }
+                FileHandle.standardError.write(Data("second_interrupt position=\(current.count) streams=\(positions.count) body=\(Data(body.utf8).sha256Hex)\n".utf8))
+                finishSecondCheck(SecondLocalLaunch.checkMode)
+                return
+            }
+            if SecondLocalLaunch.checking, SecondLocalLaunch.checkMode == "option",
+               next.canStartFromTitle, !startedFromLaunch {
+                guard let id = next.titleButtonLabels.first(where: { $0.value == "设置" })?.key,
+                      let index = next.titleButtons[id], let button = next.layers.first(where: { $0.id == id }) else {
+                    throw ResourceError.rejected("second_config_button_unavailable")
+                }
+                startedFromLaunch = true
+                pending = .canvasClick(x:Int32(button.bounds.midX),y:Int32(button.bounds.midY),titleButton:index)
+                continue
+            }
+            if !SecondLocalLaunch.isBundled, next.canStartFromTitle || next.fifthTitleMenu,
                (next.fifth && titleMenuVisible == nil ||
                 (launch?.startAtTitle == true || launch?.openLoadMenu == true || launch?.checkTitleQuitResponse != nil || FirstLocalLaunch.checkSettings) &&
                     !startedFromLaunch && titleMenuVisible != true) {
@@ -10124,6 +11013,24 @@ struct PlayerWindow: View {
                 if FifthRoute.selected?.route == true || (next.first && FirstLocalLaunch.isChecking && drivesReplay) {
                     pending = try await titlePress(next,label:"开始游戏",kind:"start")
                 } else { pending = .start }
+            } else if SecondLocalLaunch.checking, SecondLocalLaunch.checkMode == "story", startedFromLaunch,
+                      next.status.phase == .waitingForEvent, !next.isSystemLoadFrame, !next.waitingForChoice,
+                      next.windowSaveButton != nil, !next.messages.isEmpty {
+                let visible = next.messageLayers.filter { $0.isVisible && $0.canvasBounds != nil }
+                let history = await session.dialogueHistory()
+                guard let text = history.last(where: { item in
+                    !item.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+                        visible.contains(where: { $0.text.contains(item.text) })
+                })?.text else { throw ResourceError.rejected("second_story_body_not_visible") }
+                let digest = Data(text.utf8).sha256Hex
+                FileHandle.standardError.write(Data("second_story input=\(launchClicks) step=\(next.status.steps) visible=\(visible.count) text=\(digest)\n".utf8))
+                if launchClicks == 28 {
+                    finishSecondCheck("story")
+                    return
+                }
+                launchClicks += 1
+                try await Task.sleep(for: .milliseconds(250))
+                pending = .click
             } else if !next.choices.isEmpty,
                       drivesReplay || (launch?.checkChoiceCount ?? 0) > 0 ||
                       (launch?.advanceToOpacity == true && !observedOpacity) || launch?.checkAudioResume == true {
@@ -10251,7 +11158,11 @@ struct PlayerWindow: View {
         let scaleY = CGFloat(background?.scaleYPercent ?? layer.scaleYPercent) / 100
         guard let bounds = layer.canvasBounds, scaleX != 0, scaleY != 0 else { return nil }
         if layer.backgroundResource?.sourceSHA256 == "6bc736bafc4cd9201c690042ce31aab147a59d052a920212d6f043a4c673efc9" {
-            let rect = CGRect(x: CGFloat(layer.x) - 212, y: CGFloat(layer.y) + 14, width: 440, height: 28)
+            let rect = CGRect(x: CGFloat(layer.x) - 212, y: CGFloat(layer.y) + (SecondLocalLaunch.isBundled ? 10 : 14), width: 440, height: 28)
+            return (viewport.displayRect(rect), .identity)
+        }
+        if layer.backgroundResource?.sourceSHA256 == SecondLocalLaunch.dialogText {
+            let rect = CGRect(x: CGFloat(layer.x) - 400, y: CGFloat(layer.y) - 25, width: 800, height: 50)
             return (viewport.displayRect(rect), .identity)
         }
         if layer.backgroundResource?.sourceSHA256 == FirstTitleSurface.dialogSurface.rawValue {
@@ -10628,9 +11539,22 @@ struct PlayerWindow: View {
                 // A message and its raster can share the same script image object.
                 let opacity = state.fullTextAlphas[layer.id] ?? background?.opacity ?? 255
                 guard opacity > 0, let geometry = messageGeometry(layer, background: background, viewport: viewport) else { return }
-                let frame = geometry.frame
+                // The number/date row sits only 20 design pixels above the preview.
+                // Limit these adjustments to the eight title-02 slots in a save/load menu.
+                let isSecondSlot = SecondLocalLaunch.isBundled && state.isSystemLoadFrame &&
+                    (!state.loadMenuButtons.isEmpty || !state.saveMenuButtons.isEmpty) &&
+                    layer.priority == 110 && layer.backgroundResource == nil &&
+                    ((198...199).contains(layer.x) || (829...834).contains(layer.x)) &&
+                    (133...561).contains(layer.y)
+                let slotHeader = isSecondSlot && layer.text.hasPrefix("No.")
+                let slotPreview = isSecondSlot && !slotHeader
+                let slotX: Int32 = layer.x < 640 ? 198 : 834
+                let slotY: Int32 = slotHeader ? 136 + ((layer.y - 133) / 135) * 135 : layer.y
+                let frame = geometry.frame.offsetBy(
+                    dx:slotHeader ? CGFloat(slotX - layer.x) * viewport.scale : 0,
+                    dy:(slotPreview ? 8 : CGFloat(slotY - layer.y)) * viewport.scale)
                 let text = NSMutableAttributedString()
-                let musicCaption = state.fifth && layer.backgroundResource?.sourceSHA256 ==
+                let musicCaption = (state.fifth || SecondLocalLaunch.isBundled) && layer.backgroundResource?.sourceSHA256 ==
                     "6bc736bafc4cd9201c690042ce31aab147a59d052a920212d6f043a4c673efc9"
                 // The first room creates SeekText as a 200×50 empty surface
                 // at (300,78) with a 14×14 font. Its periodic clear rewrites
@@ -10639,7 +11563,8 @@ struct PlayerWindow: View {
                     layer.backgroundResource == nil
                 let firstPrompt = state.first && layer.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface
                 let slotText = state.firstSlotTextSize(layer)
-                let centered = firstClock || firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog
+                let centered = firstClock || firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
+                    layer.backgroundResource?.sourceSHA256 == SecondLocalLaunch.dialogText
                 for run in layer.runs {
                     if centered && run.horizontalAdvance != nil { continue }
                     if let advance = run.horizontalAdvance {
@@ -10658,7 +11583,12 @@ struct PlayerWindow: View {
                         }
                         continue
                     }
-                    let height = firstClock ? 14 : musicCaption ? 16 : (slotText?.height ?? run.height)
+                    let height: Int32
+                    if firstClock { height = 14 }
+                    else if musicCaption { height = 16 }
+                    else if slotHeader { height = min(16,run.height) }
+                    else if slotPreview { height = min(18,run.height) }
+                    else { height = slotText?.height ?? run.height }
                     let fontSize = max(1, CGFloat(height) * viewport.scale)
                     let fontName = state.firstChinese && (run.fontName == nil || run.fontName == "黑体" ||
                         run.fontName?.applyingTransform(.fullwidthToHalfwidth, reverse: false)?.hasPrefix("MS ") == true)
@@ -10899,7 +11829,8 @@ struct PlayerWindow: View {
                     layerContext.draw(Image(decorative: caption, scale: 1), in: viewport.displayRect(rect))
                 }
                 if isHovered, state.titleButtons[layer.id] != nil, let mark = layer.titleHoverMark {
-                    let center = CGPoint(x: frame.minX - 30 * viewport.scale, y: frame.midY)
+                    let center = CGPoint(x: layer.secondTitleButton ? frame.midX - 100 * viewport.scale
+                        : frame.minX - 30 * viewport.scale, y: frame.midY)
                     let width = CGFloat(mark.width) * viewport.scale
                     let height = CGFloat(mark.height) * viewport.scale
                     var markerContext = context
@@ -10919,8 +11850,8 @@ struct PlayerWindow: View {
                     let textScale = viewport.scale * (layer.choiceTransition?.scale ?? 1)
                     let width = min(frame.width, size.map { $0.width * textScale } ?? frame.width)
                     let height = min(frame.height, size.map { $0.height * textScale } ?? frame.height)
-                    let labelX = layer.fifthSelection ? frame.midX - 279 * frame.width / 576 : frame.midX - width / 2
-                    let labelY = layer.fifthSelection ? frame.midY - 13 * frame.height / 64 : frame.midY - height / 2
+                    let labelX = layer.groupedSelection ? frame.midX - 279 * frame.width / 576 : frame.midX - width / 2
+                    let labelY = layer.groupedSelection ? frame.midY - 13 * frame.height / 64 : frame.midY - height / 2
                     let textFrame = CGRect(x:labelX,y:labelY,width:width,height:height)
                     var labelContext = projectedContext(layer.priority)
                     labelContext.opacity = layerContext.opacity
@@ -11227,9 +12158,59 @@ struct PlayerWindow: View {
         }
     }
 
+    @State private var secondObservedFrames = Set<String>()
+    private func observeSecondWindow(_ frame: PlayerState, override: String? = nil) {
+        let label: String
+        if let override { label = override }
+        else if frame.isWaitingForLoadConfirmation { label = "confirm" }
+        else if frame.status.steps == 0 && frame.status.phase == .waitingForEvent && !frame.isSystemLoadFrame {
+            label = "restored"
+        }
+        else if frame.isSystemLoadFrame && frame.status.phase == .waitingForEvent { label = "menu" }
+        else if frame.canStartFromTitle && frame.status.phase == .waitingForEvent { label = "title" }
+        else if frame.status.phase == .waitingForEvent && frame.messageLayers.contains(where: { $0.isVisible && $0.canvasBounds != nil }) {
+            let active = frame.layers.contains { $0.id == frame.windowSaveButton && $0.opacity == 255 }
+            label = active ? "ready" : "dialogue"
+        } else { return }
+        guard secondObservedFrames.insert(label).inserted else { return }
+        do {
+            guard let slot = currentReplay?.saveURL, let mode = CommandLine.arguments.last, masterGain == 0 else {
+                throw ResourceError.rejected("second_window_check_state")
+            }
+            let buttonRects = frame.layers.filter { frame.titleButtons[$0.id] != nil || frame.stopCallbackButtons[$0.id] != nil ||
+                frame.loadConfirmationButtons[$0.id] != nil || $0.id == frame.windowSaveButton || $0.id == frame.windowLoadButton }
+                .map { "\($0.id)@\(Int($0.bounds.midX)),\(Int($0.bounds.midY))" }
+            let visible = frame.messageLayers.filter { $0.isVisible && $0.canvasBounds != nil }
+            if label == "confirm" {
+                let prompts = visible.filter { $0.backgroundResource?.sourceSHA256 == SecondLocalLaunch.dialogText }
+                guard prompts.count == 1, prompts[0].text != "_", prompts[0].text.count > 1,
+                      frame.loadConfirmationButtons.count == 2 else { throw ResourceError.rejected("second_prompt_missing") }
+            }
+            let digest = Data(visible.map(\.text).joined(separator: "\n").utf8).sha256Hex
+            let pixels = try captureScenePNG(frame, through: .max, showPointerHover: false)
+            let url = slot.deletingLastPathComponent().appendingPathComponent(mode)
+                .appendingPathComponent(label + ".png")
+            try pixels.write(to: url, options: .withoutOverwriting)
+            let record = "second_window=\(label) language=\(frame.secondChinese ? "zh-Hans" : "ja") muted=1 visible=\(NSApp.windows.contains { $0.isVisible }) classes=\(frame.layers.count) rejected=\(frame.unavailableLayers.count) controls=\(buttonRects.joined(separator: "/")) messages=\(visible.count) text=\(digest) frame=\(pixels.sha256Hex)"
+            FileHandle.standardError.write(Data((record + "\n").utf8))
+        } catch {
+            FileHandle.standardError.write(Data("second_window_error=\(error)\n".utf8))
+        }
+    }
+
     private func show(_ next: PlayerState) {
+        if next.second, next.canStartFromTitle, !next.isSystemLoadFrame,
+           let selected = pendingSecondLanguage, (selected == .chinese) == next.secondChinese {
+            pendingSecondLanguage = nil
+            if SecondLocalLaunch.checking {
+                let bank = currentReplay?.saveURL?.lastPathComponent ?? "-"
+                FileHandle.standardError.write(Data("second_language selected=\(selected.rawValue) bank=\(bank)\n".utf8))
+            } else {
+                SecondLocalLaunch.remember(selected)
+            }
+        }
         if next.first, FirstLocalLaunch.isBundled {
-            let language: FirstLanguage = next.firstChinese ? .chinese : .japanese
+            let language: PlayerLanguage = next.firstChinese ? .chinese : .japanese
             if FirstLocalLaunch.isChecking {
                 if next.isWaitingForLoadConfirmation,
                    let prompt = next.messageLayers.first(where: { $0.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface }) {
@@ -11285,6 +12266,7 @@ struct PlayerWindow: View {
                 } catch { issue = "场景音频 · \(error)" }
             }
         }
+        if SecondLocalLaunch.checking { observeSecondWindow(next) }
         #if TITLE05_CHECKS
         if next.fifth, next.isSystemLoadFrame, next.status.phase == .waitingForEvent,
            let folder = ProcessInfo.processInfo.environment["MANGEKYOU_WINDOW_AUDIT"],
@@ -11345,7 +12327,7 @@ struct PlayerWindow: View {
         } else {
             updateCutin(next)
         }
-        if launch != nil {
+        if launch != nil && (!SecondLocalLaunch.isBundled || SecondLocalLaunch.checking) {
             if FifthRoute.selected != nil, next.status.phase == .waiting, next.unavailableLayers.isEmpty,
                next.unavailableLayerCount == 0 && next.unimplementedAnimationCount == 0 { return }
             let canvas = CGRect(x: 0, y: 0, width: PlayerViewport.width, height: PlayerViewport.height)
@@ -11599,14 +12581,14 @@ struct PlayerWindow: View {
             #endif
             let firstSlotCheck = FirstLocalLaunch.isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1" &&
                 (launch?.checkDialogueSaveWrite == true || launch?.openLoadMenu == true)
-            let accelerated = firstSlotCheck || FirstLocalLaunch.checkSettings || FirstLocalLaunch.fastPreview || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
+            let accelerated = !SecondLocalLaunch.checking && (firstSlotCheck || FirstLocalLaunch.checkSettings || FirstLocalLaunch.fastPreview || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
                 launch?.checkExperimentalSaveAdoption == true || launch?.checkQuickSave == true ||
                 launch?.checkQuickLoadConfirmation != nil || launch?.checkStartupBackupResponse != nil ||
-                (launch?.checkTitleQuitResponse != nil && !FifthLocalLaunch.selfCheck && FifthRoute.selected == nil) || launch?.checkAutosaveRecoveryResponse != nil ||
+                (launch?.checkTitleQuitResponse != nil && !FifthLocalLaunch.selfCheck && !SecondLocalLaunch.checking && FifthRoute.selected == nil) || launch?.checkAutosaveRecoveryResponse != nil ||
                 launch?.checkWindowClose != nil ||
                 launch?.checkMacExceptionBackup == true ||
                 launch?.checkApplicationQuit != nil ||
-                (launch?.replayRoute == true && launch?.realtimeRoute != true)
+                (launch?.replayRoute == true && launch?.realtimeRoute != true))
             // These explicit fault probes exercise the legacy rollback boundary.
             let allowSaveAdoption = launch?.checkDialogueSaveAdoption == true || (launch?.checkLoadRecovery != true &&
                 !(launch?.checkDialogueLoad == true && launch?.checkLoadConfirmationSlot != nil))
@@ -11694,6 +12676,280 @@ struct PlayerWindow: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct SecondPulse: Sendable {
+    let count: Int
+    let caption: String
+    let checkpoint: String
+}
+
+extension PlayerSession {
+    fileprivate func secondFlags() -> [Int32] {
+        ["A","B","C","D"].map { (try? machine.value(named:"#Game_" + $0 + "ClearFlag").integer) ?? -1 }
+    }
+
+    /// Remain in this session: commands and route decisions go through the
+    /// same ScriptMachine that the player is using. Never choose a branch.
+    fileprivate func forwardSecond(readOnly: Bool, positions: [UInt64:Double], limit: Int?,
+        present: @MainActor @Sendable (SecondPulse) -> Bool) async throws -> SecondForward.Boundary {
+        guard secondTitle, systemLoadTask == nil, saveDirectory != nil else {
+            throw ResourceError.rejected("second_forward_context")
+        }
+        let previous = machine
+        let oldID = playbackIdentity
+        playbackIdentity = UUID()
+        hostedAudioIDs.removeAll()
+        lastSafeMacExceptionBackupMachine = nil
+        lastSafeMacExceptionBackupSample = nil
+        let clock = ContinuousClock()
+        let start = clock.now
+        var next = clock.now
+        var cancel = false
+        var last = -1
+        do {
+            var forward = try SecondForward(machine:&machine,directory:assets,onlyRead:readOnly,positions:positions)
+            while true {
+                try Task.checkCancellation()
+                let render = clock.now >= next
+                if let limit, forward.messages >= limit { cancel = true }
+                guard let boundary = try forward.advance(&machine,stop:cancel,preview:render) else { continue }
+                if boundary == .sample {
+                    if last != forward.messages {
+                        let caption = machine.visibleStoryDialogueBody ?? ""
+                        let chapter = machine.researchCurrentStoryDialoguePosition?.sourceFile
+                            .split(separator:"/").last.map(String.init) ?? ""
+                        let pulse = SecondPulse(count:forward.messages,caption:caption,checkpoint:chapter)
+                        if await present(pulse) { cancel = true }
+                        last = forward.messages
+                    }
+                    next = clock.now.advanced(by:.milliseconds(110))
+                    continue
+                }
+                try forward.handoff(&machine)
+                if !forward.readKeys.isEmpty, let saveDirectory {
+                    let keys = try ObservedDialogueReadHistory.recordBatch(forward.readKeys,in:saveDirectory)
+                    machine.mergeObservedDialogueReadHistory(keys)
+                }
+                if SecondLocalLaunch.checking {
+                    let seconds = start.duration(to:clock.now) / .seconds(1)
+                    let visits = forward.visits.compactMap { s -> String? in
+                        let file = String(s.split(separator:"/").last ?? "")
+                        return file.hasPrefix("w17_") ? file : nil
+                    }.sorted().joined(separator:",")
+                    let line = "second_fast stop=\(boundary.rawValue) readOnly=\(readOnly) messages=\(forward.messages) steps=\(forward.commands) sources=\(forward.visits.count) finals=\(visits) movies=\(forward.movies.joined(separator:",")) starts=\(forward.starts) transitions=\(forward.transitions) time=\(seconds)"
+                    FileHandle.standardError.write(Data((line+"\n").utf8))
+                }
+                return boundary
+            }
+        } catch {
+            let whereAt = machine.playbackStatus.currentLocation
+            if SecondLocalLaunch.checking {
+                FileHandle.standardError.write(Data("second_fast_failure steps=\(machine.playbackStatus.steps) issue=\(error) source=\(whereAt?.sourceFile ?? "-") line=\(whereAt?.lineNumber ?? 0)\n".utf8))
+            }
+            machine = previous
+            playbackIdentity = oldID
+            throw error
+        }
+    }
+}
+
+extension PlayerWindow {
+    private func verifySecondGalleryAction(_ frame: PlayerState) async throws -> PlayerSession.Input? {
+        let mode = SecondLocalLaunch.checkMode
+        let stage = secondGalleryStep
+        let source = frame.status.currentLocation?.sourceSHA256 ?? ""
+        let title = frame.titleButtonLabels.first { $0.value == "返回" }
+        let controls = frame.stopCallbackButtons
+        func press(_ group: String, _ index: Int32) throws -> PlayerSession.Input {
+            guard let ref = controls.first(where: { $0.value.array==group && $0.value.index==index }),
+                  let picture = frame.layers.first(where:{ $0.id==ref.key }), picture.opacity>0,
+                  !picture.bounds.intersection(CGRect(x:0,y:0,width:1280,height:720)).isEmpty else {
+                throw ResourceError.rejected("second_gallery_unavailable_\(group)_\(index)_\(stage)")
+            }
+            return .scriptButtonClick(x:Int32(picture.bounds.midX),y:Int32(picture.bounds.midY),array:group,index:index)
+        }
+        let marker = "second_gallery_action step=\(stage) source=\(source.prefix(9)) layers=\(frame.layers.count) missing=\(frame.unavailableLayers.count)"
+        FileHandle.standardError.write(Data((marker+"\n").utf8))
+        if let title, let index=frame.titleButtons[title.key], let back=frame.layers.first(where:{ $0.id==title.key }) {
+            return .canvasClick(x:Int32(back.bounds.midX),y:Int32(back.bounds.midY),titleButton:index)
+        }
+        if frame.canStartFromTitle {
+            guard stage>4 else { throw ResourceError.rejected("second_gallery_early_title") }
+            return nil
+        }
+        if mode=="cg-motion" {
+            switch stage {
+            case 2: guard source==SecondTitleProfile.albumSHA else { break };return try press("pagebutton",1)
+            case 3: guard source==SecondTitleProfile.albumSHA else { break };return try press("thumbutton",5)
+            case 4,5,6:
+                guard frame.albumViewer, let session else { break }
+                let receipt=try await session.verifySecondAlbumMotion()
+                FileHandle.standardError.write(Data("second_album_motion step=\(stage) \(receipt)\n".utf8))
+                if stage==4 { return try press("viewbutton",1) }
+                if stage==5 { return try press("viewbutton",3) }
+                return .albumViewerKey(0x1001b)
+            case 7: guard frame.albumViewer else { break };return .albumViewerKey(0x1001b)
+            case 8: guard source==SecondTitleProfile.albumSHA else { break };return try press("button",0)
+            default:break
+            }
+        } else if mode=="cg" {
+            switch stage {
+            case 2:
+                guard source==SecondTitleProfile.albumSHA else { break }
+                return try press("thumbutton",0)
+            case 3: guard frame.albumViewer else { break };return try press("viewbutton",1)
+            case 4: guard frame.albumViewer else { break };return try press("viewbutton",1)
+            case 5: guard frame.albumViewer else { break };return try press("viewbutton",3)
+            case 6: guard frame.albumViewer else { break };return try press("viewbutton",0)
+            case 7: guard frame.albumViewer else { break };return .albumViewerKey(0x1001b)
+            case 8: guard source==SecondTitleProfile.albumSHA else { break };return try press("pagebutton",1)
+            case 9: guard source==SecondTitleProfile.albumSHA else { break };return try press("pagebutton",0)
+            case 10: return try press("button",0)
+            default:break
+            }
+        } else if mode=="music" {
+            guard source==SecondTitleProfile.musicSHA else { throw ResourceError.rejected("second_music_control_lost") }
+            if stage>=3 {
+                try await Task.sleep(for:.milliseconds(300))
+                let songs = audio.filter { audioSources[$0.key]?.sourceFile.lowercased().contains("/music/") == true }
+                // The authored stop command fades the track to zero in 250 ms.
+                // AVAudioPlayer may still run while the script is stopped.
+                for _ in 0..<30 {
+                    if !songs.keys.contains(where: { soundFades[SoundFade(channel:$0,control:.volume)] != nil }) { break }
+                    try await Task.sleep(for:.milliseconds(40))
+                }
+                let playing = songs.filter { $0.value.isPlaying }.count
+                let gain = songs.keys.compactMap { audioGains[$0] }.max() ?? 0
+                let bus = songs.keys.compactMap { categoryGains[$0] }.max() ?? 0
+                let loopState = try await session?.secondMusicLoopFlag() ?? false
+                let mark = songs.keys.compactMap { audioSources[$0]?.sourceSHA256.prefix(12) }.sorted()
+                let time = songs.values.map { $0.currentTime }.max() ?? 0
+                let event = "second_music step=\(stage) playing=\(playing) streams=\(mark.joined(separator:",")) position=\(time) gain=\(gain) bus=\(bus) loop=\(loopState ? 1 : 0)"
+                FileHandle.standardError.write(Data((event+"\n").utf8))
+            }
+            switch stage {
+            case 2: return try press("soundbutton",0)
+            case 3: return try press("controlbutton",2)
+            case 4: return try press("controlbutton",1)
+            case 5: return try press("controlbutton",1)
+            case 6: return try press("controlbutton",3)
+            case 7,8:
+                let code = stage==7 ? "@@!seek" : "@@!volume"
+                guard let bar = frame.soundmodeBarControls.first(where: { $0.callbackName==code && !$0.locked }) else {
+                    throw ResourceError.rejected("second_music_slider_unavailable_\(stage)")
+                }
+                let value = bar.value == bar.maximum / 2 ? bar.maximum / 4 : bar.maximum / 2
+                return .scriptBarValueChange(handle:bar.handle,value:value)
+            case 9: return try press("controlbutton",0)
+            case 10: return try press("button",0)
+            default: break
+            }
+        } else if mode=="memory" || mode=="memory-choice" {
+            switch stage {
+            case 2: guard source==SecondTitleProfile.memorySHA else { break }; return try press("pagebutton",1)
+            case 3: guard source==SecondTitleProfile.memorySHA else { break }; return try press("pagebutton",0)
+            case 4: guard source==SecondTitleProfile.memorySHA else { break }; return try press("thumbutton",mode=="memory-choice" ? 5 : 0)
+            case 5:
+                guard frame.secondCanAdvance, frame.messageLayers.contains(where: { $0.isVisible && $0.canvasBounds != nil }) else {
+                    throw ResourceError.rejected("second_memory_no_story")
+                }
+                pendingForward = false
+                return .timerTick
+            case 6 where mode=="memory-choice":
+                let controls = frame.layers.filter { frame.choiceButtons[$0.id] != nil && $0.opacity > 0 }
+                let hitCount = controls.filter { button in
+                    let center = CGPoint(x:button.bounds.midX, y:button.bounds.midY)
+                    return button.secondSelection && button.choiceTransition?.alpha == 255 &&
+                        abs(center.x - 640) <= 1 && button.containsInteractivePoint(center) &&
+                        controls.filter { $0.containsInteractivePoint(center) }.count == 1
+                }.count
+                guard frame.waitingForChoice, frame.choices == [0,1], controls.count == 2, hitCount == 2,
+                      frame.choices.allSatisfy({ frame.choiceText[$0]?.isEmpty == false }) else {
+                    throw ResourceError.rejected("second_replay_choice_missing")
+                }
+                let labels = frame.choices.map { Data((frame.choiceText[$0] ?? "").utf8).sha256Hex }
+                FileHandle.standardError.write(Data("second_memory_choice value=1 centered=\(hitCount) labels=\(labels.joined(separator:",")) drawn=\(controls.count)\n".utf8))
+                return .choice(1)
+            case 7 where mode=="memory-choice":
+                guard frame.secondCanAdvance else { throw ResourceError.rejected("second_replay_did_not_resume") }
+                pendingForward = false
+                return .timerTick
+            case 6,8: guard source==SecondTitleProfile.memorySHA else { break };return try press("button",0)
+            default: break
+            }
+        }
+        throw ResourceError.rejected("second_gallery_unexpected_step_\(stage)")
+    }
+
+    private func requestSecondForward(readOnly: Bool) {
+        guard SecondLocalLaunch.isBundled, session != nil, video == nil, !showingHistory, !secondAdvancing,
+              let frame = state, frame.secondCanAdvance else { return }
+        if runningIdleTimer {
+            deferredSecondControl = .forward(readOnly)
+            return
+        }
+        guard work == nil else { return }
+        pendingForward = readOnly
+        send(.timerTick)
+    }
+
+    private func cancelSecondForward() {
+        if secondAdvancing { stopRequested = true }
+    }
+
+    private func performSecondForward(_ session: PlayerSession, readOnly: Bool) async throws {
+        // Keep user-initiated work responsive when the window is covered.
+        // Release the activity at the next choice, on cancel and on error.
+        let process = ProcessInfo.processInfo
+        let activity = process.beginActivity(options:.userInitiatedAllowingIdleSystemSleep,
+                                             reason:"Second title interactive fast-forward")
+        defer { process.endActivity(activity) }
+        secondAdvancing = true
+        stopRequested = false
+        secondMessageCount = 0
+        secondCaption = ""
+        secondInfo = nil
+        defer { secondAdvancing = false; secondCaption = ""; stopRequested = false }
+        let positions = audio.mapValues { max(0,$0.currentTime) }
+        stopAudio()
+        let automaticStop = SecondLocalLaunch.checking && ["interrupt","skip-save"].contains(SecondLocalLaunch.checkMode) ? 17 : nil
+        let outcome = try await session.forwardSecond(readOnly:readOnly,positions:positions,limit:automaticStop) { pulse in
+            self.secondMessageCount = pulse.count
+            self.secondCaption = pulse.caption
+            return self.stopRequested || self.session !== session
+        }
+        if outcome == .unread {
+            secondInfo = "已到未读内容"
+            Task {
+                try? await Task.sleep(for:.seconds(2))
+                if self.secondInfo == "已到未读内容" { self.secondInfo = nil }
+            }
+        }
+    }
+
+    @ViewBuilder private var secondForwardView: some View {
+        if secondAdvancing {
+            ZStack {
+                Color.black.opacity(0.48).contentShape(Rectangle()).onTapGesture { cancelSecondForward() }
+                VStack(alignment:.leading,spacing:12) {
+                    HStack(spacing:12) {
+                        Image(systemName:"forward.fill").foregroundStyle(.cyan)
+                        Text(stopRequested ? "正在停止…" : "快进中").font(.headline)
+                        Spacer(minLength:24)
+                        Text("已推进 \(secondMessageCount) 句").monospacedDigit().foregroundStyle(.secondary)
+                        Button("停止",action:cancelSecondForward).keyboardShortcut(.cancelAction)
+                    }
+                    Text(secondCaption).lineLimit(2).font(.system(size:17)).frame(maxWidth:.infinity,minHeight:50,alignment:.leading)
+                }
+                .padding(20).frame(maxWidth:590)
+                .background(.ultraThinMaterial,in:RoundedRectangle(cornerRadius:16)).padding()
+            }
+        } else if let secondInfo {
+            Text(secondInfo).padding(.vertical,10).padding(.horizontal,18)
+                .background(.regularMaterial,in:Capsule()).allowsHitTesting(false)
         }
     }
 }

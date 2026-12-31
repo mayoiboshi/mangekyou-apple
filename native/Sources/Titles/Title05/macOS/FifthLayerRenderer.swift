@@ -170,22 +170,11 @@ final class FifthLayerRenderer {
     }
 
     static func shouldOmit(_ layer: ScriptMachine.StaticImageLayer, recipe: ScriptImageRecipe,
-                           moviePrepared: Bool, machine: ScriptMachine,
                            messages: [ScriptMachine.MessageTextLayer], textEffect: Bool) -> Bool {
-        // Only the movie object owned by the prepared video view bypasses raster decoding.
-        if moviePrepared, layer.isTheoraResource,
-           let request = machine.moviePlaybackRequest, layer.resource == request.resource {
-            let owners = machine.theoraObjectSnapshots.filter {
-                $0.enabled && $0.sourceFile == request.resource.sourceFile && $0.placement == request.placement
-            }
-            if owners.count == 1, owners[0].id == layer.id { return true }
-        }
-        // The unbound V11 text, portrait and choice objects contain sample images.
+        // The unbound V11 text and portrait objects contain sample images.
         if textEffect, layer.priority == 1109,
            layer.boundTextureLocations.isEmpty, layer.boundRasterPreview == nil,
            !messages.contains(where: { $0.id == layer.id && $0.isVisible }) { return true }
-        if isUnboundPortrait(layer, recipe: recipe) { return true }
-        return FifthChoiceMotion(layer) != nil && recipe.embeddedTexture(layer.resource, slot: 0)?.location.rangeSHA256 ==
-            "61ae34b4f81013fb72105d737736d5326b5a29848df4e2690be17f8e4d7b00c5"
+        return isUnboundPortrait(layer, recipe: recipe)
     }
 }

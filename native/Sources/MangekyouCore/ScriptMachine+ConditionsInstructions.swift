@@ -27,8 +27,17 @@ extension ScriptMachine {
     mutating func queryVariable(_ step: inout ScriptStep) throws {
         let record = step.record
         try record.arity(1)
-        guard case .name(let name) = try ScriptExpression.parse(record.field(0))
-        else { throw ResourceError.rejected("variable_exists_requires_bare_name") }
+        let name: String
+        switch try ScriptExpression.parse(record.field(0)) {
+        case .name(let base):
+            name = base
+        case .indexed(let base, .literal("0")) where step.storage.isTitle02:
+            // include_route.s:144 probes the first element before declaring
+            // both route arrays. Every live binding has at least one element.
+            name = base
+        default:
+            throw ResourceError.rejected("variable_exists_requires_bare_name")
+        }
         if step.storage.selectsPrimaryScriptSource, let restored = savedExecutionCandidate, isLinkedLogTask {
             // 0x6b157f queries the selected instance; 0x6b15a9 sets the caller's result.
             step.storage.clearResultBindings()
@@ -84,7 +93,11 @@ extension ScriptMachine {
                 evaluated = .integer(1)
                 continue
             }
-            let expression = try calculationExpression(raw)
+            // Inferred for the two ?skp checks in this edition's custom
+            // callback. A bare bang remains invalid in the general parser.
+            let skipFlagCheck = candidate.isTitle02 && command == "if" && raw == "ResultInt[0]==!"
+                && record.location.sourceFile.hasSuffix("/avg/imoscripter_custom.s")
+            let expression = try calculationExpression(skipFlagCheck ? "ResultInt[0]==1" : raw)
             if command == "if", case .binary("=",_,_) = expression { throw ResourceError.rejected("assignment_condition_outside_profile") }
             // Carry an already verified sound reference through a
             // direct alias copy; never evaluate an index twice.
@@ -98,7 +111,7 @@ extension ScriptMachine {
             var observedImage: (text: String, handle: UInt64)?
             var observedSound: (index: Int32, handle: UInt64)?
             // Capturing a copy permits a single atomic command commit; not original-engine error behavior.
-            evaluated = try expression.evaluate(read: { name in
+            evaluated = try expression.evaluate(secondTitleComparisons: candidate.isTitle02, read: { name in
                 let value = try candidate.read(name)
                 if asciiLower(name) == directName, case .object(let handle) = value,
                    let index = candidate.recordedSoundAliasIndex(source: name, index: 0, handle: handle) {

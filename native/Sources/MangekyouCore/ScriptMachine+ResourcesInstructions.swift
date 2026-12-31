@@ -1,10 +1,10 @@
 import Foundation
 
 extension ScriptMachine {
-    mutating func loadBarResources(_ step: inout ScriptStep, firstConfiguration: Bool = false, firstLog: Bool = false) throws {
+    mutating func loadBarResources(_ step: inout ScriptStep, configuration: Bool = false, firstLog: Bool = false) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
-        try record.arity(firstConfiguration || firstLog ? 3 : 4)
+        try record.arity(configuration || firstLog ? 3 : 4)
         guard entryScope.count == 1,
               let handle = entryScope.first, step.storage.bars[handle] != nil,
               var activeRepository = step.repository, let imageLoader else {
@@ -14,14 +14,14 @@ extension ScriptMachine {
         func barOperand(_ slot: Int) throws -> ScriptValue {
             try record.readOperand(slot, in: step.storage, rejectingMutation: "mutating_bar_operand")
         }
-        // The first layout uses l(knob, rail, 0); l2 adds a progress texture.
+        // The first two titles use l(knob, rail, 0); l2 adds a progress texture.
         var values = try record.fields.indices.map { try barOperand($0) }
         if firstLog {
             guard case .string(let thumb) = values[0], asciiLower(thumb) == "scroll_button.b",
                   case .string(let rail) = values[1], asciiLower(rail) == "scroll_bar_log.b",
                   values[2].integer == 1 else { throw ResourceError.rejected("first_log_scrollbar_shape") }
             values.insert(.string(""), at: 2)
-        } else if firstConfiguration {
+        } else if configuration {
             guard case .string(let thumb) = values[0], asciiLower(thumb) == "scroll_button.b",
                   case .string(let rail) = values[1], ["scroll_bar_s.b", "scroll_bar.b"].contains(asciiLower(rail)),
                   values[2].integer == 0 else { throw ResourceError.rejected("first_configuration_bar_shape") }
@@ -49,6 +49,11 @@ extension ScriptMachine {
             }
             references[index] = ScriptLocation(sourceFile: reference.sourceFile, sourceSHA256: reference.sourceSHA256,
                 byteOffset: 0, byteLength: data.count, rangeSHA256: data.sha256Hex, lineNumber: 1)
+        }
+        if configuration && step.storage.isTitle02 {
+            guard references[0]?.sourceSHA256 == SecondTitleProfile.configKnobSHA,
+                  let track = references[1], let width = SecondTitleProfile.configTracks[track.sourceSHA256],
+                  hitTrackSize == SIMD2(width,32) else { throw ResourceError.rejected("second_slider_identity") }
         }
         var bar = ScriptStorage.BarObject(resources: references, resourceLoadMode: mode)
         bar.hitTrackSize = hitTrackSize
@@ -80,8 +85,13 @@ extension ScriptMachine {
             throw ResourceError.rejected("image_binding_requires_single_scope")
         }
         defer { step.repository = activeRepository }
+        // inferred title-02: avg/imoscripter_image.s:332 binds rep0..3 on an
+        // allocated image whose "file" was not set (no base resource loaded).
+        // Layer binding on an image object does not require a base container.
         let imageBinding = command == "li" && step.storage.images[handle] != nil
-        guard let container = step.storage.buttonResources[handle] ?? (imageBinding ? step.storage.images[handle]?.resource : nil) else {
+        let container = step.storage.buttonResources[handle]
+            ?? (imageBinding ? step.storage.images[handle]?.resource : nil)
+        guard (step.storage.isTitle02 && imageBinding) || container != nil else {
             throw ResourceError.rejected("button_image_binding_requires_loaded_scope")
         }
         func operand(_ slot: Int) throws -> ScriptValue {
@@ -97,7 +107,10 @@ extension ScriptMachine {
         if imageBinding, path.isEmpty || path == "@" {
             step.storage.images[handle]?.boundImages.removeValue(forKey: slot)
             step.storage.images[handle]?.boundImageNames.removeValue(forKey: slot)
-            step.storage.images[handle]?.clearedBoundImages.insert(slot)
+            // A clear hides a container's embedded default. Title 02 also
+            // clears unused, unbacked images, which have no default to hide.
+            if container != nil { step.storage.images[handle]?.clearedBoundImages.insert(slot) }
+            else { step.storage.images[handle]?.clearedBoundImages.remove(slot) }
             step.action = "image_slot_release_candidate"
             return
         }
@@ -111,7 +124,7 @@ extension ScriptMachine {
             let key = Data(logical.dropFirst(saveImagePrefix.count).dropLast(4).utf8)
             guard let thumbnail = step.storage.sessionSaveThumbnails[key] else {
                 guard step.storage.sessionSaveMetadata[key] != nil,
-                      asciiLower(container.sourceFile).hasSuffix("/script/saveload/thumimage.b") else {
+                      asciiLower(container?.sourceFile ?? "").hasSuffix("/script/saveload/thumimage.b") else {
                     throw ResourceError.rejected("save_thumbnail_binding_unavailable")
                 }
                 step.storage.images[handle]?.boundImages.removeValue(forKey: slot)
@@ -125,7 +138,7 @@ extension ScriptMachine {
             step.action = "session_save_thumbnail_bind_candidate"
             return
         }
-        if command == "li", let range = try imageMemberLookup?(container, path) {
+        if command == "li", let container, let range = try imageMemberLookup?(container, path) {
             let member = ScriptLocation(sourceFile: container.sourceFile,sourceSHA256: container.sourceSHA256,
                 byteOffset: range.offset,byteLength: range.length,rangeSHA256: range.sha256,lineNumber: 1)
             step.resourceLocation = member

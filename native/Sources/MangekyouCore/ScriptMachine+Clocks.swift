@@ -5,6 +5,10 @@ extension ScriptMachine {
         guard timerReturn == nil, phase == .ready || phase == .waiting || phase == .waitingForEvent,
               let handle = storage.timers.keys.sorted().first(where: {
                   guard let timer = storage.timers[$0], timer.enabled, timer.callback != nil else { return false }
+                  // inferred: a zero interval timer becomes due after one tick
+                  // has been charged by advanceTimerClock (second title
+                  // Script\Title\main.s:172-173); it is not due at enable time.
+                  if timer.interval == 0 { return timer.elapsed > 0 }
                   return timer.elapsed >= timer.interval
               }), let timer = storage.timers[handle], let callback = timer.callback else { return false }
         guard storage.frames.count < maximumFrames, timer.argument.isEmpty else {
@@ -270,7 +274,10 @@ extension ScriptMachine {
     package mutating func advanceTimerClock(ticks: Int32) {
         guard ticks > 0 else { return }
         for (handle, var timer) in storage.timers {
-            let elapsed = timer.enabled ? timer.elapsed + min(ticks, timer.interval - timer.elapsed) : 0
+            // inferred: interval 0 behaves as a one-tick period (second title
+            // Script\Title\main.s:172-173); the bound only changes for that case.
+            let capacity = timer.interval == 0 ? 1 : timer.interval
+            let elapsed = timer.enabled ? timer.elapsed + min(ticks, capacity - timer.elapsed) : 0
             if elapsed != timer.elapsed {
                 timer.elapsed = elapsed
                 storage.timers[handle] = timer

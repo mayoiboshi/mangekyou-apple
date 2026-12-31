@@ -33,6 +33,9 @@ extension ScriptMachine {
             }
             scalars.savedTextureData = savedTextureData
             scalars.configuration = step.storage.configuration
+            // The script dialect belongs to this verified installation;
+            // a resumed frame must use the same condition parser as its caller.
+            scalars.isTitle02 = step.storage.isTitle02
             // These are live registrations, not paths from the save payload.
             // Preserve the exact optional lock so unknown state still rejects.
             scalars.fileLogPaths = step.storage.fileLogPaths
@@ -120,7 +123,7 @@ extension ScriptMachine {
         // must survive adoption even when it is not currently drawn.
         if saveResumeBoundary?.globalImageIdentityIssue == nil,
            let image = summary.imagePayloads.first(where: {
-               ($0.imageSource != nil || !$0.textureSlots.isEmpty) &&
+               ($0.imageSource != nil || !$0.textureSlots.isEmpty) && !media.unbackedClears.contains($0.decodedOffset) &&
                    savedVisualResources[$0.decodedOffset] == nil
            }) {
             let reason = image.drawGate != 0

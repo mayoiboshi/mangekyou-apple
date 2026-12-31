@@ -29,6 +29,39 @@ extension ScriptMachine {
         step.action = "image_skip_clock_candidate"
     }
 
+    /// inferred title-02: avg/imoscripter_chara.s:571 uses `?p4` and reads
+    /// ResultInt[0..9] as x,y,depth,scaleX,scaleY,scaleZ,rotX,rotY,rotZ,priority.
+    /// That is the operand order accepted by `p4` (placeExtended).
+    mutating func queryExtendedPlacement(_ step: inout ScriptStep) throws {
+        let entryScope = try step.storage.requireTableScope()
+        let record = step.record
+        try record.arity(0)
+        guard entryScope.count == 1, let handle = entryScope.first,
+              let image = step.storage.images[handle] else {
+            throw ResourceError.rejected("extended_position_query_requires_image_scope")
+        }
+        guard let placement = image.placement, placement.count == 3 else {
+            throw ResourceError.rejected("image_position_requires_placement")
+        }
+        guard (step.storage.placementTransitions[handle]?.elapsed ?? 0) == 0 else {
+            throw ResourceError.rejected("intermediate_motion_position_outside_profile")
+        }
+        let transform = image.transform
+        let scale = transform?.scale ?? [100, 100, 100]
+        let rotation = transform?.rotation ?? [0, 0, 0]
+        guard scale.count == 3, rotation.count == 3 else {
+            throw ResourceError.rejected("extended_position_query_shape")
+        }
+        step.storage.clearResultBindings()
+        try step.storage.setConfigResultArray([
+            .integer(placement[0]), .integer(placement[1]), .integer(transform?.depth ?? 0),
+            .integer(scale[0]), .integer(scale[1]), .integer(scale[2]),
+            .integer(rotation[0]), .integer(rotation[1]), .integer(rotation[2]),
+            .integer(placement[2])
+        ], string: false)
+        step.action = "extended_image_position_query_candidate"
+    }
+
     mutating func placeExtended(_ step: inout ScriptStep) throws {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
@@ -324,6 +357,9 @@ extension ScriptMachine {
                 step.action = "sound_empty_playback_ignored_candidate"
                 return
             }
+            let previous = step.storage.soundChannels[stream]
+            replacedStreamStartStep = step.storage.isTitle02 && previous?.playing == true
+                ? previous?.playbackStartStep : nil
             // 0x6b51aa tests for exactly one, and 0x573648
             // translates that flag to the indefinite loop count.
             step.storage.soundChannels[stream]?.loopRequest = loop == 1 ? -1 : 0

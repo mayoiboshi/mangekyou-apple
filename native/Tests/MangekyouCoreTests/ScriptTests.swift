@@ -80,6 +80,27 @@ final class ScriptTests: XCTestCase {
         XCTAssertNil(generatorMachine.stopReason)
     }
 
+    func testSecondTitleSaveMenuSubstitutionSpecification() throws {
+        let text = "[rb,Ann,voice] text [pc,字幕] [ruby]"
+        let speaker = try ScriptRegexSubstitution.replaceExpression(
+            #"s/\[rb,([^,]+),[^,]+\]/$1/gk"#, input: text)
+        XCTAssertEqual(speaker, "Ann text [pc,字幕] [ruby]")
+        let ruby = try ScriptRegexSubstitution.replaceExpression(
+            #"s/\[pc,([^\]]+)\]/$1/gk"#, input: speaker)
+        XCTAssertEqual(ruby, "Ann text 字幕 [ruby]")
+        let tags = try ScriptRegexSubstitution.replaceExpression(
+            #"s/\[([^\]]*).*?\]//gk"#, input: ruby)
+        XCTAssertEqual(tags, "Ann text 字幕 ")
+        XCTAssertThrowsError(try ScriptRegexSubstitution.replaceExpression(
+            "s/.*/$0/g", input: text))
+
+        let machine = try run(#"""
+        \bsub,"s/\[rb,([^,]+),[^,]+\]/$1/gk","[rb,Ann,voice] text"
+        """#)
+        XCTAssertNil(machine.stopReason)
+        XCTAssertEqual(try machine.value(named: "ResultStr"), .string("Ann text"))
+    }
+
     func testSaveMenuRegexSubstitutionsHandleSpeakerRubyAndTags() throws {
         let text = "[RB,Ann,voice] text [PC,字幕] [ruby]"
         let speaker = try ScriptRegexSubstitution.replace(input: text,
@@ -194,6 +215,28 @@ final class ScriptTests: XCTestCase {
         for name in ["Int0", "Int1", "Int2", "Int3"] {
             XCTAssertEqual(try machine.value(named: name), .integer(0))
         }
+    }
+
+    func testDialogueLogReverseQueryClearsMissingIndexAndReadsThreeStrings() throws {
+        let machine = try run(#"""
+        \gvar,str,Name,Text,Voice,AfterStr
+        \gvar,int,Count,AfterInt
+        \scp,log
+        \a,"Ann","Line","voice.ogg"
+        \a,"Bob","Second","v2.ogg"
+        \?o,0
+        \cal,Name=ResultStr[0],Text=ResultStr[1],Voice=ResultStr[2]
+        \cal,Count=ResultInt[0]
+        \?o,5
+        \cal,AfterStr=ResultStr[0],AfterInt=ResultInt[0]
+        \wait,1
+        """#)
+        XCTAssertEqual(machine.phase, .waiting)
+        XCTAssertEqual(try machine.value(named: "Name"), .string("Bob"))
+        XCTAssertEqual(try machine.value(named: "Text"), .string("Second"))
+        XCTAssertEqual(try machine.value(named: "Voice"), .string("v2.ogg"))
+        XCTAssertEqual(try machine.value(named: "AfterStr"), .string(""))
+        XCTAssertEqual(try machine.value(named: "AfterInt"), .integer(0))
     }
 
     func testSystemTaskInheritsAndReturnsDialogueLogState() {
@@ -482,6 +525,11 @@ final class ScriptTests: XCTestCase {
         XCTAssertThrowsError(try ScriptStorage.MessageObject.parseOutput("[n,-1]"))
         XCTAssertEqual(try ScriptStorage.MessageObject.parseOutput("[n,0]"),
                        [.directive(name: "n", operands: [])])
+    }
+
+    func testZeroOperandFontDirectiveResetsSlot() throws {
+        let output = try ScriptStorage.MessageObject.parseOutput("[f,6]０[f]")
+        XCTAssertEqual(output, [.directive(name: "f", operands: [6]), .text("０"), .directive(name: "f", operands: [])])
     }
 
     func testZeroOffsetPositionDirectiveFromConfigPreview() throws {

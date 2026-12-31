@@ -111,12 +111,17 @@ extension ScriptStorage {
             (-256...256).contains(position) && ((duration > 0 && delay == 0) || stationaryImmediate)
         sound.panInvariantPlaybackStep = sound.panControlIsInvariant ? sound.playbackStartStep : nil
         sound.panInvariantDiagnostic = sound.panControlIsInvariant ? nil : diagnostic
+        // A repeated start may restate a pan ramp before an audio host
+        // has taken it. Never reuse the start after issuing a control token.
+        let repeated = isTitle02 && sound.panChangePending && sound.panControlToken == nil &&
+            oldPan?.position == position && oldPan?.delay == 0 && delay == 0 &&
+            (oldPan?.duration == 0 || (sound.savedPanBaseline != nil && oldPan?.duration == duration))
         sound.panRequest = (position, duration, delay)
         if let stoppedDelayFrames, let stoppedBaseline, (-256...256).contains(position) {
             sound.savedPanBaseline = stoppedBaseline
             sound.savedPanDelayOperands = (Int32(bitPattern: (Float(position) / 256).bitPattern), 0)
             sound.stoppedStreamPanDelayFrames = stoppedDelayFrames
-        } else if !sound.playing, sound.resource != nil, duration > 0,
+        } else if !sound.playing || repeated, sound.resource != nil, duration > 0,
                   let stoppedBaseline, (-256...256).contains(stoppedBaseline), (-256...256).contains(position) {
             // The first player starts at the last stationary pan, then owns
             // the pending ramp. Saved delayed-control fields stay separate.

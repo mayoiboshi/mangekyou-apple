@@ -57,7 +57,7 @@ enum FifthMediaTools {
     }
 
     static func configure(_ process: Process, decoder: URL) {
-        guard FifthLocalLaunch.isBundled || FirstLocalLaunch.isBundled else { return }
+        guard BundledPlayer.active else { return }
         var env = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         env["DYLD_LIBRARY_PATH"] = libraryFolders(decoder).map(\.path).joined(separator: ":")

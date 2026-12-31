@@ -3,9 +3,25 @@ import Foundation
 import CoreGraphics
 import ImageIO
 @testable import MangekyouCore
-import MangekyouMedia
+@testable import MangekyouMedia
 
 final class ResourceTests: XCTestCase {
+    func testSubtractiveRainSaturatesWeightedLanesWithoutChangingAdditiveBlend() {
+        let pixel = SIMD4<UInt8>(64, 30, 255, 128)
+        let target = SIMD4<UInt8>(250, 25, 70, 255)
+        for (mode, expected) in [
+            (TextureQuadRaster.Blend.subtractive, SIMD4<UInt8>(218, 10, 0, 191)),
+            (.additive, SIMD4<UInt8>(255, 40, 198, 255)),
+        ] {
+            let quad = TextureQuadRaster(pixels: [[pixel]],
+                vertices: [.zero, SIMD2(1, 0), SIMD2(1, 1), SIMD2(0, 1)],
+                opacity: 255, blend: mode, multiplierRGB: 0xffffff)
+            var canvas = [[target]]
+            XCTAssertTrue(quad.draw(canvas: &canvas))
+            XCTAssertEqual(canvas[0][0], expected)
+        }
+    }
+
     func testPlaybackCacheRefreshesHitsAndRejectsInvalidCosts() {
         var cache = PlaybackCache<String, Int>(byteLimit: Int.max, entryLimit: 2)
         cache.insert(1, for: "first", cost: 1)

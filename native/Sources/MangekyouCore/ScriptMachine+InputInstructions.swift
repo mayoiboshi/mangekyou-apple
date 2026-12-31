@@ -48,8 +48,10 @@ extension ScriptMachine {
         let albumPointerCycle =
             (record.location.sourceFile == "data7.pack/script/albummode/viewfunction.s" ||
              record.location.sourceFile == "data8.pack/script/albummode/viewfunction.s") &&
-            record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
-            record.location.lineNumber == 299
+            ((record.location.sourceSHA256 == "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8" &&
+              record.location.lineNumber == 299) ||
+             (step.storage.isTitle02 && record.location.sourceSHA256 == SecondTitleProfile.viewerSHA &&
+              record.location.lineNumber == 283))
         if !isLinkedLogTask && !albumPointerCycle { try record.arity(2) }
         let keys = try record.fields.indices.map { try record.field($0) }
         let standardKeys = keys == ["$10002", "$1001B"]

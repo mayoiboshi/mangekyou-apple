@@ -90,11 +90,12 @@ public indirect enum ScriptExpression: Sendable {
         }
     }
 
-    public func evaluate(read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
+    public func evaluate(secondTitleComparisons: Bool = false,
+                         read: (String) throws -> ScriptValue, write: (String, ScriptValue) throws -> Void,
                          readIndexed: ((String, Int32) throws -> ScriptValue)? = nil,
                          writeIndexed: ((String, Int32, ScriptValue) throws -> Void)? = nil) throws -> ScriptValue {
         func evaluateChild(_ expression: ScriptExpression) throws -> ScriptValue {
-            try expression.evaluate(read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
+            try expression.evaluate(secondTitleComparisons: secondTitleComparisons, read: read, write: write, readIndexed: readIndexed, writeIndexed: writeIndexed)
         }
         func indexValue(_ expression: ScriptExpression) throws -> Int32 {
             let value = try evaluateChild(expression)
@@ -155,6 +156,17 @@ public indirect enum ScriptExpression: Sendable {
             }
             if case .object(let left) = av, case .object(let right) = bv, op == "==" || op == "!=" {
                 return .integer((op == "==" ? left == right : left != right) ? 1 : 0)
+            }
+            // The second title compares ExtraMode with an integer and a
+            // character result with empty text. Keep these conversions out
+            // of the shared strict expression dialect.
+            if secondTitleComparisons, op == "==" || op == "!=" {
+                switch (av, bv) {
+                case (.integer(let number), .string(let text)), (.string(let text), .integer(let number)):
+                    let equal = Self.integerTextCache(text).map { $0 == number } ?? (text == String(number))
+                    return .integer((op == "==" ? equal : !equal) ? 1 : 0)
+                default: break
+                }
             }
             guard let left = av.integer, let right = bv.integer else { throw ResourceError.rejected("unverified_string_or_object_operator") }
             let value: Int32

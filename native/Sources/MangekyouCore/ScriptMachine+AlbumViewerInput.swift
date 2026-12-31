@@ -11,9 +11,11 @@ extension ScriptMachine {
         }
         let sha = "bd2f6bd7af440ce72de0a34f11f1b6495279ca138dd1a246aa58f52e2bb84ad8"
         guard [0x1001b, 0x400f0, 0x400f1].contains(key), pendingAlbumViewerKey == nil,
-              let site = playbackStatus.currentLocation, site.sourceSHA256 == sha, site.lineNumber == 199,
-              let callback = researchStopCallbackLocation, callback.sourceSHA256 == sha,
-              callback.lineNumber == 285 else {
+              let site = playbackStatus.currentLocation, let callback = researchStopCallbackLocation,
+              callback.sourceSHA256 == site.sourceSHA256,
+              (site.sourceSHA256 == sha && site.lineNumber == 199 && callback.lineNumber == 285) ||
+                (storage.isTitle02 && site.sourceSHA256 == SecondTitleProfile.viewerSHA &&
+                    site.lineNumber == 183 && callback.lineNumber == 269) else {
             throw ResourceError.rejected("album_viewer_key_outside_profile")
         }
         try dispatchStopCallback()
