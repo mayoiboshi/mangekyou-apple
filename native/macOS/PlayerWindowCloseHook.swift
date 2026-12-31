@@ -115,6 +115,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
                 previousDelegate = window.delegate
                 attachedWindow = window
                 window.delegate = self
+                #if !TITLE03_DESKTOP
                 if let run = FifthRoute.selected, let screen = window.screen ?? NSScreen.main {
                     let frame = screen.visibleFrame
                     let x = run.slot % 2 == 0 ? frame.minX : frame.maxX - window.frame.width
@@ -123,6 +124,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
                     FifthRoute.record("window", ["width": window.frame.width,"height":window.frame.height,
                         "slot":run.slot,"screen":true])
                 }
+                #endif
             }
             applyDisplayConfigurationRequest()
             if (probeClose || probeApplicationQuit), !didProbe {

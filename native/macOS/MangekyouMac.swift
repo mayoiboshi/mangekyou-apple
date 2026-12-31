@@ -92,6 +92,7 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         return launch
     }
 
+    #if !TITLE03_DESKTOP
     static func validateDirectGame(_ url: URL) throws {
         let original = try SafeDirectory(url)
         do {
@@ -125,6 +126,7 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         ]) else { throw LibraryError.decoderUnavailable }
         return launch
     }
+    #endif
 }
 
 private enum LibraryError: LocalizedError {
@@ -161,11 +163,15 @@ private enum LibraryError: LocalizedError {
             defer { validating = false }
             do {
                 try await Task.detached(priority: .userInitiated) {
+                    #if TITLE03_DESKTOP
+                    try LocalPlaybackProfile.load().validateGame(url, verifyContents: true)
+                    #else
                     do {
                         try LocalPlaybackProfile.load().validateGame(url, verifyContents: true)
                     } catch LibraryError.profileUnavailable {
                         try LocalPlaybackProfile.validateDirectGame(url)
                     }
+                    #endif
                 }.value
                 game = url
                 UserDefaults.standard.set(url, forKey: "library.importedGame")
@@ -178,11 +184,15 @@ private enum LibraryError: LocalizedError {
     func prepareLaunch() -> Bool {
         guard let game, !validating else { return false }
         do {
+            #if TITLE03_DESKTOP
+            launch = try LocalPlaybackProfile.load().launch(game: game)
+            #else
             do {
                 launch = try LocalPlaybackProfile.load().launch(game: game)
             } catch LibraryError.profileUnavailable {
                 launch = try LocalPlaybackProfile.directLaunch(game: game)
             }
+            #endif
             return true
         } catch {
             issue = error.localizedDescription
@@ -198,6 +208,10 @@ private enum LibraryError: LocalizedError {
     private let launch: PlayerLaunch?
 
     init() {
+        #if TITLE03_DESKTOP
+        let checking = ThirdDesktop.check != nil
+        if checking { NSWindow.allowsAutomaticWindowTabbing = false }
+        #else
         #if TITLE05_CHECKS
         let checking = true
         #else
@@ -207,12 +221,24 @@ private enum LibraryError: LocalizedError {
             NSWindow.allowsAutomaticWindowTabbing = false
             FifthRouteActivity.begin()
         }
+        #endif
         if checking {
             var options = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
             options["player.isMuted"] = true
             options["player.masterVolume"] = 0.0
             UserDefaults.standard.setVolatileDomain(options, forName: UserDefaults.argumentDomain)
         }
+        #if TITLE03_DESKTOP
+        let arguments: [String]
+        do {
+            arguments = try ThirdDesktop.bundled ? ThirdDesktop.arguments() : Array(CommandLine.arguments.dropFirst())
+        } catch {
+            FileHandle.standardError.write(Data("third_player_setup_error=\(error)\n".utf8))
+            exit(64)
+        }
+        launch = PlayerLaunch(arguments: arguments)
+        if ThirdDesktop.bundled && launch == nil { exit(66) }
+        #else
         let arguments = Array(CommandLine.arguments.dropFirst())
         if FirstLocalLaunch.isBundled && !checking {
             do {
@@ -232,6 +258,7 @@ private enum LibraryError: LocalizedError {
             launch = PlayerLaunch(arguments: arguments)
         }
         if (FifthLocalLaunch.selfCheck || SecondLocalLaunch.checking || FifthRoute.selected != nil) && launch == nil { exit(66) }
+        #endif
         if !BundledPlayer.active, launch == nil, arguments.contains(where: { $0.hasPrefix("--") }) {
             let usage = "试玩启动参数无效。请提供绝对路径，并确认 ffmpeg 可执行。\n"
             FileHandle.standardError.write(Data(usage.utf8))
@@ -239,22 +266,24 @@ private enum LibraryError: LocalizedError {
         }
     }
 
+    private var windowName: String {
+        #if TITLE03_DESKTOP
+        ThirdDesktop.bundled ? ThirdDesktop.title : (launch == nil ? "游戏库" : "万華鏡")
+        #else
+        FirstLocalLaunch.isBundled ? FirstLocalLaunch.displayName : SecondLocalLaunch.isBundled ? SecondLocalLaunch.displayName : (FifthLocalLaunch.isBundled ? FifthTitle.displayName : (launch == nil ? "游戏库" : "万華鏡"))
+        #endif
+    }
+
     var body: some Scene {
-        WindowGroup(FirstLocalLaunch.isBundled ? FirstLocalLaunch.displayName : SecondLocalLaunch.isBundled ? SecondLocalLaunch.displayName : (FifthLocalLaunch.isBundled ? FifthTitle.displayName : (launch == nil ? "游戏库" : "万華鏡"))) {
+        WindowGroup(windowName) {
             if let launch {
                 PlayerWindow(launch: launch, applicationExit: applicationExit)
-            } else if FirstLocalLaunch.isBundled {
-                ContentUnavailableView("无法载入第一作", systemImage: "folder.badge.questionmark",
-                    description: Text("请检查 Orchard 的原版挂载和播放配置，或在工作区运行 bin/mangekyou gui。"))
-            } else if FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled {
-                ContentUnavailableView(SecondLocalLaunch.isBundled ? "无法载入第二作" : "无法载入第五作", systemImage: "folder.badge.questionmark",
-                    description: Text("找不到本机播放配置或媒体工具。请检查工作目录是否已移动。"))
             } else {
-                libraryView
+                unavailableOrLibrary
             }
         }
-        .defaultSize(width: FifthRoute.selected != nil ? 640 : launch == nil ? 760 : 1280,
-                     height: FifthRoute.selected != nil ? 360 : launch == nil ? 480 : (BundledPlayer.active ? 720 : 800))
+        .defaultSize(width: BundledPlayer.checkingMultipleWindows ? 640 : launch == nil ? 760 : 1280,
+                     height: BundledPlayer.checkingMultipleWindows ? 360 : launch == nil ? 480 : (BundledPlayer.active ? 720 : 800))
         .commands {
             PlayerCommands()
             CommandGroup(replacing: .newItem) {
@@ -272,6 +301,22 @@ private enum LibraryError: LocalizedError {
             }
         }
         .defaultSize(width: 1280, height: 800)
+    }
+
+    @ViewBuilder private var unavailableOrLibrary: some View {
+        #if TITLE03_DESKTOP
+        libraryView
+        #else
+        if FirstLocalLaunch.isBundled {
+            ContentUnavailableView("无法载入第一作", systemImage: "folder.badge.questionmark",
+                description: Text("请检查 Orchard 的原版挂载和播放配置，或在工作区运行 bin/mangekyou gui。"))
+        } else if FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled {
+            ContentUnavailableView(SecondLocalLaunch.isBundled ? "无法载入第二作" : "无法载入第五作", systemImage: "folder.badge.questionmark",
+                description: Text("找不到本机播放配置或媒体工具。请检查工作目录是否已移动。"))
+        } else {
+            libraryView
+        }
+        #endif
     }
 
     private var libraryView: some View {

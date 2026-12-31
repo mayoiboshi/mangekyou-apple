@@ -1,5 +1,6 @@
 import SwiftUI
 
+#if !TITLE03_DESKTOP
 extension View {
     @ViewBuilder func playerTitle(chinese: Bool) -> some View {
         if FirstLocalLaunch.isBundled {
@@ -11,6 +12,7 @@ extension View {
         }
     }
 }
+#endif
 
 struct PlayerMenuItem: Identifiable {
     let id: String
@@ -60,7 +62,7 @@ struct PlayerCommands: Commands {
                     menuButton(item)
                 }
                 if !menu.loadPages.isEmpty {
-                    Menu(FirstLocalLaunch.isBundled ? "存读档页码" : "读档页码") {
+                    Menu(BundledPlayer.saveMenuTitle) {
                         ForEach(menu.loadPages) { item in menuButton(item) }
                     }
                 }
@@ -101,7 +103,7 @@ struct PlayerCommands: Commands {
             menuAction(item).keyboardShortcut(.rightArrow, modifiers:.command)
         case "player.forward.read":
             menuAction(item).keyboardShortcut(.rightArrow, modifiers:[.command,.shift])
-        case "player.history" where SecondLocalLaunch.isBundled:
+        case "player.history" where BundledPlayer.historyShortcut:
             menuAction(item).keyboardShortcut("h",modifiers:[.command,.shift])
         case "player.windowSaveButton":
             menuAction(item).keyboardShortcut("s", modifiers: .command)
