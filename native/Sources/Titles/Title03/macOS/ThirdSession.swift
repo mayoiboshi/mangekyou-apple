@@ -444,7 +444,7 @@ actor PlayerSession {
             retainFullTrace: false)
         if third {
             machine.nativeCommandProfile = .title03
-            machine.captureSourceVisits = ThirdDesktop.check == "journey"
+            machine.captureSourceVisits = ThirdDesktop.check == "journey" || ThirdDesktop.check == "skip"
             machine.listNameLocale = Locale(identifier: "ja_JP")
             machine.allowImageFileLogCandidate = true
             machine.allowAudioFileLogCandidate = true
@@ -657,7 +657,7 @@ actor PlayerSession {
             try await clock.sleep(until: origin.advanced(by: .milliseconds(Int64(target))), tolerance: .milliseconds(1))
             let wall = origin.duration(to: clock.now) / .milliseconds(1)
             let now = Int32(min(Double(track.duration), max(wall.rounded(), Double(target))))
-            try machine.advancePlacementClock(ticks: now - elapsed)
+            try machine.advancePlacementClock(ticks: try hostWaitTicks(now - elapsed))
             elapsed = now
         }
         if ThirdDesktop.check != nil {
@@ -1087,14 +1087,17 @@ actor PlayerSession {
                             "player_script_run ms=\(milliseconds) steps=\(after.steps - before.steps) source=\(source) line=\(before.currentLocation?.lineNumber ?? 0)\n".utf8))
                     }
                 }
-                if !skipAudioForChoiceProbe { await Task.yield() }
+                // swapChannels commits the script pointers in run(). Do not
+                // admit a completion between that commit and the matching
+                // exchange of hostedAudioIDs on the next iteration.
+                if !skipAudioForChoiceProbe && machine.soundSwapRequest == nil { await Task.yield() }
                 continue
             }
             if machine.phase == .waiting, let remaining = machine.clickWaitRemaining, remaining >= 0 {
                 let status = machine.playbackStatus
                 if startupSkipSteps == status.steps, Self.startupWaitCanBeSkipped(status.currentLocation) {
-                    startupSkipSteps = nil
                     let elapsed = thirdTitle ? try hostWaitTicks(remaining) : remaining
+                    if elapsed >= remaining { startupSkipSteps = nil }
                     try machine.advanceClickWait(ticks: elapsed)
                     try machine.advancePlacementClock(ticks: elapsed)
                     if traceStartup, let location = status.currentLocation {
@@ -1217,7 +1220,8 @@ actor PlayerSession {
                let endpoint = machine.ticksUntilPlacementEndpoint {
                 let frameStart = !accelerated ? ProcessInfo.processInfo.systemUptime : nil
                 if !accelerated { await presentTimedFrame(playbackSnapshot()) }
-                let ticks = try await waitTicks(endpoint, frameStart: frameStart)
+                let wallTicks = try await waitTicks(endpoint, frameStart: frameStart)
+                let ticks = thirdTitle ? try hostWaitTicks(wallTicks) : wallTicks
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
             }
@@ -3822,7 +3826,7 @@ actor PlayerSession {
             let delta = Int32(min(1000, max(1, (last.duration(to: now) / .milliseconds(1)).rounded())))
             last = now
             ticks += Int64(delta)
-            try machine.advancePlacementClock(ticks: delta)
+            try machine.advancePlacementClock(ticks: try hostWaitTicks(delta))
             if hasActiveBoundMotion || machine.ticksUntilOpacityEndpoint != nil || machine.ticksUntilPlacementEndpoint != nil {
                 await present(playbackSnapshot())
             }
