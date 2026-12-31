@@ -155,6 +155,7 @@ extension ScriptMachine {
 
     /// Advance the headless visual clock to known endpoints.
     package mutating func consumeResearchWaitZeroClock(hostTicks: Int32, allowObservedStreams: Bool = false,
+                                                       allowObservedDirectSounds: Bool = false,
                                                        allowObservedTimers: Bool = false,
                                                        allowFreshTimedWait: Bool = false,
                                                        allowUntimedEventFrame: Bool = false) throws -> Int32 {
@@ -176,7 +177,8 @@ extension ScriptMachine {
             guard allowResearchSkipTimeCandidate,
                   (phase == .waiting || (phase == .waitingForEvent && timedStopRequest == nil && allowUntimedEventFrame)),
                   !storage.timers.values.contains(where: { $0.enabled }),
-                  (active.isEmpty || (allowObservedStreams && active.keys.allSatisfy(ScriptStorage.isStreamHandle))),
+                  active.keys.allSatisfy({ (allowObservedStreams && ScriptStorage.isStreamHandle($0)) ||
+                      (allowObservedDirectSounds && ScriptStorage.isDirectSoundHandle($0)) }),
                   !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {
                 throw ResourceError.rejected("zero_clock_pending_skip_time_unsupported")
             }
@@ -185,7 +187,8 @@ extension ScriptMachine {
             throw ResourceError.rejected("zero_clock_active_timer_unsupported")
         }
         let activeAudio = storage.soundChannels.filter { $0.value.playing }
-        guard activeAudio.isEmpty || (allowObservedStreams && activeAudio.keys.allSatisfy(ScriptStorage.isStreamHandle)) else {
+        guard activeAudio.keys.allSatisfy({ (allowObservedStreams && ScriptStorage.isStreamHandle($0)) ||
+            (allowObservedDirectSounds && ScriptStorage.isDirectSoundHandle($0)) }) else {
             throw ResourceError.rejected("zero_clock_active_audio_unsupported")
         }
         guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else { throw ResourceError.rejected("zero_clock_active_movie_unsupported") }
@@ -202,7 +205,7 @@ extension ScriptMachine {
         return pendingSkip
     }
 
-    package mutating func consumeResearchSkipTime(hostTicks: Int32) throws -> Int32 {
+    package mutating func consumeResearchSkipTime(hostTicks: Int32, observedAudio: Set<UInt64> = []) throws -> Int32 {
         guard hostTicks >= 0 else { throw ResourceError.rejected("negative_placement_ticks") }
         guard allowResearchSkipTimeCandidate, hostTicks > 0, storage.researchSkipTime > 0 else { return hostTicks }
         guard phase == .waiting, storage.linkedPrimaryPlayMode == nil else {
@@ -211,7 +214,10 @@ extension ScriptMachine {
         guard !storage.timers.values.contains(where: { $0.enabled }) else {
             throw ResourceError.rejected("skip_time_active_timer_unsupported")
         }
-        guard !storage.soundChannels.values.contains(where: { $0.playing }) else {
+        guard storage.soundChannels.allSatisfy({ handle, channel in
+            !channel.playing || (observedAudio.contains(handle) &&
+                (ScriptStorage.isStreamHandle(handle) || ScriptStorage.isDirectSoundHandle(handle)))
+        }) else {
             throw ResourceError.rejected("skip_time_active_audio_unsupported")
         }
         guard !storage.movies.values.contains(where: { ($0.remainingTicks ?? 0) > 0 }) else {

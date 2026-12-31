@@ -7,6 +7,10 @@ import MangekyouCore
 import MangekyouMedia
 
 actor PlayerSession {
+    nonisolated var unownedExecutor: UnownedSerialExecutor {
+        FifthPlayerExecutor.shared.asUnownedSerialExecutor()
+    }
+
     static func startupWaitCanBeSkipped(_ location: ScriptLocation?) -> Bool {
         guard let location else { return false }
         switch (location.sourceFile, location.lineNumber) {
@@ -894,7 +898,7 @@ actor PlayerSession {
             machine.cancelDialogueAuto()
         case .dialogueClock(let ticks):
             if isAutomaticDialogueWait {
-                let elapsed = try machine.sampleLiveDialogueSkipClock(ticks: ticks)
+                let elapsed = try hostWaitTicks(ticks)
                 try machine.dispatchStopCallback(elapsedTicks: elapsed)
             }
         case .openDialogueLog(let playback, let steps):
@@ -1090,8 +1094,9 @@ actor PlayerSession {
                 let status = machine.playbackStatus
                 if startupSkipSteps == status.steps, Self.startupWaitCanBeSkipped(status.currentLocation) {
                     startupSkipSteps = nil
-                    try machine.advanceClickWait(ticks: remaining)
-                    try machine.advancePlacementClock(ticks: remaining)
+                    let elapsed = thirdTitle ? try hostWaitTicks(remaining) : remaining
+                    try machine.advanceClickWait(ticks: elapsed)
+                    try machine.advancePlacementClock(ticks: elapsed)
                     if traceStartup, let location = status.currentLocation {
                         FileHandle.standardError.write(Data(
                             "player_startup_skip source=\(location.sourceFile) remaining=\(remaining)\n".utf8))
@@ -1151,7 +1156,8 @@ actor PlayerSession {
                     frameStart = await presentWaitFrame(from: frameStart, present: presentTimedFrame)
                 }
                 sampledPreviousWait = sample
-                let ticks = try await waitTicks(remaining, sampleAccelerated: sample, frameStart: frameStart)
+                let wallTicks = try await waitTicks(remaining, sampleAccelerated: sample, frameStart: frameStart)
+                let ticks = thirdTitle ? try hostWaitTicks(wallTicks) : wallTicks
                 try machine.advanceClickWait(ticks: ticks)
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
@@ -1172,13 +1178,14 @@ actor PlayerSession {
                 }
                 sampledPreviousWait = sample
                 let wallTicks = try await waitTicks(request.duration, sampleAccelerated: sample, frameStart: frameStart)
-                let ticks = try machine.sampleLiveDialogueSkipClock(ticks: wallTicks)
+                let ticks = try hostWaitTicks(wallTicks)
                 try machine.advanceTimedStop(ticks: ticks)
                 try machine.advancePlacementClock(ticks: ticks)
                 continue
             }
             #if TITLE03_DESKTOP
-            if thirdTitle, !accelerated, !machine.isWaitingForStoryChoice, let track = try machine.desktopDialogue() {
+            if thirdTitle, !accelerated || ThirdDesktop.check == "reveal" || ThirdDesktop.check == "controls",
+               !machine.isWaitingForStoryChoice, let track = try machine.desktopDialogue() {
                 try await showThirdDialogue(track, present: presentTimedFrame)
                 continue
             }
@@ -1190,6 +1197,16 @@ actor PlayerSession {
                 }
                 try machine.dispatchStopCallback()
                 continue
+            }
+            // Neither a held key nor the script's latched Skip mode should
+            // carry a selection into the next branch.
+            if thirdTitle, machine.liveDialogueSkipIsActive,
+               machine.isWaitingForStoryChoice || machine.canStartFromTitle {
+                machine.cancelLiveDialogueSkip()
+                if ThirdDesktop.check != nil {
+                    let reason = machine.isWaitingForStoryChoice ? "choice" : "title"
+                    FileHandle.standardError.write(Data("third_skip_stopped=\(reason)\n".utf8))
+                }
             }
             if machine.movieStopRemaining == 0 {
                 try machine.dispatchStopCallback()
@@ -2731,6 +2748,7 @@ actor PlayerSession {
                            dialogueWindowHidden: machine.isDialogueWindowHidden,
                            dialogueAutoActive: !isSystemLoadFrame && machine.isDialogueAutoActive,
                            dialogueFastForwardActive: !isSystemLoadFrame && machine.liveDialogueSkipIsActive,
+                           dialogueSkipReadOnly: thirdTitle && (try? machine.value(named: "#SkipMode").integer) == 1,
                            isSystemLoadFrame: isSystemLoadFrame,
                            isSystemSaveTask: isSystemLoadFrame && isSystemSaveTask,
                            loadConfirmationButtons: (isSystemLoadFrame || machine.isWaitingForStartupBackupConfirmation)
@@ -3637,6 +3655,16 @@ actor PlayerSession {
         machine.isResearchMessageAutoWait && (2...5).contains(machine.researchMessageWaitPlayMode)
     }
 
+    private func hostWaitTicks(_ ticks: Int32) throws -> Int32 {
+        guard thirdTitle else { return try machine.sampleLiveDialogueSkipClock(ticks: ticks) }
+        let count = machine.researchWaitZeroClockFrames
+        let elapsed = try machine.thirdWaitTicks(ticks, observedAudio: Set(hostedAudioIDs.keys))
+        if ThirdDesktop.check != nil && count != machine.researchWaitZeroClockFrames {
+            FileHandle.standardError.write(Data("third_wait_reset=\(count + 1) host=\(ticks) elapsed=\(elapsed)\n".utf8))
+        }
+        return elapsed
+    }
+
     func stopDialogueFastForward() {
         machine.cancelLiveDialogueSkip()
     }
@@ -3806,7 +3834,7 @@ actor PlayerSession {
 
     func recordThirdEndpoint() throws {
         let summary = machine.summary
-        guard ThirdDesktop.check == "journey", machine.canStartFromTitle,
+        guard ThirdDesktop.check == "journey" || ThirdDesktop.check == "skip", machine.canStartFromTitle,
               let visits = summary.sourceVisits, summary.sourceVisitsTruncated == false else {
             throw ResourceError.rejected("third_journey_endpoint_unavailable")
         }
@@ -4748,7 +4776,7 @@ actor PlayerSession {
     private func presentWaitFrame(from start: Double?,
             present: @MainActor @Sendable (PlayerState) -> Void) async -> Double? {
         thirdMotionOnset = false
-        let frame = playbackSnapshot()
+        let frame = await playbackSnapshot()
         let begins = thirdTitle && start != nil && thirdMotionOnset
         await present(frame)
         return begins ? ProcessInfo.processInfo.systemUptime : start

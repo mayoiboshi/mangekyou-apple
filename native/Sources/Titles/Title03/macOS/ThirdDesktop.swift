@@ -49,7 +49,7 @@ enum ThirdDesktop {
         return limit
     }()
     static let journeyChoices: [Int32] = {
-        guard check == "journey", let input = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_CHOICES"],
+        guard check == "journey" || check == "skip", let input = ProcessInfo.processInfo.environment["MANGEKYOU_THIRD_CHOICES"],
               input.count <= 32, input.allSatisfy({ "01".contains($0) }) else { return [] }
         return input.compactMap { Int32(String($0)) }
     }()
@@ -106,7 +106,10 @@ enum ThirdDesktop {
         switch check {
         case nil: break
         case "quit": args.append("--check-title-quit=yes")
-        case "story", "save", "walk", "live", "shelf", "reveal", "controls", "history": args.append("--advance-to-dialogue")
+        case "story", "save", "walk", "live", "shelf", "reveal", "controls", "history", "forward":
+            args.append("--advance-to-dialogue")
+        case "skip":
+            guard !journeyChoices.isEmpty else { throw ResourceError.rejected("third_skip_missing_choices") }
         case "journey":
             guard journeyLimit > 0, !journeyChoices.isEmpty else {
                 throw ResourceError.rejected("third_journey_parameters")

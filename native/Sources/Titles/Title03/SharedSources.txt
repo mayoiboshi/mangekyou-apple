@@ -41,5 +41,6 @@ Tests/MangekyouCoreTests/ResourceLookupRegressionTests.swift
 Tests/MangekyouCoreTests/TableTests.swift
 macOS/MangekyouMac.swift
 macOS/PlayerCommands.swift
+macOS/PlayerExecutor.swift
 macOS/PlayerLanguage.swift
 macOS/PlayerWindowCloseHook.swift

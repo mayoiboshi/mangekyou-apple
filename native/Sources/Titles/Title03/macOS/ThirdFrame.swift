@@ -173,6 +173,7 @@ struct PlayerState: Sendable {
     let dialogueWindowHidden: Bool
     let dialogueAutoActive: Bool
     var dialogueFastForwardActive: Bool
+    let dialogueSkipReadOnly: Bool
     let isSystemLoadFrame: Bool
     let isSystemSaveTask: Bool
     let loadConfirmationButtons: [UInt64: Bool]

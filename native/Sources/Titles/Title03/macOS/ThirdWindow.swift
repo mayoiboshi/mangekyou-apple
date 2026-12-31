@@ -42,6 +42,8 @@ struct PlayerWindow: View {
     @State private var thirdWheelEvent: TimeInterval = 0
     @State private var thirdWheelDelta: Int32 = 0
     @State private var thirdControlHeld = false
+    @State private var forwardCheck = ThirdForwardCheck()
+    @State var skipRun = ThirdSkipRun()
     @State private var thirdKeySelection: UInt64?
     @State private var startedFromLaunch = false
     @State private var namedAutosaveRouteAdopted = false
@@ -176,8 +178,17 @@ struct PlayerWindow: View {
                 }
             }
             if frame.dialogueFastForwardActive {
-                playbackItems.append(.init(id: "player.stopFastForward", title: "停止快进", enabled: true) {
-                    Task { await session?.stopDialogueFastForward() }
+                playbackItems.append(.init(id: "player.forward.stop", title: "停止快进", enabled: true,
+                                           perform: stopThirdForward))
+            } else if ThirdDesktop.bundled, !frame.isSystemLoadFrame, !frame.messages.isEmpty,
+                      !frame.waitingForChoice, !frame.dialogueWindowHidden {
+                let read = frame.dialogueSkipReadOnly
+                playbackItems.append(.init(id: read ? "player.forward.read" : "player.forward.all",
+                                           title: read ? "仅快进已读文字" : "快进全部文字",
+                                           enabled: (work == nil || runningIdleTimer) && thirdSkipInput(frame) != nil) {
+                    guard let current = state, current.playbackIdentity == frame.playbackIdentity,
+                          current.status.steps == frame.status.steps, let input = thirdSkipInput(current) else { return }
+                    send(input)
                 })
             }
             if frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation {
@@ -275,7 +286,7 @@ struct PlayerWindow: View {
                                         ? { toggleThirdText(state) } : nil),
                                 stopFastForwardTarget: state.layers.first(where: { $0.isFastForwardButton })?.bounds,
                                 onStopFastForward: state.dialogueFastForwardActive
-                                    ? { Task { await session?.stopDialogueFastForward() } } : nil,
+                                    ? { stopThirdForward() } : nil,
                                 onControl: ThirdDesktop.bundled && ThirdDesktop.check == nil
                                     ? { handleThirdControl($0) } : nil)
                                     .allowsHitTesting(false)
@@ -905,16 +916,27 @@ struct PlayerWindow: View {
         }
     }
 
-    private func thirdSkipInput(_ frame: PlayerState) -> PlayerSession.Input? {
+    func thirdSkipInput(_ frame: PlayerState) -> PlayerSession.Input? {
         // Only the script's currently selectable SysButton[3] may start
         // skipping. In read-only mode the first unread stop blocks Ctrl.
         guard !frame.isSystemLoadFrame, !frame.waitingForChoice, !frame.textInProgress,
               !frame.dialogueWindowHidden, !frame.dialogueAutoActive, !frame.dialogueFastForwardActive,
               let button = frame.stopCallbackButtons.first(where: { $0.value.array == "sysbutton" && $0.value.index == 3 }),
-              let layer = frame.layers.first(where: { $0.id == button.key && $0.isFastForwardButton && $0.opacity > 0 })
+              let layer = frame.layers.first(where: { $0.id == button.key && $0.isFastForwardButton && $0.opacity > 0 }),
+              CGRect(x: 0, y: 0, width: 1280, height: 720).contains(layer.hitArea)
         else { return nil }
         return .scriptButtonClick(x: Int32(layer.bounds.midX), y: Int32(layer.bounds.midY),
                                   array: button.value.array, index: button.value.index)
+    }
+
+    private func stopThirdForward() {
+        thirdControlHeld = false
+        guard let session else { return }
+        Task {
+            await session.stopDialogueFastForward()
+            guard self.session === session, !thirdControlHeld else { return }
+            state?.dialogueFastForwardActive = false
+        }
     }
 
     private func handleThirdControl(_ pressed: Bool) {
@@ -924,16 +946,7 @@ struct PlayerWindow: View {
                   !showingDiagnostics, video == nil, let input = thirdSkipInput(state) else { return }
             thirdControlHeld = true
             send(input)
-        } else {
-            thirdControlHeld = false
-            if let session {
-                Task {
-                    await session.stopDialogueFastForward()
-                    guard self.session === session, !thirdControlHeld else { return }
-                    state?.dialogueFastForwardActive = false
-                }
-            }
-        }
+        } else { stopThirdForward() }
     }
 
     private func thirdWheel(_ amount: Int32, frame: PlayerState) {
@@ -958,6 +971,10 @@ struct PlayerWindow: View {
     private func handleThirdKey(_ key: KeyEquivalent, frame: PlayerState) -> Bool {
         guard ThirdDesktop.bundled, thirdShelf == nil, !showingHistory, !showingDiagnostics,
               video == nil, !frame.isTerminal, !frame.isDialogueLogFrame else { return false }
+        if key == .escape && frame.dialogueFastForwardActive {
+            stopThirdForward()
+            return true
+        }
         if key == .return, frame.canCompleteText, let session {
             Task { await session.completeThirdDialogue(step: frame.status.steps) }
             return true
@@ -2388,7 +2405,7 @@ struct PlayerWindow: View {
                 continue
             }
             show(next)
-            if ThirdDesktop.check == "journey", startedFromLaunch, next.waitingForClick,
+            if (ThirdDesktop.check == "journey" || ThirdDesktop.check == "skip"), startedFromLaunch, next.waitingForClick,
                !next.waitingForChoice, !next.isSystemLoadFrame, !thirdCheckFinishing {
                 guard let whereAt = next.status.currentLocation, thirdLastClickStep != next.status.steps else {
                     throw ResourceError.rejected("third_unrecognized_indefinite_wait")
@@ -2418,17 +2435,36 @@ struct PlayerWindow: View {
                     }
                     return
                 }
-                if ["walk", "live", "config", "journey", "reveal", "history"].contains(check), next.canStartFromTitle, !startedFromLaunch {
-                    let target = check == "config" ? next.titleButtonLabels.first { $0.value == "设置" }?.key
+                if ["walk", "live", "config", "journey", "reveal", "history", "forward", "skip"].contains(check), next.canStartFromTitle, !startedFromLaunch {
+                    let configuring = check == "skip" && !skipRun.configured
+                    let target = (check == "config" || configuring) ? next.titleButtonLabels.first { $0.value == "设置" }?.key
                         : next.titleStartButton
                     guard let id = target, let index = next.titleButtons[id],
                           let button = next.layers.first(where: { $0.id == id }) else {
                         throw ResourceError.rejected("third_title_control_missing")
                     }
-                    startedFromLaunch = true
+                    startedFromLaunch = !configuring
                     let point = button.bounds
                     guard point.width > 0, point.height > 0 else { throw ResourceError.rejected("third_start_hit_area") }
                     pending = .canvasClick(x: Int32(point.midX), y: Int32(point.midY), titleButton: index)
+                    continue
+                }
+                if check == "forward", startedFromLaunch {
+                    let history = await session.dialogueHistory()
+                    let action = try forwardCheck.observe(next, button: thirdSkipInput(next), history: history)
+                    switch action {
+                    case .release:
+                        await session.stopDialogueFastForward()
+                        pending = .dialogueClock(50)
+                    case .run(let input):
+                        pending = input
+                    case .finish:
+                        thirdCheckFinishing = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            ThirdDesktop.inspectWindow("forward")
+                        }
+                        return
+                    }
                     continue
                 }
                 if check == "history", startedFromLaunch, !next.canStartFromTitle, !next.isSystemLoadFrame,
@@ -2482,13 +2518,18 @@ struct PlayerWindow: View {
                     }
                     throw ResourceError.rejected("third_dialogue_control_unavailable")
                 }
-                if check == "journey", startedFromLaunch, next.canStartFromTitle {
+                if (check == "journey" || check == "skip"), startedFromLaunch, next.canStartFromTitle {
                     try await session.recordThirdEndpoint()
+                    if check == "skip" { try skipRun.finish(frame: next, choices: choiceCursor) }
                     thirdCheckFinishing = true
                     ThirdDesktop.finishJourney(count: thirdTestStage, choices: choiceCursor, returned: true)
                     return
                 }
-                if check == "journey", startedFromLaunch, next.waitingForChoice {
+                if (check == "journey" || check == "skip"), startedFromLaunch, next.waitingForChoice {
+                    if check == "skip" {
+                        let history = await session.dialogueHistory()
+                        try skipRun.atChoice(next, index: choiceCursor, last: history.last?.text)
+                    }
                     guard ThirdDesktop.journeyChoices.indices.contains(choiceCursor) else {
                         throw ResourceError.rejected("third_journey_no_input")
                     }
@@ -2517,6 +2558,12 @@ struct PlayerWindow: View {
                     FileHandle.standardError.write(Data(trace.utf8))
                     choiceCursor += 1
                     pending = .choice(item)
+                    continue
+                }
+                if check == "skip", startedFromLaunch, !next.isSystemLoadFrame {
+                    thirdTestStage += 1
+                    let history = await session.dialogueHistory()
+                    pending = try skipRun.advance(next, button: thirdSkipInput(next), last: history.last?.text)
                     continue
                 }
                 if startedFromLaunch, !next.canStartFromTitle, !next.waitingForChoice, !next.messages.isEmpty,
@@ -2828,6 +2875,11 @@ struct PlayerWindow: View {
                         try Task.checkCancellation()
                         show(frame)
                         issue = nil
+                        if ThirdDesktop.check == "skip", !thirdCheckFinishing, task.entryLabel.lowercased() == "@@!config" {
+                            try await configureThirdSkip(frame, session: session)
+                            pending = nil
+                            continue
+                        }
                         if ThirdDesktop.check == "config", task.entryLabel.lowercased() == "@@!config" {
                             do { try await checkThirdConfiguration(frame, session: session) }
                             catch {
@@ -4319,6 +4371,7 @@ struct PlayerWindow: View {
     }
 
     private func show(_ next: PlayerState) {
+        if next.waitingForChoice || next.canStartFromTitle { thirdControlHeld = false }
         state = next
         if ThirdDesktop.bundled && next.isSystemLoadFrame && next.buses.levels != busLevels {
             // The system task owns the active sliders. Keep the suspended
@@ -4617,7 +4670,7 @@ struct PlayerWindow: View {
             defer { finishWork(id) }
             let skipAudioForChoiceProbe = launch?.advanceToChoice == true
             let accelerated = (ThirdDesktop.bundled && ThirdDesktop.check != nil && !ThirdDesktop.timedJourney &&
-                ThirdDesktop.check != "live" && ThirdDesktop.check != "reveal" && ThirdDesktop.check != "controls") ||
+                ThirdDesktop.check != "live") ||
                 skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
                 launch?.checkExperimentalSaveAdoption == true || launch?.checkQuickSave == true ||
                 launch?.checkQuickLoadConfirmation != nil || launch?.checkStartupBackupResponse != nil ||

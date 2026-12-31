@@ -513,7 +513,7 @@ extension ScriptMachine {
                                     x: Int32(clamping: Int64(placement[0]) + anchor.x + cameraX),
                                     y: Int32(clamping: Int64(placement[1]) + anchor.y + cameraY),
                                     priority: Int32(clamping: Int64(placement[2]) + anchor.priority), selectedMember: message.backgroundSelectedMember,
-                                    motionElapsedTicks: message.backgroundMotionStartTick.map { Int32(clamping: storage.visualTicks - $0) },
+                                    motionElapsedTicks: message.backgroundMotionElapsed(at: storage.visualTicks).map { Int32(clamping: $0 / 100) },
                                     motionIsAdvancing: message.backgroundMotionStartTick != nil, opacity: 255,
                                     scaleXPercent: message.transform?.scale[0] ?? 100,
                                     scaleYPercent: message.transform?.scale[1] ?? 100, hoverResource: nil,

@@ -5,6 +5,11 @@ extension ScriptMachine {
         let entryScope = try step.storage.requireTableScope()
         let record = step.record
         try record.arity(1)
+        if nativeCommandProfile == .title03, entryScope.count == 1, let handle = entryScope.first,
+           step.storage.messages[handle] != nil {
+            try advanceThirdMessageBackground(handle, step: &step)
+            return
+        }
         guard entryScope.count == 1,
               let handle = entryScope.first,
               var image = step.storage.images[handle] else {
