@@ -5,6 +5,8 @@ import MangekyouCore
 struct PlayerMovie: Sendable {
     let url: URL
     let directory: URL
+    private(set) var verifiedDuration: Double?
+    static let makerLogoDigest = "625776718ddb6f924876016ca263485f4681036df38703fc5e8120ec2dab17e7"
     static let maximumDuration: Double = 600
     static let maximumSceneDuration: Double = 10
     private static let maximumOutputBytes = 256 * 1024 * 1024
@@ -47,7 +49,7 @@ struct PlayerMovie: Sendable {
         // In these two V11 movies AAC output cut the end time short or
         // altered samples. A MOV PCM track preserves the full Vorbis decode.
         let fifthMovie = embeddedRange == nil && [
-            "625776718ddb6f924876016ca263485f4681036df38703fc5e8120ec2dab17e7",
+            makerLogoDigest,
             "6bc0d049c59143713bdfb40a23f3b5057875f26b92e9e09318b7a29f237921cf"
         ].contains(resource.sourceSHA256)
         let name = fifthMovie ? "movie.mov" : "movie.mp4"
@@ -56,7 +58,7 @@ struct PlayerMovie: Sendable {
         let softwareOptions = fifthMovie ? ["-crf", "14", "-maxrate", "16M", "-bufsize", "24M"] : []
         let videoTiming = preservesEndingTiming ? ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] : []
         let output = ["-pix_fmt", "yuv420p"] + videoTiming + audio
-        let movie: Self
+        var movie: Self
         do {
             movie = try convert(resource, assets: assets, ffmpeg: ffmpeg, filename: name, embeddedRange: embeddedRange,
                                 inputOptions: inputOptions, options: mappings + ["-c:v", "h264_videotoolbox"] + hardwareOptions + output)
@@ -72,6 +74,7 @@ struct PlayerMovie: Sendable {
             let duration = try await AVURLAsset(url: movie.url).load(.duration).seconds
             try Task.checkCancellation()
             try validateDuration(duration)
+            movie.verifiedDuration = duration
             return movie
         } catch {
             movie.remove()

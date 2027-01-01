@@ -82,7 +82,7 @@ extension ScriptMachine {
         case ("data7.pack/script/title/main.s", 96):
             return location.sourceSHA256 == "90b4c2a8ab7a4c63c2579ebd779771655d85b7ff5b49f81b8d5813c64f8eaee3"
         case ("data7.pack/script/title/main.s", 46):
-            return location.sourceSHA256 == "77f0e1395a0a322ba9b79b6e3cc81af2de869d5545b33fe4f0d0155e7d0328d3"
+            return location.sourceSHA256 == FirstTitleProfile.titleScript
         default:
             return false
         }

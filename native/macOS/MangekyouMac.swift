@@ -160,12 +160,13 @@ private enum LibraryError: LocalizedError {
             UserDefaults.standard.setVolatileDomain(options, forName: UserDefaults.argumentDomain)
         }
         let arguments = Array(CommandLine.arguments.dropFirst())
-        if FirstLocalLaunch.isBundled && !checking {
+        if FirstLocalLaunch.isBundled && (!checking || FirstLocalLaunch.startupCheck) {
             do {
-                launch = try FirstLocalLaunch.load()
+                launch = try FirstLocalLaunch.prepare(arguments)
             } catch {
                 launch = nil
                 FileHandle.standardError.write(Data("player_first_launch_issue=\(error)\n".utf8))
+                if FirstLocalLaunch.startupCheck { exit(66) }
             }
         } else if FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled {
             do {

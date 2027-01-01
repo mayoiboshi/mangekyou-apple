@@ -10,6 +10,7 @@ private extension PlayerLanguage {
 struct FirstLocalLaunch: Decodable {
     static let isBundled = Bundle.main.object(forInfoDictionaryKey: "MangekyouFirstPlayer") as? Bool == true
     static let isChecking = isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
+    static let startupCheck = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_STARTUP"] == "1"
     static let checkSettings = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_SETTINGS"] == "1"
     static let fastPreview = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_PREVIEW"] == "1"
     static let stopAtOptions = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_OPTIONS"] == "1"
@@ -49,7 +50,20 @@ struct FirstLocalLaunch: Decodable {
         }
     }
 
-    static func load(language requested: PlayerLanguage? = nil, testSlots: URL? = nil) throws -> PlayerLaunch {
+    static func traceStartup(_ event: String) {
+        guard startupCheck else { return }
+        let time = DispatchTime.now().uptimeNanoseconds
+        FileHandle.standardError.write(Data("player_start01 event=\(event) uptime_ns=\(time)\n".utf8))
+    }
+
+    static func prepare(_ arguments: [String]) throws -> PlayerLaunch {
+        traceStartup("begin")
+        let slots = startupCheck ? PlayerLaunch(arguments: arguments)?.saveURL : nil
+        return try load(testSlots: slots, starting: true)
+    }
+
+    static func load(language requested: PlayerLanguage? = nil, testSlots: URL? = nil,
+                     starting: Bool = false) throws -> PlayerLaunch {
         guard isBundled, let resources = Bundle.main.resourceURL else {
             throw ResourceError.rejected("first_player_not_bundled")
         }
@@ -83,7 +97,9 @@ struct FirstLocalLaunch: Decodable {
             }
         }
         let decoder = data.appendingPathComponent("strict-host/r332/media/ffmpeg/9.1/bin/ffmpeg")
-        try FifthMediaTools.verify(decoder)
+        // On startup the window can initialize in parallel with the media
+        // check. A language change still verifies before leaving the old bank.
+        if !starting { try FifthMediaTools.verify(decoder) }
         let saves: SafeDirectory
         if isChecking {
             // A language switch in a window probe stays in that probe's bank.
@@ -101,10 +117,18 @@ struct FirstLocalLaunch: Decodable {
             let parent = try SafeDirectory(base.appendingPathComponent("state/title01"))
             saves = try parent.ensureSubdirectory(language.firstBank).ensureSubdirectory("slots")
         }
-        guard let launch = PlayerLaunch(arguments:[
+        guard var launch = PlayerLaunch(arguments:[
             "--game-dir",game.path,"--assets-dir",data.appendingPathComponent("desktop/assets").path,
             "--replay-dir",replay.root.path,"--ffmpeg",decoder.path,"--save-dir",saves.root.path
-        ]) else { throw ResourceError.rejected("first_launch_arguments") }
+        ] + (startupCheck ? ["--check-title-quit=yes"] : [])) else {
+            throw ResourceError.rejected("first_launch_arguments")
+        }
+        if starting {
+            launch.firstMediaVerification = Task.detached(priority: .userInitiated) {
+                try FifthMediaTools.verify(decoder)
+                traceStartup("verified")
+            }
+        }
         return launch
     }
 }

@@ -321,6 +321,10 @@ extension ScriptMachine {
     package var isMakerLogoPlaybackWait: Bool {
         let records = program.document.records
         guard phase == .waiting, pc > 0, pc <= records.count else { return false }
+        if usesFirstTitleWindow {
+            return clickWaitRemaining == FirstTitleProfile.logoTicks &&
+                FirstTitleProfile.startupWait(at: playbackStatus.currentLocation) == .logo
+        }
         let location = records[pc - 1].location
         return location.sourceFile == "data8.pack/script/makerlogo/main.s" &&
             location.sourceSHA256 == "3857a5781b82dabaf8e845959de233d1a113b801e32b49d9ac483d37e36d6818" &&

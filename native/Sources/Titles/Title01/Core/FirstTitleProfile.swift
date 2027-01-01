@@ -7,6 +7,25 @@ package enum FirstTitleProfile {
     package static let executable = "美少女万華鏡－１－.exe"
     package static let settingsFolder = "FirstTitleConfiguration"
     static let startup = "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
+    static let titleScript = "77f0e1395a0a322ba9b79b6e3cc81af2de869d5545b33fe4f0d0155e7d0328d3"
+    private static let makerScript = "6bd46e301a95f2498a8b55e36379235397d5f135a7292c936ad96eca3281806d"
+
+    // The layout starts a movie object, then keeps it alive for \clk,5000+250.
+    // Only that wait overlaps playback. The notice has its own identical timer.
+    package static let logoTicks: Int32 = 5_250
+    package enum StartupWait: String, Sendable { case notice, logo, title }
+
+    /// The status points to the record *after* the active click wait.
+    package static func startupWait(at location: ScriptLocation?) -> StartupWait? {
+        guard let location else { return nil }
+        switch (location.sourceFile, location.sourceSHA256, location.lineNumber) {
+        case ("data7.pack/script/makerlogo/main.s", makerScript, 27): return .notice
+        case ("data7.pack/script/makerlogo/main.s", makerScript, 32): return .logo
+        case ("data7.pack/script/title/main.s", titleScript, 25): return .title
+        default: return nil
+        }
+    }
+
     static let selection = "9170e435c104355dc9f5f4f56ea106231bef2c33b07d3a024a7b2cba2cbdce0d"
     private static let configLayout = "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487"
     static let configKnob = "b0b2fa43b568b49fbcabfe8e0d9ce24ab07ad8e326ef8e5e3c75f9e9f1e89248"
