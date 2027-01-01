@@ -107,12 +107,18 @@ extension ScriptImageRecipe {
         let payload: Data
         var textureDigest: String?
         var decodedRaster: ResourceImage?
+        // The decoder and rasterizer must agree even if a serialized recipe
+        // carries an explicit neutral pair instead of omitting it.
+        let textureColors = key.type4_color_inputs.flatMap { inputs -> [UInt32]? in
+            guard inputs.count == 2, inputs[0] != 0 || inputs[1] != 0xffffff else { return nil }
+            return inputs
+        }
         if let slot = key.texture_numbers?.first, clearedTextureSlots.contains(slot) {
             return false
         }
         if let slot = key.texture_numbers?.first, let bound = boundTextures[slot] {
             payload = bound
-            decodedRaster = ((modes.blend == 9 || key.type4_color_inputs != nil) &&
+            decodedRaster = ((modes.blend == 9 || textureColors != nil) &&
                              InventoryScanner.signature(payload) == "PNG")
                 ? nil : try ResourceImage.decode(payload)
         } else {
@@ -346,9 +352,8 @@ extension ScriptImageRecipe {
         let xEnd = min(rasterWidth, width - left)
         let yEnd = min(rasterHeight, canvas.count - top)
         guard xStart < xEnd, yStart < yEnd else { return false }
-        if !inherited, let colors = key.type4_color_inputs, colors.count == 2,
-           colors[0] != 0 || colors[1] != 0xffffff {
-            guard fullArea, decodedRaster == nil, sampling == 0, modes.blend == 1, states.isEmpty,
+        if !inherited, let colors = textureColors {
+            guard fullArea, decodedRaster == nil, sampling == 0, modes.blend == 1 || modes.blend == 9, states.isEmpty,
                   hostScale == SIMD2(1, 1), Int(size.width) == rasterWidth, Int(size.height) == rasterHeight else {
                 throw ResourceError.rejected("type4_color_raster_geometry_unsupported")
             }
@@ -359,10 +364,24 @@ extension ScriptImageRecipe {
                 let row = pixels[y]
                 for x in xStart..<xEnd {
                     let pixel = row[x]
-                    guard (Int(pixel.w) * Int(tint.multiplier.w)) >> 7 != 0 else { continue }
-                    canvas[top + y][left + x] = TwoTexturePixel.blendOntoTarget(
-                        source: SIMD4<Int16>(truncatingIfNeeded: pixel), target: canvas[top + y][left + x],
-                        multiplier: tint.multiplier, additive: tint.additive)
+                    let alpha = (Int(pixel.w) * Int(tint.multiplier.w)) >> 7
+                    guard alpha != 0 else { continue }
+                    let target = canvas[top + y][left + x]
+                    if modes.blend == 9 {
+                        // Title 01's *OnLock uses a tinted additive draw. Adjust
+                        // the source before applying the mode-9 alpha weight.
+                        var source = pixel
+                        for lane in 0..<3 {
+                            let scaled = (Int(pixel[lane]) * Int(tint.multiplier[lane])) >> 7
+                            source[lane] = UInt8(clamping: scaled + Int(tint.additive[lane]))
+                        }
+                        canvas[top + y][left + x] = TwoTexturePixel.additiveOntoTarget(
+                            source: source, alpha: alpha, target: target)
+                    } else {
+                        canvas[top + y][left + x] = TwoTexturePixel.blendOntoTarget(
+                            source: SIMD4<Int16>(truncatingIfNeeded: pixel), target: target,
+                            multiplier: tint.multiplier, additive: tint.additive)
+                    }
                     coveredTinted = true
                 }
             }

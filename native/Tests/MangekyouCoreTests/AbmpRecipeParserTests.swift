@@ -80,7 +80,7 @@ final class AbmpRecipeParserTests: XCTestCase {
                 let rawName = img.name.data(using: .utf8) ?? Data()
                 appendLE(&out, UInt16(rawName.count))
                 out.append(rawName)
-                appendLE(&out, UInt16(0))
+                if img.tag != "abimgdat10" { appendLE(&out, UInt16(0)) }
                 out.append(img.typeCode)
                 if img.tag == "abimgdat13" {
                     appendLE(&out, UInt32(0))
@@ -111,17 +111,19 @@ final class AbmpRecipeParserTests: XCTestCase {
         return out
     }
 
-    private func buildAbdata13Metadata(motionName: String, scalars: String = "") -> Data {
+    private func buildNarrowMetadata(motionName: String, memo: Data = Data(),
+                                     layer: String = "ablayer18", keys: [Data]? = nil) -> Data {
         var out = Data([0x06, 0x00]) + Data("NoName".utf8)
         appendLE(&out, Int32(1))
         appendLE(&out, Int32(1280))
         appendLE(&out, Int32(720))
         appendLE(&out, Int32(1000))
-        appendLE(&out, Int32(100))
-        appendLE(&out, Int32(5))
-        let textBytes = Data(scalars.utf8)
-        appendLE(&out, UInt16(textBytes.count))
-        out.append(textBytes)
+        if layer != "ablayer16" {
+            appendLE(&out, Int32(100))
+            appendLE(&out, Int32(5))
+        }
+        appendLE(&out, UInt16(memo.count))
+        out.append(memo)
 
         out.append(UInt8(1))
         out.append(paddedTag("abmotion10"))
@@ -130,19 +132,18 @@ final class AbmpRecipeParserTests: XCTestCase {
         out.append(mBytes)
         out.append(UInt8(1))
 
-        out.append(paddedTag("ablayer18"))
-        appendLE(&out, UInt16(0))
-        out.append(UInt8(1))
-        out.append(UInt8(2))
-        out.append(UInt8(0))
-        for tick: Int32 in [0, 500] {
+        let frames = keys ?? [Int32(0), 500].map { tick in
             var key = Data(repeating: 0, count: 162)
             let tickLE = tick.littleEndian
             withUnsafeBytes(of: tickLE) { key.replaceSubrange(0..<4, with: $0) }
             key[4] = tick == 0 ? 4 : 0
             key[0x35] = 255
-            out.append(key)
+            return key
         }
+        out.append(paddedTag(layer))
+        appendLE(&out, UInt16(0))
+        out.append(contentsOf: [1, UInt8(frames.count), 0])
+        for key in frames { out.append(key) }
         return out
     }
 
@@ -186,7 +187,7 @@ final class AbmpRecipeParserTests: XCTestCase {
     }
 
     func testFirstLegacyControlsUseTheirOwnKeyWidthsAndClockFields() throws {
-        for (tag, version, stride, memo) in [("abdata12",15,92,24), ("abdata13",17,162,32)] {
+        for (tag, version, stride, memo) in [("abdata12",15,92,24), ("abdata12",17,162,24), ("abdata13",17,162,32)] {
             var data = Data([6,0]) + Data("NoName".utf8)
             data.append(Data(repeating:0, count:memo - data.count))
             data.append(contentsOf:[2,0,65,66,1])
@@ -206,6 +207,11 @@ final class AbmpRecipeParserTests: XCTestCase {
             data.append(key)
             let second = data.count
             key[0] = 250
+            key[4] = 4
+            key[0x24] = 32
+            key[0x28] = 127
+            key[0x29] = 127
+            key[0x2a] = 127
             data.append(key)
             let result = try FirstLegacyMotion.decode(data,tag:tag)
             XCTAssertEqual(result.version,version)
@@ -216,6 +222,8 @@ final class AbmpRecipeParserTests: XCTestCase {
             XCTAssertEqual(layer.keys.first?.height,24)
             XCTAssertEqual(layer.keys.first?.alpha,208)
             XCTAssertEqual(layer.keys.first?.target,version == 15 ? 1 : 3)
+            XCTAssertEqual(layer.keys.last?.add, 32)
+            XCTAssertEqual(layer.keys.last?.multiplier, 0x7f7f7f)
             XCTAssertThrowsError(try FirstLegacyMotion.decode(data.dropLast(),tag:tag))
             XCTAssertThrowsError(try FirstLegacyMotion.decode(data + Data([0]),tag:tag))
             data[second] = 0
@@ -225,7 +233,7 @@ final class AbmpRecipeParserTests: XCTestCase {
 
     func testAbdata13WithImageSlotsAndEmptySoundTail() throws {
         let png = try makeTinyPNG(width: 4, height: 3)
-        let meta = buildAbdata13Metadata(motionName: "*Enable", scalars: "*value[2]=42\n")
+        let meta = buildNarrowMetadata(motionName: "*Enable", memo: Data("*value[2]=42\n".utf8))
         let container = buildAbmp12(
             dataTag: "abdata13",
             dataPayload: meta,
@@ -244,7 +252,9 @@ final class AbmpRecipeParserTests: XCTestCase {
         XCTAssertEqual(first.width, 4)
         XCTAssertEqual(first.height, 3)
         XCTAssertEqual(first.image_slot, 0)
+        XCTAssertEqual(first.image_anchor_words, [0, 0, 0])
         XCTAssertEqual(first.extended_scalar_values, [2: 42])
+        XCTAssertEqual(first.memo_lines, ["*value[2]=42"])
         XCTAssertEqual(first.motion_name_candidates, ["*Enable"])
         XCTAssertEqual(first.motion_canvas_inputs?.width, 1280)
         XCTAssertEqual(first.motion_canvas_inputs?.height, 720)
@@ -260,6 +270,80 @@ final class AbmpRecipeParserTests: XCTestCase {
         XCTAssertEqual(recipes[1].name, "fg.png")
         XCTAssertEqual(recipes[1].image_slot, 1)
         XCTAssertEqual(recipes[1].image_anchor_words, [0, 0, 0])
+    }
+
+    func testNarrowType4ColorsReachDynamicTimelinesAndTextureRaster() throws {
+        let png = try makeTinyPNG()
+        for layer in ["ablayer16", "ablayer18", "ablayer21"] {
+            let is16 = layer == "ablayer16"
+            let is21 = layer == "ablayer21"
+            func frame(_ tick: UInt32, _ kind: UInt8, _ add: UInt32, _ mul: UInt32) -> Data {
+                var key = Data(repeating: 0, count: is21 ? 440 : (is16 ? 145 : 162))
+                func word(_ offset: Int, _ value: UInt32) {
+                    withUnsafeBytes(of: value.littleEndian) { key.replaceSubrange(offset..<(offset + 4), with: $0) }
+                }
+                word(0, tick)
+                key[4] = kind
+                key[is21 ? 0x90 : 0x1c] = 100
+                key[is21 ? 0x94 : 0x1e] = 100
+                if !is16 { key[is21 ? 0x98 : 0x96] = 100 }
+                key[is21 ? 0xc4 : (is16 ? 0x2c : 0x35)] = 255
+                word(is21 ? 0xbc : 0x24, add)
+                word(is21 ? 0xc0 : 0x28, mul)
+                return key
+            }
+            var glow = frame(600, 4, 0, 0x7f7f7f)
+            glow[is21 ? 8 : 5] = 7
+            glow[is21 ? 0xc4 : (is16 ? 0x2c : 0x35)] = 127
+            var neutral = frame(200, 4, 0, 0xffffff)
+            if !is16 { neutral[is21 ? 12 : 0x91] = 2 }
+            let meta = buildNarrowMetadata(motionName: "*OnLock", layer: layer, keys: [
+                frame(0, 4, 0, 0xbfbfbf), frame(100, 4, 0x112233, 0xffffff),
+                neutral, frame(300, 4, 0, 0),
+                frame(400, 1, 0, 0xffffff), frame(500, 6, 0x010203, 0x040506), glow
+            ])
+            let bytes = buildAbmp12(dataTag: is16 ? "abdata12" : "abdata13", dataPayload: meta,
+                images: [(is16 ? "abimgdat11" : "abimgdat13", nil, "bar", 2, png)])
+            let source = ScriptModuleReference(logicalPath: "bar.b", sourceFile: "bar.b",
+                sourceSHA256: bytes.sha256Hex).wholeFileLocation(byteLength: bytes.count)
+            let recipe = ScriptImageRecipe(dynamicLoader: { _ in bytes })
+            let lock = try XCTUnwrap(recipe.motionKeys(source, selectedMember: 0, time: 0)?.first)
+            let keys = try XCTUnwrap(recipe.validTimelines[source.sourceSHA256]?[0]?.first)
+            XCTAssertEqual(keys.map(\.type4_color_inputs),
+                           [[0, 0xbfbfbf], [0x112233, 0xffffff], nil, [0, 0], nil, nil, [0, 0x7f7f7f]], layer)
+            XCTAssertEqual(keys.compactMap(\.type1_color_inputs), [[0, 0xffffff]], layer)
+            XCTAssertEqual(lock.type4_color_inputs, [0, 0xbfbfbf], layer)
+            for bindings: [Int32: Data] in [[:], [0: png]] {
+                var canvas = [[SIMD4<UInt8>.zero]]
+                XCTAssertTrue(try recipe.drawFullTexturePreview(lock, container: bytes,
+                    boundTextures: bindings, origin: .zero, canvas: &canvas), layer)
+                XCTAssertEqual(canvas[0][0], SIMD4(191, 191, 191, 255), layer)
+            }
+            let highlight = try XCTUnwrap(recipe.motionKeys(source, selectedMember: 0, time: 600)?.first)
+            var canvas = [[SIMD4<UInt8>(10, 20, 30, 255)]]
+            XCTAssertTrue(try recipe.drawFullTexturePreview(highlight, container: bytes, origin: .zero,
+                canvas: &canvas), layer)
+            XCTAssertEqual(canvas[0][0], SIMD4(71, 81, 91, 255), layer)
+            let original = canvas
+            XCTAssertThrowsError(try recipe.drawFullTexturePreview(lock, container: bytes, origin: .zero,
+                hostScale: SIMD2(2, 2), canvas: &canvas)) { error in
+                XCTAssertEqual(String(describing: error), "type4_color_raster_geometry_unsupported")
+            }
+            XCTAssertEqual(canvas, original)
+            let plain = try XCTUnwrap(recipe.motionKeys(source, selectedMember: 0, time: 200)?.first)
+            XCTAssertTrue(try recipe.drawFullTexturePreview(plain, container: bytes, boundTextures: [0: png],
+                origin: .zero, sampling2CandidateSlot: 0, canvas: &canvas), layer)
+            XCTAssertEqual(canvas[0][0], SIMD4(repeating: 255), layer)
+        }
+    }
+
+    func testImplicitZeroAnchorsOnlyForKnownLegacyImageHeaders() throws {
+        let png = try makeTinyPNG()
+        let bytes = buildAbmp12(dataTag: "abdata13", dataPayload: buildNarrowMetadata(motionName: "Idle"),
+            images: [("abimgdat10", nil, "a", 2, png), ("abimgdat11", nil, "b", 2, png),
+                     ("abimgdat12", nil, "c", 2, png)])
+        let images = try AbmpRecipeBuilder.buildRecipes(from: bytes)
+        XCTAssertEqual(images.map(\.image_anchor_words), [[0, 0, 0], [0, 0, 0], nil])
     }
 
     func testAbdata15V2AndAbimgdat15V2WithLazyRecipeCache() throws {
@@ -314,13 +398,30 @@ final class AbmpRecipeParserTests: XCTestCase {
         XCTAssertEqual(try recipe.member(loc, "btn.png")?.length, png.count)
     }
 
+    func testNarrowMemoCanBeTheFirstDynamicLookup() throws {
+        // CP932 あ, an empty line, and a final line terminated by LF and NUL padding.
+        let text = Data([0x82, 0xa0, 13, 10, 13, 10, 65, 10, 0, 0])
+        for (memo, expected): (Data, [String]?) in [
+            (text, ["あ", "", "A"]), (Data(), []), (Data(repeating: 65, count: 8193), nil)
+        ] {
+            let meta = buildNarrowMetadata(motionName: "Idle", memo: memo, layer: "ablayer16",
+                keys: [Data(repeating: 0, count: 145)])
+            let bytes = buildAbmp12(dataTag: "abdata12", dataPayload: meta, images: [])
+            let source = ScriptModuleReference(logicalPath: "test.b", sourceFile: "test.b",
+                sourceSHA256: bytes.sha256Hex).wholeFileLocation(byteLength: bytes.count)
+            let recipe = ScriptImageRecipe(dynamicLoader: { _ in bytes })
+            XCTAssertEqual(recipe.memoLines(source), expected)
+        }
+    }
+
     func testMotionOnlyContainer() throws {
-        let meta = buildAbdata13Metadata(motionName: "Idle")
+        let meta = buildNarrowMetadata(motionName: "Idle")
         let compressed = try SaveBPE.encodeLiterals(meta)
         let container = buildAbmp12(dataTag: "abdata13", dataPayload: compressed, images: [])
         let recipes = try AbmpRecipeBuilder.buildRecipes(from: container)
         XCTAssertEqual(recipes.count, 1)
         XCTAssertEqual(recipes[0].format, "MotionOnly")
+        XCTAssertEqual(recipes[0].memo_lines, [])
         XCTAssertEqual(recipes[0].motion_name_candidates, ["Idle"])
 
         let recipe = ScriptImageRecipe(dynamicLoader: nil)
@@ -356,7 +457,7 @@ final class AbmpRecipeParserTests: XCTestCase {
 
     func testEmptyImageSlotPreservesMotionOnlyAndImoaviLastFrameZeroDelta() throws {
         // 1. Empty abimgdat13 slot must not prevent MotionOnly classification.
-        let meta = buildAbdata13Metadata(motionName: "Flash")
+        let meta = buildNarrowMetadata(motionName: "Flash")
         let compressed = try SaveBPE.encodeLiterals(meta)
         let motionContainer = buildAbmp12(
             dataTag: "abdata13",

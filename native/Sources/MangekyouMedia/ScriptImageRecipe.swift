@@ -849,6 +849,7 @@ public struct ScriptImageRecipe: Decodable, Sendable {
 
     public func memoLines(_ container: ScriptLocation) -> [String]? {
         guard container.byteOffset == 0, container.sourceSHA256 == container.rangeSHA256 else { return nil }
+        ensureParsed(container: container)
         return entriesByContainer[container.sourceSHA256]?.first { $0.memo_lines != nil }?.memo_lines
     }
 
