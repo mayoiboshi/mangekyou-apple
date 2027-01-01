@@ -2,6 +2,7 @@ import Foundation
 import MangekyouCore
 
 struct AbmpMotionMetadata: Sendable {
+    var memoLines: [String]?
     var extendedKeyMarkersAbsent: Bool?
     var extendedScalarValues: [Int: Int32]?
     var motionNameCandidates: [String]?
@@ -38,6 +39,7 @@ struct NarrowKey: Sendable {
     let anchorRatioInputs: [Int32]
     let dualTextureRawInputs: ScriptImageRecipe.MotionKey.DualTextureRawInputs
     let type1ColorInputs: [UInt32]?
+    let type4ColorInputs: [UInt32]?
     let type11ColorInputs: [Int32]?
     let literalOpacityInput: UInt8?
     let opacityModeInput: UInt8
@@ -106,8 +108,11 @@ enum AbmpMotionParser {
     private static let abMotion10Tag = Data("abmotion10".utf8) + Data(repeating: 0, count: 6)
     private static let abMotion11Tag = Data("abmotion11".utf8) + Data(repeating: 0, count: 6)
     private static let abMotion12Tag = Data("abmotion12".utf8) + Data(repeating: 0, count: 6)
-    private static let abLayer18Tag = Data("ablayer18".utf8) + Data(repeating: 0, count: 7)
-    private static let abLayer21Tag = Data("ablayer21".utf8) + Data(repeating: 0, count: 7)
+    private static let narrowLayers: [Data: (version: String, stride: Int)] = [
+        Data("ablayer16".utf8) + Data(repeating: 0, count: 7): ("ablayer16", 145),
+        Data("ablayer18".utf8) + Data(repeating: 0, count: 7): ("ablayer18", 162),
+        Data("ablayer21".utf8) + Data(repeating: 0, count: 7): ("ablayer21", 440),
+    ]
     private static let abLayer22Tag = Data("ablayer22".utf8) + Data(repeating: 0, count: 7)
     private static let abLayer25Tag = Data("ablayer25".utf8) + Data(repeating: 0, count: 7)
 
@@ -184,11 +189,25 @@ enum AbmpMotionParser {
                 }
             }
 
-            if narrowHeader && decoded.count >= 34 {
-                let start = 34 + Int(AbmpBytes.u16(decoded, 32))
+            let memoOffset = tag == "abdata12" ? 24 : 32
+            if narrowHeader && decoded.count >= memoOffset + 2 {
+                let memoSize = Int(AbmpBytes.u16(decoded, memoOffset))
+                let start = memoOffset + 2 + memoSize
                 if start + 17 <= decoded.count,
                    decoded.subdata(in: (decoded.startIndex + start + 1)..<(decoded.startIndex + start + 17))
                     == abMotion10Tag {
+                    // An empty memo is a valid list. Leave missing, oversized or
+                    // undecodable metadata absent so the VM can reject it.
+                    if (tag == "abdata12" || tag == "abdata13") && memoSize <= 8192 {
+                        let begin = decoded.startIndex + memoOffset + 2
+                        var end = begin + memoSize
+                        while end > begin && decoded[end - 1] == 0 { end -= 1 }
+                        if let memo = String(data: decoded[begin..<end], encoding: AbmpContainerParser.cp932) {
+                            var lines = memo.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                            if lines.last?.isEmpty == true { lines.removeLast() }
+                            meta.memoLines = lines.map(String.init)
+                        }
+                    }
                     if let narrow = parseNarrowMotions(decoded, start: start, containerSHA: containerSHA) {
                         meta.motionNameCandidates = narrow.names
                         meta.narrowMotions = narrow.motions
@@ -413,15 +432,12 @@ enum AbmpMotionParser {
             let end = motionIndex + 1 < count ? motionOffsets[motionIndex + 1] : data.count
             guard countOffset < end else { continue }
             let expectedLayers = Int(data[data.startIndex + countOffset])
-            var layerMatches: [(offset: Int, version: String)] = []
+            var layerMatches: [(offset: Int, version: String, stride: Int)] = []
             var scan = countOffset + 1
             while scan + 16 <= end && layerMatches.count <= expectedLayers {
                 let slice = data.subdata(in: (data.startIndex + scan)..<(data.startIndex + scan + 16))
-                if slice == abLayer18Tag {
-                    layerMatches.append((scan, "ablayer18"))
-                    scan += 16
-                } else if slice == abLayer21Tag {
-                    layerMatches.append((scan, "ablayer21"))
+                if let layout = narrowLayers[slice] {
+                    layerMatches.append((scan, layout.version, layout.stride))
                     scan += 16
                 } else {
                     scan += 1
@@ -441,7 +457,7 @@ enum AbmpMotionParser {
                 }
                 let nameSize = Int(AbmpBytes.u16(data, afterTag))
                 let body = afterTag + 2 + nameSize
-                let unit = layerInfo.version == "ablayer21" ? 440 : 162
+                let unit = layerInfo.stride
                 guard body + 3 <= layerEnd else {
                     layers.append(NarrowLayer(rawLayerFlag: nil, keyTimeValues: nil, keys: []))
                     continue
@@ -474,11 +490,31 @@ enum AbmpMotionParser {
     }
 
     private static func parseNarrowKey(
-        _ data: Data,
-        offset key: Int,
+        _ source: Data,
+        offset sourceOffset: Int,
         version: String,
         containerSHA: String
     ) -> NarrowKey {
+        let data: Data
+        let key: Int
+        if version == "ablayer16" {
+            // 0x4f223c grows the 145-byte record to the ablayer18 layout.
+            // Widen the two byte fields without reading into the next key.
+            let start = source.startIndex + sourceOffset
+            var frame = source.subdata(in: start..<(start + 145))
+            frame.append(Data(repeating: 0, count: 17))
+            frame[0x96] = 100
+            frame.replaceSubrange(0x98..<0xa0, with: repeatElement(UInt8.max, count: 8))
+            frame[0x35] = frame[0x2c]
+            frame[0x36] = 0
+            frame[0x37] = frame[0x39]
+            frame[0x38] = 0
+            data = frame
+            key = 0
+        } else {
+            data = source
+            key = sourceOffset
+        }
         let base = data.startIndex + key
         let is21 = version == "ablayer21"
         let rawNumbers: [Int32]
@@ -544,10 +580,18 @@ enum AbmpMotionParser {
             )
         }
 
-        let type1Colors: [UInt32]? = typeVal == 1
-            ? (is21 ? [AbmpBytes.u32(data, key + 0xBC), AbmpBytes.u32(data, key + 0xC0)]
-                    : [AbmpBytes.u32(data, key + 0x24), AbmpBytes.u32(data, key + 0x28)])
-            : nil
+        let colors: [UInt32]?
+        if typeVal == 1 || typeVal == 4 {
+            let offset = key + (is21 ? 0xBC : 0x24)
+            let additive = AbmpBytes.u32(data, offset)
+            let multiplier = AbmpBytes.u32(data, offset + 4)
+            // Like the indexed recipe, omit neutral texture colors. Their presence
+            // selects the straight-pixel path for bound PNGs.
+            colors = typeVal == 4 && additive == 0 && multiplier == 0xffffff
+                ? nil : [additive, multiplier]
+        } else {
+            colors = nil
+        }
         let type11Colors: [Int32]? = typeVal == 11
             ? (is21
                 ? [
@@ -629,7 +673,7 @@ enum AbmpMotionParser {
 
         return NarrowKey(
             version: version,
-            offset: key,
+            offset: sourceOffset,
             type: typeVal,
             blend: blendVal,
             sampling: samplingVal,
@@ -638,7 +682,8 @@ enum AbmpMotionParser {
             transformFields: transformFields,
             anchorRatioInputs: anchorRatio,
             dualTextureRawInputs: dual,
-            type1ColorInputs: type1Colors,
+            type1ColorInputs: typeVal == 1 ? colors : nil,
+            type4ColorInputs: typeVal == 4 ? colors : nil,
             type11ColorInputs: type11Colors,
             literalOpacityInput: literalOpacity,
             opacityModeInput: opacityMode,
@@ -992,6 +1037,7 @@ enum AbmpRecipeBuilder {
         var partialMotionTimelines: [Int: [[ScriptImageRecipe.MotionKey]]]?
         var directNestedMotionSlots: [Int: ImageMemberRecipe.DirectNestedMotion]?
         var extendedScalarValues: [Int: Int32]?
+        var memoLines: [String]?
 
         func freeze() -> ImageMemberRecipe {
             ImageMemberRecipe(
@@ -1017,7 +1063,8 @@ enum AbmpRecipeBuilder {
                 motionTimelines: motionTimelines,
                 partialMotionTimelines: partialMotionTimelines,
                 directNestedMotionSlots: directNestedMotionSlots,
-                extendedScalarValues: extendedScalarValues
+                extendedScalarValues: extendedScalarValues,
+                memoLines: memoLines
             )
         }
     }
@@ -1191,12 +1238,14 @@ enum AbmpRecipeBuilder {
         if dataMembers.count == 1, let dataMember = dataMembers.first, let meta = dataMember.metadata {
             let hasAnyMeta = meta.extendedKeyMarkersAbsent == true
                 || meta.extendedScalarValues != nil
+                || meta.memoLines != nil
                 || meta.motionNameCandidates != nil
                 || meta.narrowMotions != nil
                 || meta.wideMotions != nil
                 || meta.fifthMotions != nil
             if hasAnyMeta {
-                if recipes.isEmpty && audit.members.count == 1 && meta.motionNameCandidates != nil {
+                if recipes.isEmpty && audit.members.count == 1 &&
+                    (meta.motionNameCandidates != nil || meta.memoLines != nil) {
                     recipes.append(MutableRecipe(
                         containerSHA256: rootSHA,
                         offset: dataMember.rawOffset,
@@ -1207,6 +1256,7 @@ enum AbmpRecipeBuilder {
                     ))
                 }
                 if !recipes.isEmpty {
+                    recipes[0].memoLines = meta.memoLines
                     if meta.extendedKeyMarkersAbsent == true || meta.extendedScalarValues != nil {
                         recipes[0].extendedScalarValues = meta.extendedScalarValues ?? [:]
                     }
@@ -1384,6 +1434,7 @@ enum AbmpRecipeBuilder {
                         blend: key.blend,
                         sampling: key.sampling,
                         type1ColorInputs: key.type1ColorInputs,
+                        type4ColorInputs: key.type4ColorInputs,
                         type11ColorInputs: key.type11ColorInputs,
                         textureNumbers: key.numbers,
                         sourceAreas: key.sourceAreas,

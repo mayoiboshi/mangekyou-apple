@@ -3,8 +3,8 @@ import MangekyouCore
 
 /// Literal texture and additive-color keys of the first title's controls.
 /// Labels, hints, captions and thumbnails are separate draw layers.
-package struct FirstButtonMotion: Sendable {
-    package struct Paint: Sendable {
+package struct FirstButtonMotion: Equatable, Sendable {
+    package struct Paint: Equatable, Sendable {
         package let slot: Int32
         package let duration: Int32
         let from, to: UInt32
@@ -89,7 +89,8 @@ package struct FirstButtonMotion: Sendable {
             return member.layers.filter(\.enabled).map { layer in
                 layer.keys.prefix(2).map { k in
                     Key(time:k.time, kind:Int32(k.type), slot:Int32(k.slot),
-                        color:k.add, width:Int32(k.width), height:Int32(k.height), alpha:k.alpha)
+                        color:k.add, width:Int32(k.width), height:Int32(k.height), alpha:k.alpha,
+                        multiplier:k.multiplier)
                 }
             }
         }

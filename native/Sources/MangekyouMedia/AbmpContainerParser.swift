@@ -390,18 +390,20 @@ enum AbmpContainerParser {
         includeExtendedValues: Bool
     ) throws -> EntryHeader {
         switch tag {
-        case "abimgdat10":
+        case "abimgdat10", "abimgdat11", "abimgdat12":
             let nameLen = try reader.readU16()
             let name = try reader.readCP932(nameLen)
+            if tag != "abimgdat10" {
+                let secondNameLength = try reader.readU16()
+                _ = try reader.readBytes(secondNameLength)
+            }
             let typeCode = try reader.readU8()
-            return EntryHeader(name: name, typeCode: typeCode, hasPayload: true, anchorInfo: nil)
-        case "abimgdat11", "abimgdat12":
-            let name1Len = try reader.readU16()
-            let name1 = try reader.readCP932(name1Len)
-            let name2Len = try reader.readU16()
-            _ = try reader.readBytes(name2Len)
-            let typeCode = try reader.readU8()
-            return EntryHeader(name: name1, typeCode: typeCode, hasPayload: true, anchorInfo: nil)
+            // The indexed recipe gives versions 10 and 11 implicit zero offsets.
+            // Version 12 has no verified anchor profile.
+            let anchor = includeExtendedValues && tag != "abimgdat12"
+                ? AnchorInfo(originalTypeCode: typeCode, rawWords: [0, 0, 0], nestedSurfaceFlag: nil)
+                : nil
+            return EntryHeader(name: name, typeCode: typeCode, hasPayload: true, anchorInfo: anchor)
         case "abimgdat13":
             let name1Len = try reader.readU16()
             let name1 = try reader.readCP932(name1Len)
