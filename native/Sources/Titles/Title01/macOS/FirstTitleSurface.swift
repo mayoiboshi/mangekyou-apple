@@ -26,6 +26,18 @@ enum FirstTitleSurface: String {
     static let slotFrameDigest =
         "f5d0f737188e3737d763e9c9a48ba38d96625e85c45d723c68d31fd457208f45"
 
+    case slotPage = "6e3acebd1c0b2e1bb28c4c0d95c385de30fc7575bd464ebe46c34156ba96983b"
+    case slotDelete = "56364220b5ae5097dbbb9bf189e60db7c0beaa4d4295f37aa2b7259d62500782"
+
+    static func surface(for layer: ScriptMachine.StaticImageLayer, in machine: ScriptMachine) -> Self? {
+        if let surface = Self(rawValue: layer.resource.sourceSHA256) { return surface }
+        // The VM presents the bound OnCheck texture in place of Button_Page.b.
+        if layer.resource == layer.boundTextureLocations[1],
+           layer.resource.sourceFile.hasPrefix("data7.pack/script/saveload/"),
+           machine.isLoadPageChecked(layer.id) { return .slotPage }
+        return nil
+    }
+
     // Both first-title save layouts initialize NoText and MessageText with
     // these cell sizes. Clearing an empty slot removes the inline size tags.
     // The default 24 pt Chinese font then yields zero lines in the 32 px box.

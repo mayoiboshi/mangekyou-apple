@@ -152,6 +152,10 @@ extension ScriptMachine {
                 integers[slot] = ScriptExpression.integerTextCache(argument.text) ?? 0
             }
         }
+        if !packed, let enabled = FirstTitleProfile.faceWindowFlag(record, handler: String(fields[1])),
+           usesFirstTitleWindow {
+            integers[0] = enabled
+        }
         step.storage.frames.append(ScriptFrame(returnIndex: pc+1, returnProgram: program, entryLabel: String(fields[1]),
             parameterCount: Int32(arguments.count), integerParameters: integers, stringParameters: strings,
             completedLineReturnCandidate: true))

@@ -328,7 +328,11 @@ struct PlayerLayer: Sendable, Identifiable {
     var choiceTransition: ChoiceGroupMotion? = nil
 
     var bounds: CGRect {
-        if let firstHitSize { return CGRect(origin: CGPoint(x: Int(x), y: Int(y)), size: firstHitSize) }
+        if let firstHitSize {
+            let left = CGFloat(x) - firstHitSize.width * CGFloat(alignmentXPercent) / 100
+            let top = CGFloat(y) - firstHitSize.height * CGFloat(alignmentYPercent) / 100
+            return CGRect(origin: CGPoint(x: left, y: top), size: firstHitSize)
+        }
         if let draws = fifthDraws { return draws.reduce(CGRect.null) { $0.union($1.rect) } }
         if let textures = dialogueFrameTextures { return textures.first?.bounds ?? .zero }
         return bounds(for: image)
@@ -384,6 +388,7 @@ struct PlayerState: Sendable {
         ? 0 : DispatchTime.now().uptimeNanoseconds
     let first: Bool
     let firstChinese: Bool
+    let firstSpeakerOutline: (handle: UInt64, argb: UInt32)?
     let second: Bool
     let secondChinese: Bool
     var hasGameControls: Bool { first || second || fifth }
@@ -913,6 +918,7 @@ actor PlayerSession {
     private var sceneVideoOrder: [ScriptLocation] = []
     private var firstSceneAudio: FirstSceneAudio?
     private let firstLayers = FirstLayerRenderer()
+    private var lastCheckedFirstFace: String?
     private let secondLayers = SecondLayerRenderer()
     private var activeSceneVideos: [UInt64: ScriptLocation] = [:]
     private var sceneVideoCycles: [UInt64: Int64] = [:]
@@ -1197,9 +1203,12 @@ actor PlayerSession {
                 ]) { _, configured in configured }
                 return LocalResourceProvider(executable: $0, environment: environment)
             }
+            let faces = firstTitle ? FirstFaceImages(game: game) : nil
             let fallback: (@Sendable (ScriptModuleReference) throws -> Data)?
             if let fifth {
                 fallback = { entry in try fifth.additional(entry.sourceFile, sha256: entry.sourceSHA256) }
+            } else if let faces {
+                fallback = { entry in try faces.read(entry.sourceFile) }
             } else {
                 fallback = nil
             }
@@ -1208,6 +1217,7 @@ actor PlayerSession {
                 try provider?.materialize(reference, in: assets)
             }, loadPinnedResourceData: fallback) { logical in
                 guard let entry = receipts[try ScriptModuleCatalog.key(logical)] else {
+                    if let face = try faces?.resolve(logical) { return face }
                     throw ResourceError.rejected("player_resource_copy_not_in_replay: \(logical)")
                 }
                 if let provider, (try? assets.withFile(entry.sourceFile) { _, _ in true }) != true,
@@ -2776,11 +2786,20 @@ actor PlayerSession {
     }
 
     private func firstTitleLayer(_ layer: ScriptMachine.StaticImageLayer, surface: FirstTitleSurface) throws -> PlayerLayer? {
-        try firstLayers.render(layer, surface: surface, recipe: recipe, machine: machine, accelerated: accelerated,
+        let rendered = try firstLayers.render(layer, surface: surface, recipe: recipe, machine: machine, accelerated: accelerated,
             raster: { try staticRaster($0, selectedMember: nil).image },
             payload: { try rasterPayload($0) },
             labelSurface: { try buttonTextSurface($0, textWidthLimit: $1).context },
             whitePixel: Self.whitePixel)
+        if surface == .face, FirstLocalLaunch.isChecking, machine.phase == .waitingForEvent {
+            let digest = layer.boundTextureLocations[0]?.sourceSHA256 ?? "-"
+            let observation = "steps=\(machine.playbackStatus.steps) digest=\(digest) opacity=\(rendered?.opacity ?? 0)"
+            if observation != lastCheckedFirstFace {
+                writeDisplayConfigurationTrace("player_first_face " + observation)
+                lastCheckedFirstFace = observation
+            }
+        }
+        return rendered
     }
 
     private func snapshot(movie: PlayerMovie? = nil, isSystemLoadFrame: Bool = false,
@@ -2881,7 +2900,7 @@ actor PlayerSession {
                         return nil
                     }
                 }
-                if let surface = FirstTitleSurface(rawValue: layer.resource.sourceSHA256) {
+                if let surface = FirstTitleSurface.surface(for: layer, in: machine) {
                     do { return try firstTitleLayer(layer, surface: surface) }
                     catch {
                         let detail = layerIssue(layer.resource, String(describing:error))
@@ -3789,6 +3808,7 @@ actor PlayerSession {
         let queryingCursor = (secondTitle || (firstTitle && current == ScriptMachine.firstMusicPage)) &&
             (machine.phase == .waitingForSoundPosition || machine.phase == .waitingForSoundSeek)
         return PlayerState(first: firstTitle, firstChinese: firstTranslation != nil,
+                           firstSpeakerOutline: firstTitle && !isSystemLoadFrame ? machine.firstSpeakerOutline : nil,
                            second: secondTitle, secondChinese: secondTitle && chinese != nil,
                            firstMenuKeys: firstTitle ? machine.firstMenuKeys : nil,
                            firstAlbumViewer: firstTitle && machine.isFirstAlbumViewer,
@@ -5475,6 +5495,8 @@ actor PlayerSession {
                                           limit: SaveEnvelope.maxFileBytes)
         } else if let fifthTitle {
             data = try fifthTitle.read(source, from: assets)
+        } else if firstTitle, let face = try machine.repositoryForPreparation?.firstFaceData(source) {
+            data = face
         } else {
             data = try assets.read(source.sourceFile)
         }
@@ -11146,6 +11168,15 @@ struct PlayerWindow: View {
                 let typesetter = CTFramesetterCreateWithAttributedString(text)
                 let path = CGPath(rect: CGRect(origin: .zero, size: frame.size), transform: nil)
                 let textFrame = CTFramesetterCreateFrame(typesetter, CFRange(), path, nil)
+                let outline: CTFrame?
+                if let speaker = state.firstSpeakerOutline, speaker.handle == layer.id, text.length > 0 {
+                    let edge = NSMutableAttributedString(attributedString: text)
+                    // Core Text takes a percentage of the font size. Draw a
+                    // two-pixel stroke at 24 px, then restore the original fill.
+                    edge.addAttributes([.strokeColor: dialogueColor(speaker.argb), .strokeWidth: 100.0 / 12.0],
+                                       range: NSRange(location: 0, length: edge.length))
+                    outline = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(edge), CFRange(), path, nil)
+                } else { outline = nil }
                 if background?.messageSurfaceOrigin != nil, text.length > 0,
                    let lines = CTFrameGetLines(textFrame) as? [CTLine], let lastLine = lines.last {
                     var baseline = CGPoint.zero
@@ -11156,15 +11187,27 @@ struct PlayerWindow: View {
                 }
                 let textContext = projectedContext(layer.priority)
                 textContext.withCGContext { graphics in
+                    func drawText(in target: CGContext) {
+                        if let outline {
+                            target.saveGState()
+                            target.setLineJoin(.round)
+                            target.textMatrix = .identity
+                            CTFrameDraw(outline, target)
+                            target.restoreGState()
+                        }
+                        target.textMatrix = .identity
+                        CTFrameDraw(textFrame, target)
+                    }
                     graphics.saveGState()
                     defer { graphics.restoreGState() }
                     graphics.concatenate(geometry.transform)
                     graphics.setAlpha(CGFloat(opacity) / 255)
-                    graphics.clip(to: frame)
+                    let edgeMargin = outline == nil ? 0 : ceil(viewport.scale)
+                    graphics.clip(to: frame.insetBy(dx: -edgeMargin, dy: -edgeMargin))
                     graphics.translateBy(x: frame.minX, y: frame.maxY)
                     graphics.scaleBy(x: 1, y: -1)
-                    let marginX = CGFloat(layer.surfaceMargins[0]) * viewport.scale
-                    let marginY = CGFloat(layer.surfaceMargins[1]) * viewport.scale
+                    let marginX = CGFloat(layer.surfaceMargins[0]) * viewport.scale + edgeMargin
+                    let marginY = CGFloat(layer.surfaceMargins[1]) * viewport.scale + edgeMargin
                     let surfaceSize = CGSize(width: max(4 * viewport.scale, frame.width) + 2 * marginX,
                                              height: max(4 * viewport.scale, frame.height) + 2 * marginY)
                     if let mask = state.centerTextMasks[layer.id] {
@@ -11176,12 +11219,10 @@ struct PlayerWindow: View {
                        let surface = CGLayer(graphics, size: surfaceSize, auxiliaryInfo: nil),
                        let surfaceContext = surface.context {
                         surfaceContext.translateBy(x: marginX, y: marginY)
-                        surfaceContext.textMatrix = .identity
-                        CTFrameDraw(textFrame, surfaceContext)
+                        drawText(in: surfaceContext)
                         graphics.draw(surface, at: CGPoint(x: -marginX, y: -marginY))
                     } else {
-                        graphics.textMatrix = .identity
-                        CTFrameDraw(textFrame, graphics)
+                        drawText(in: graphics)
                     }
                 }
                 if traceDialogueCanvas, layer.canvasBounds != nil, text.length > 0,

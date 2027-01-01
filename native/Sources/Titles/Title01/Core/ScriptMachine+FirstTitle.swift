@@ -1,5 +1,21 @@
 import Foundation
 
+extension ScriptRepository {
+    /// Both rendering and save encoding must read a bound face through the
+    /// same verified catalog. A replay need not have a loose copy of it.
+    package func firstFaceData(_ location: ScriptLocation) throws -> Data? {
+        guard let logical = FirstTitleProfile.faceName(location.sourceFile),
+              catalog.reference(forPhysical: "data0.pack/startup.s")?.sourceSHA256 == FirstTitleProfile.startup
+        else { return nil }
+        var reader = self
+        let (reference, bytes) = try reader.readResource(logical, byteLimit: FirstTitleProfile.faceByteLimit)
+        guard reference.wholeFileLocation(byteLength: bytes.count) == location else {
+            throw ResourceError.rejected("first_face_binding_identity")
+        }
+        return bytes
+    }
+}
+
 extension ScriptMachine {
     /// The five controls of the first title use different indices. Bind the
     /// layout to the startup identity and keep per-button target checks.
@@ -103,6 +119,24 @@ extension ScriptMachine {
     }
 
     package var firstDialogueFont: String? { Self.messageFontName(0, storage: storage) }
+
+    /// The first title's separate NameText window uses font slot 1.
+    /// The script supplies the fill per speaker, the font supplies the edge.
+    package var firstSpeakerOutline: (handle: UInt64, argb: UInt32)? {
+        guard usesFirstTitleWindow,
+              case .object(let id) = storage.global[Data("nametext".utf8)]?.first,
+              storage.messages[id] != nil else { return nil }
+        func option(_ property: String) -> Int32? {
+            let key = "Font[1]." + property
+            if let value = storage.fontOverrides[key] { return value.integer }
+            guard let text = try? storage.configuration?.value(for: key) else { return nil }
+            return ScriptExpression.integerTextCache(text)
+        }
+        guard option("Style") == 5, let rgb = option("StyleColor"), (0...0x00ff_ffff).contains(rgb) else {
+            return nil
+        }
+        return (id, 0xff00_0000 | UInt32(rgb))
+    }
 
     /// The first dialog's [pc,%s] carries a literal phrase, unlike the
     /// numeric pc instruction. Project the active call's text on its own

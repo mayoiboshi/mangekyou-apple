@@ -4,6 +4,14 @@ import Foundation
 /// shares the original startup, script locations and save format.
 package enum FirstTitleProfile {
     package static let japanese = "title01-jp-v1"
+    static let faceWindow = "72c6d2b0195814681794e726b6015faf954a25705a5e169d9546877d6c487c0d"
+    package static let faceByteLimit = 256 * 1024
+
+    package static func faceName(_ path: String) -> String? {
+        guard path.hasPrefix("data1.pack/charaface/"), path.hasSuffix(".png"),
+              (try? SafeDirectory.components(path).count) == 4 else { return nil }
+        return String(path.dropFirst("data1.pack/".count))
+    }
     package static let executable = "美少女万華鏡－１－.exe"
     package static let settingsFolder = "FirstTitleConfiguration"
     static let startup = "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
@@ -40,6 +48,18 @@ package enum FirstTitleProfile {
               externalProvider == nil else {
             throw ResourceError.rejected("first_title_profile_mismatch")
         }
+    }
+
+    // Title 01 pads the face window switch with tabs. Its handler only
+    // consumes ParamInt[0]. Preserve ParamStr and all source byte ranges.
+    static func faceWindowFlag(_ record: ScriptRecord, handler: String) -> Int32? {
+        guard record.kind == .lineTag, record.fields.count == 1,
+              asciiLower(record.command ?? "") == "facewindow",
+              asciiLower(handler) == "@@!avg_facewindowenable" else { return nil }
+        let bytes = record.fields[0].raw.utf8
+        guard let digit = bytes.first, digit == 48 || digit == 49,
+              bytes.dropFirst().allSatisfy({ $0 == 9 || $0 == 32 }) else { return nil }
+        return Int32(digit - 48)
     }
 
     static func isSettingsBar(_ location: ScriptLocation) -> Bool {
