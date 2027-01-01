@@ -14,6 +14,26 @@ package enum FirstTitleProfile {
     }
     package static let executable = "美少女万華鏡－１－.exe"
     package static let settingsFolder = "FirstTitleConfiguration"
+
+    /// The same padded images occur in several titles. The first game's
+    /// type-6 keys set the active extent for both the host and script clicks.
+    package static func musicRailSize(callback: String, digest: String,
+                                      bitmap: SIMD2<Int32>) -> SIMD2<Int32>? {
+        guard SoundmodeBarPointerCandidate.supports(callback:callback,trackSHA256:digest,trackSize:bitmap)
+        else { return nil }
+        return asciiLower(callback) == "@@!seek" ? SIMD2(399,20) : SIMD2(196,16)
+    }
+
+    static func musicPointerValue(callback: String, digest: String, bitmap: SIMD2<Int32>,
+                                  origin: SIMD2<Int32>, maximum: Int32, pointer: SIMD2<Int32>) -> Int32? {
+        guard let rail = musicRailSize(callback:callback,digest:digest,bitmap:bitmap), maximum > 0,
+              (0..<Int64(rail.x)).contains(Int64(pointer.x) - Int64(origin.x)),
+              (0..<Int64(rail.y)).contains(Int64(pointer.y) - Int64(origin.y)),
+              let geometry = BarPointerGeometry(knobLength:0,trackLength:rail.x,maximum:maximum)
+        else { return nil }
+        return geometry.value(pointer:pointer.x,origin:origin.x,rounding:.nearestEven)
+    }
+
     static let startup = "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
     static let titleScript = "77f0e1395a0a322ba9b79b6e3cc81af2de869d5545b33fe4f0d0155e7d0328d3"
     private static let makerScript = "6bd46e301a95f2498a8b55e36379235397d5f135a7292c936ad96eca3281806d"

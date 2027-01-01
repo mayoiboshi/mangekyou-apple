@@ -169,9 +169,16 @@ extension ScriptMachine {
     /// Independent configured gain; the host must combine it with the channel
     /// volume envelope, without replacing an in-progress volume change.
     public func soundCategoryGains(only channels: Set<UInt64>? = nil) throws -> [UInt64: Int32] {
+        try soundCategoryGains(only:channels, applying:self)
+    }
+
+    /// The settings task edits its own volume table while the suspended game
+    /// still owns the playing streams. Do not copy handles or alter either VM.
+    package func soundCategoryGains(only channels: Set<UInt64>? = nil,
+                                   applying settings: ScriptMachine) throws -> [UInt64: Int32] {
         var result: [UInt64: Int32] = [:]
         for (handle, sound) in storage.soundChannels where sound.playing && (channels?.contains(handle) ?? true) {
-            let gain = try storage.soundCategoryGain(sound)
+            let gain = try settings.storage.soundCategoryGain(sound)
             guard (0...256).contains(gain) else {
                 throw ResourceError.rejected("sound_category_gain_outside_host_profile")
             }

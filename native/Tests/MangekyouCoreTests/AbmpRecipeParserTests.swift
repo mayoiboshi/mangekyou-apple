@@ -185,6 +185,44 @@ final class AbmpRecipeParserTests: XCTestCase {
         return out
     }
 
+    func testFirstLegacyControlsUseTheirOwnKeyWidthsAndClockFields() throws {
+        for (tag, version, stride, memo) in [("abdata12",15,92,24), ("abdata13",17,162,32)] {
+            var data = Data([6,0]) + Data("NoName".utf8)
+            data.append(Data(repeating:0, count:memo - data.count))
+            data.append(contentsOf:[2,0,65,66,1])
+            data.append(paddedTag("abmotion10"))
+            data.append(contentsOf:[4,0,84,101,115,116,1])
+            data.append(paddedTag("ablayer\(version)"))
+            data.append(contentsOf:[0,0,1,2,0])
+            var key = Data(repeating:0,count:stride)
+            key[4] = 6
+            key[0x1c] = 102
+            key[0x1e] = 24
+            key[0x2c] = 208
+            key[0x34] = 8
+            key[0x35] = 1
+            key[0x36] = 255
+            if version == 17 { key[0x89] = 3 }
+            data.append(key)
+            let second = data.count
+            key[0] = 250
+            data.append(key)
+            let result = try FirstLegacyMotion.decode(data,tag:tag)
+            XCTAssertEqual(result.version,version)
+            XCTAssertEqual(result.members.map(\.name),["Test"])
+            let layer = try XCTUnwrap(result.members.first?.layers.first)
+            XCTAssertEqual(layer.keys.map(\.time),[0,250])
+            XCTAssertEqual(layer.keys.first?.width,102)
+            XCTAssertEqual(layer.keys.first?.height,24)
+            XCTAssertEqual(layer.keys.first?.alpha,208)
+            XCTAssertEqual(layer.keys.first?.target,version == 15 ? 1 : 3)
+            XCTAssertThrowsError(try FirstLegacyMotion.decode(data.dropLast(),tag:tag))
+            XCTAssertThrowsError(try FirstLegacyMotion.decode(data + Data([0]),tag:tag))
+            data[second] = 0
+            XCTAssertThrowsError(try FirstLegacyMotion.decode(data,tag:tag))
+        }
+    }
+
     func testAbdata13WithImageSlotsAndEmptySoundTail() throws {
         let png = try makeTinyPNG(width: 4, height: 3)
         let meta = buildAbdata13Metadata(motionName: "*Enable", scalars: "*value[2]=42\n")

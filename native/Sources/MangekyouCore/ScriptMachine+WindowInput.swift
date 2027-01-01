@@ -298,20 +298,21 @@ extension ScriptMachine {
         }
         var soundmodeBarInput = false
         if click, buttonIndex == nil, let pointer {
-            // Soundmode's fixed SeekBar/VolumeBar are type-9 objects whose
-            // data8 `l2` layout supplies an empty thumb plus a resource-backed
-            // horizontal track. This bounded Mac candidate uses the pinned
-            // track extents and absolute mode-zero placement; it does not claim
-            // the original engine's transformed hit polygon or rounding mode.
+            // The canvas may receive clicks on transparent margins outside
+            // the host control. Apply the same bounds to that fallback.
             for handle in storage.bars.keys.sorted() {
                 guard var bar = storage.bars[handle], bar.enabled, !bar.locked,
                       bar.placementSet, let size = bar.hitTrackSize,
                       bar.resources.count == 3, let track = bar.resources[1],
-                      let callbackName = bar.userStrings[0],
-                      let value = SoundmodeBarPointerCandidate.value(callback: callbackName,
-                          trackSHA256: track.sourceSHA256, trackSize: size,
-                          origin: SIMD2(bar.placement[0], bar.placement[1]), maximum: bar.maximum,
-                          pointer: SIMD2(pointer.x, pointer.y)) else { continue }
+                      let callbackName = bar.userStrings[0] else { continue }
+                let origin = SIMD2(bar.placement[0],bar.placement[1])
+                let point = SIMD2(pointer.x,pointer.y)
+                let selected = usesFirstTitleWindow
+                    ? FirstTitleProfile.musicPointerValue(callback:callbackName,digest:track.sourceSHA256,
+                        bitmap:size,origin:origin,maximum:bar.maximum,pointer:point)
+                    : SoundmodeBarPointerCandidate.value(callback:callbackName,trackSHA256:track.sourceSHA256,
+                        trackSize:size,origin:origin,maximum:bar.maximum,pointer:point)
+                guard let value = selected else { continue }
                 if value != bar.value {
                     bar.movePointer(to: value, changeCycles: 4)
                     storage.bars[handle] = bar

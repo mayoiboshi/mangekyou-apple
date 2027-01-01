@@ -1,5 +1,14 @@
 import Foundation
+import AVFoundation
 import MangekyouCore
+
+extension AVAudioPlayer {
+    /// Fades may exceed unity. Clamp only the final output.
+    func applyGameVolume(_ source: Float, category: Float, master: Float) {
+        let output = min(1, source * category * master)
+        if volume != output { volume = output }
+    }
+}
 
 struct PlayerButtonAudio: Sendable {
     let source: ScriptLocation
@@ -11,6 +20,7 @@ struct FifthMenuSound {
     let source: ScriptLocation
     let channel: UInt64
     let filter: FifthAudioFilter
+    let sourceGain: Float
     let gain: Float
     let pan: Float
     let isVoice: Bool
@@ -18,13 +28,15 @@ struct FifthMenuSound {
     init?(_ task: ScriptMachine, entry: String?, secondTitle: Bool = false) throws {
         guard let source = task.soundPlaybackRequest, let channel = task.soundPlaybackChannel else { return nil }
         let stream = ScriptMachine.streamSaveChannelIndex(channel)
+        var previewVolume: Int32?
         if secondTitle {
             guard try SecondMenuAudio.accepts(task, source: source, channel: channel, entry: entry) else { return nil }
             isVoice = false
         } else if task.usesFirstTitleWindow {
-            guard let voice = FirstMenuAudio.isVoice(task, source: source, channel: channel, entry: entry)
+            guard let cue = try FirstMenuAudio.resolve(task, source: source, channel: channel, entry: entry)
             else { return nil }
-            isVoice = voice
+            isVoice = cue.isVoice
+            previewVolume = cue.previewVolume
         } else {
             guard let index = stream,
                   let voice = try FifthTitle.menuSoundIsVoice(task, source: source, index: index, entry: entry)
@@ -35,12 +47,13 @@ struct FifthMenuSound {
         self.channel = channel
         filter = .current(in: task, channel: channel)
         let category = try task.soundCategoryGains(only: [channel])[channel]
-        let volume = task.soundPlaybackInitialVolume ?? task.immediateSoundVolumes[channel]
+        let volume = previewVolume ?? task.soundPlaybackInitialVolume ?? task.immediateSoundVolumes[channel]
         let position = task.immediateSoundPans[channel]
         if secondTitle && (category == nil || volume == nil || position == nil) {
             throw ResourceError.rejected("second_menu_sound_state")
         }
-        gain = Float(category ?? 256) / 256 * Float(min(ScriptMachine.maximumNativeStreamVolume, max(0, volume ?? 256))) / 256
+        sourceGain = Float(min(ScriptMachine.maximumNativeStreamVolume, max(0, volume ?? 256))) / 256
+        gain = Float(category ?? 256) / 256 * sourceGain
         pan = Float(min(256, max(-256, position ?? 0))) / 256
     }
 }

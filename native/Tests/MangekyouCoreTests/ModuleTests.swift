@@ -3,6 +3,26 @@ import Foundation
 @testable import MangekyouCore
 
 final class ModuleTests: XCTestCase {
+    func testFirstMusicPointerExcludesBitmapPadding() {
+        let seek = "dfa258edcb8c202d7f14a42cc68063a8e48e91d23a9acf831b9f65c59ee97103"
+        let volume = "2a49af71474099d1ee9174d4f8f93f49d438f44f102b2f5c88ecc39675012357"
+        func hit(_ x: Int32, _ y: Int32, seekBar: Bool = false) -> Int32? {
+            FirstTitleProfile.musicPointerValue(callback:seekBar ? "@@!Seek" : "@@!Volume",
+                digest:seekBar ? seek : volume,bitmap:seekBar ? SIMD2(400,32) : SIMD2(208,32),
+                origin:seekBar ? SIMD2(210,94) : SIMD2(700,92),maximum:100,pointer:SIMD2(x,y))
+        }
+        XCTAssertEqual(hit(700,92),0)
+        XCTAssertEqual(hit(798,100),50)
+        XCTAssertEqual(hit(895,107),99)
+        XCTAssertNil(hit(896,100))
+        XCTAssertNil(hit(798,108))
+        XCTAssertNil(hit(.min,100))
+        XCTAssertEqual(hit(608,113,seekBar:true),100)
+        XCTAssertNil(hit(609,113,seekBar:true))
+        XCTAssertNil(hit(608,114,seekBar:true))
+        XCTAssertNil(FirstTitleProfile.musicRailSize(callback:"@@!Seek",digest:volume,bitmap:SIMD2(208,32)))
+    }
+
     func testNumberedRouteTagsRequireRegisteredCallsAndCarryTheCallerPath() throws {
         try temporary { root in
             let script = try write(root, "chapter.s", #"""
@@ -48,7 +68,7 @@ final class ModuleTests: XCTestCase {
             let script = try write(root, "window.s", "\\gvar,msg,MessageText,NameText\r\n\\wait,1")
             let dir = try SafeDirectory(root)
             let program = try ScriptProgram(ScriptDocument(data: dir.read(script.sourceFile), relativePath: script.sourceFile))
-            let config = try ScriptTable(data: Data("Font[0].StyleColor=$000000\r\nFont[1].Style=5\r\nFont[1].StyleColor=$FFFFFF\r\n".utf8),
+            let config = try ScriptTable(data: Data("Font[0].Style=13\r\nFont[0].StyleColor=$000000\r\nFont[1].Style=5\r\nFont[1].StyleColor=$FFFFFF\r\n".utf8),
                                          relativePath: "config.txt")
             for first in [true, false] {
                 let title = ScriptModuleReference(logicalPath: "startup.s", sourceFile: "data0.pack/startup.s",
@@ -57,9 +77,21 @@ final class ModuleTests: XCTestCase {
                 var machine = try ScriptMachine(program: program, allowExperimental: true,
                     repository: ScriptRepository(directory: dir, catalog: catalog), configuration: config)
                 XCTAssertNil(machine.firstSpeakerOutline)
+                XCTAssertNil(machine.firstDialogueOutline)
                 try machine.run()
                 XCTAssertNil(machine.stopReason)
-                guard first else { XCTAssertNil(machine.firstSpeakerOutline); continue }
+                guard first else {
+                    XCTAssertNil(machine.firstSpeakerOutline)
+                    XCTAssertNil(machine.firstDialogueOutline)
+                    continue
+                }
+                let body = try XCTUnwrap(machine.firstDialogueOutline)
+                XCTAssertEqual(try machine.value(named: "MessageText"), .object(body.handle))
+                XCTAssertEqual(body.argb, 0xff00_0000)
+                machine.storage.fontOverrides["Font[0].StyleColor"] = .integer(0x112233)
+                XCTAssertEqual(machine.firstDialogueOutline?.argb, 0xff11_2233)
+                machine.storage.fontOverrides["Font[0].Style"] = .integer(0)
+                XCTAssertNil(machine.firstDialogueOutline)
                 let outline = try XCTUnwrap(machine.firstSpeakerOutline)
                 XCTAssertEqual(try machine.value(named: "NameText"), .object(outline.handle))
                 XCTAssertNotEqual(try machine.value(named: "MessageText"), .object(outline.handle))

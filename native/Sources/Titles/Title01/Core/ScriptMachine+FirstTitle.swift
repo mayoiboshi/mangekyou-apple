@@ -102,6 +102,15 @@ extension ScriptMachine {
         return value != 0
     }
 
+    /// With no selected button or changed slider, these menu callbacks
+    /// still query right click and Escape during the left-click cycle.
+    static func firstRoomKeyQuery(_ location: ScriptLocation) -> Bool {
+        switch (location.sourceSHA256, location.lineNumber) {
+        case (firstAlbumPage,154), (firstReplayPage,102), (firstMusicPage,282): return true
+        default: return false
+        }
+    }
+
     /// Each of these pages handles right click and Escape together in k2.
     /// In particular, the music room stops a playing track on the first
     /// cancel and only leaves the room on the next one.
@@ -120,28 +129,60 @@ extension ScriptMachine {
 
     package var firstDialogueFont: String? { Self.messageFontName(0, storage: storage) }
 
-    /// The first title's separate NameText window uses font slot 1.
-    /// The script supplies the fill per speaker, the font supplies the edge.
+    /// Only the two AVG text objects in the first title use these combinations.
+    /// Keep the script's fill and honor any live overrides of the font slot.
     package var firstSpeakerOutline: (handle: UInt64, argb: UInt32)? {
+        firstTextOutline("nametext", slot: 1, style: 5)
+    }
+
+    package var firstDialogueOutline: (handle: UInt64, argb: UInt32)? {
+        firstTextOutline("messagetext", slot: 0, style: 13)
+    }
+
+    private func firstTextOutline(_ name: String, slot: Int, style: Int32) -> (UInt64, UInt32)? {
         guard usesFirstTitleWindow,
-              case .object(let id) = storage.global[Data("nametext".utf8)]?.first,
-              storage.messages[id] != nil else { return nil }
+              case .object(let id) = storage.global[Data(name.utf8)]?.first,
+              storage.messages[id] != nil, let edge = firstFontEdge(slot:slot,style:style) else { return nil }
+        return (id,edge)
+    }
+
+    package var firstSettingsEdge: UInt32? {
+        guard usesFirstTitleWindow, playbackStatus.currentLocation?.sourceSHA256 == Self.firstConfigurationPage
+        else { return nil }
+        return firstFontEdge(slot:0,style:13)
+    }
+
+    private func firstFontEdge(slot: Int, style: Int32) -> UInt32? {
         func option(_ property: String) -> Int32? {
-            let key = "Font[1]." + property
+            let key = "Font[\(slot)]." + property
             if let value = storage.fontOverrides[key] { return value.integer }
             guard let text = try? storage.configuration?.value(for: key) else { return nil }
             return ScriptExpression.integerTextCache(text)
         }
-        guard option("Style") == 5, let rgb = option("StyleColor"), (0...0x00ff_ffff).contains(rgb) else {
+        guard option("Style") == style, let rgb = option("StyleColor"), (0...0x00ff_ffff).contains(rgb) else {
             return nil
         }
-        return (id, 0xff00_0000 | UInt32(rgb))
+        return 0xff00_0000 | UInt32(rgb)
     }
 
     /// The first dialog's [pc,%s] carries a literal phrase, unlike the
     /// numeric pc instruction. Project the active call's text on its own
     /// surface without changing numeric text handling or the saved VM.
     package var firstDisplayMessages: [MessageTextLayer] {
+        if usesFirstTitleWindow, playbackStatus.currentLocation?.sourceSHA256 == Self.firstConfigurationPage {
+            return storage.messages.keys.sorted().compactMap { handle in
+                guard var message = storage.messages[handle] else { return nil }
+                // Layout.s queues this sample without the explicit mc used by
+                // the font preview. Project it on a copy, never drain the VM.
+                if message.background?.sourceSHA256 == Self.firstConfigurationOpacityPreview {
+                    if message.committedOutput.isEmpty { message.committedOutput = message.pendingOutput }
+                    // Its initial [n,10] moves the pen by ten pixels, not a
+                    // line of Core Text. The host uses the authored offset.
+                    message.committedOutput.removeAll { $0 == .directive(name:"n", operands:[10]) }
+                }
+                return projectedMessageTextLayer(handle:handle,message:message)
+            }
+        }
         guard usesFirstTitleWindow,
               let frame = storage.frames.reversed().first(where: { frame in
                   guard let label = frame.entryLabel.map(asciiLower) else { return false }

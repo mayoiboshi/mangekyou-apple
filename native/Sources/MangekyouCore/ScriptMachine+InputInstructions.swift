@@ -61,11 +61,16 @@ extension ScriptMachine {
         let arrows = ["$00026", "$00028", "$00021", "$00022", "$30026", "$30028", "$30021", "$30022"]
         let logNavigation = isLinkedLogTask && (keys == arrows + ["$2000D"] ||
             (keys == arrows && usesFirstTitleWindow && record.location.sourceSHA256 == Self.firstLogScript))
+        // The key scan cannot consume a pending left click. Keep that event
+        // for sc or the normal stop-callback return.
+        let firstRoomPointer = pendingClick && pointerPosition != nil && standardKeys &&
+            Self.firstRoomKeyQuery(record.location) && usesFirstTitleWindow
         guard entryScope == [ScriptStorage.inputHandle],
               stopCallbackFrameDepth != nil,
               (pointerPosition != nil || pendingLoadEscape || pendingAlbumViewerKey != nil ||
                pendingDialogueLogNavigation != nil || pendingDialogueLogWheel != nil || barInputCallbackActive),
-              !pendingClick, standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
+              !pendingClick || firstRoomPointer,
+              standardKeys || albumKeys || logKeys || logWheel || logNavigation else {
             throw ResourceError.rejected("input_key_range_outside_pointer_profile")
         }
         // 0x6ca240 dispatches k2 to 0x6ca068. The inclusive key scan
@@ -86,7 +91,9 @@ extension ScriptMachine {
             step.action = "input_dialogue_log_wheel_candidate"
         } else {
             try step.storage.resultInteger(escape ? 0x1001b : 0)
-            step.action = escape ? "input_load_escape_candidate" : "input_key_range_empty_pointer_cycle_candidate"
+            step.action = escape ? "input_load_escape_candidate" :
+                (firstRoomPointer ? "input_key_range_during_pointer_click_candidate" :
+                                    "input_key_range_empty_pointer_cycle_candidate")
             if escape { pendingLoadEscape = false }
         }
     }
