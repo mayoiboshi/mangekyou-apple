@@ -11,6 +11,10 @@ enum FirstTitleSurface: String {
     case soundBack = "356b5c8db6841e8945f1933575f9b73b23879fa29d7e6c05322370b8b46f59ac"
     case soundTrack = "19f1e7e2d30b6ec988a7c00010f14a23f161a18f2100be4d1eab63ebdb08eefb"
     case soundPlay = "eacd535ed2516538f24d7e040f873e5bf6c31fb76b65f0e6d1aa8b16711de6e8"
+    case soundPrevious = "9d5621a370cbb918d0d42c4a6cf1b7a178e3b5d2ec8ea6a89f3e6610e8481585"
+    case soundNext = "36530ca22c42966814cb1c41a567f6c69fd86021ed7194023e80fcd0dfade34a"
+    case soundLoop = "c623b8529af2cffe0476d24c645b8036004c0f725e3f65925d2a4aff900d3016"
+    case upperButton = "fb2b39825a60370717f447cba91a1c08289c94f2d395cdf04f76020d552e3352"
     case logLine = "67d8c695ea0de7c2dda56b9cd0951158900ea09bbe3eb6e4ac9df09fa25cdfd0"
     case logBack = "ebc7b94267bd56f2fff8d5a214aa2fd024b8066c6bd02f29cfffc9fb401bd851"
     case logVoice = "96808f0906efa6ab513e452a5822bbbdf4cb38e79d29f19bb6ec4bad610b3f83"
@@ -23,8 +27,7 @@ enum FirstTitleSurface: String {
     case speedLines = "d1a6d14983b67adda173010aea9f7c4c3138767fbf768dd5695ce6cd8baf1685"
 
     // Title 01 Button_Data.b has two 624 × 128 rasters with a (50, 50) anchor.
-    static let slotFrameDigest =
-        "f5d0f737188e3737d763e9c9a48ba38d96625e85c45d723c68d31fd457208f45"
+    case slotFrame = "f5d0f737188e3737d763e9c9a48ba38d96625e85c45d723c68d31fd457208f45"
 
     case slotPage = "6e3acebd1c0b2e1bb28c4c0d95c385de30fc7575bd464ebe46c34156ba96983b"
     case slotDelete = "56364220b5ae5097dbbb9bf189e60db7c0beaa4d4295f37aa2b7259d62500782"
@@ -38,15 +41,14 @@ enum FirstTitleSurface: String {
         return nil
     }
 
-    // Both first-title save layouts initialize NoText and MessageText with
-    // these cell sizes. Clearing an empty slot removes the inline size tags.
-    // The default 24 pt Chinese font then yields zero lines in the 32 px box.
-    static func slotTextSize(_ layer: ScriptMachine.MessageTextLayer) -> (width: Int32, height: Int32)? {
+    // Clearing a slot drops the inline tags. Preserve each original template's
+    // separate cell metrics and keep the red number/date out of MessageText.
+    static func slotTextStyle(_ layer: ScriptMachine.MessageTextLayer) -> (width: Int32, height: Int32, color: UInt32?)? {
         guard layer.priority == 110,
-              let bounds = layer.canvasBounds, bounds.count == 4, bounds[3] - bounds[1] == 32 else { return nil }
-        switch bounds[2] - bounds[0] {
-        case 400: return (16, 14)
-        case 600: return (18, 18)
+              let bounds = layer.canvasBounds, bounds.count == 4 else { return nil }
+        switch (bounds[2] - bounds[0], bounds[3] - bounds[1]) {
+        case (400,32): return (16,14,0xffff0000)
+        case (600,32), (400,80): return (18,18,nil)
         default: return nil
         }
     }

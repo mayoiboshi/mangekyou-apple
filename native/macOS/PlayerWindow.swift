@@ -127,6 +127,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         let thumb: CGRect
     }
     let dragTarget: DragTarget?
+    let onPrimary: ((FirstControlInput.Event, CGPoint) -> Bool)?
     let onWheel: ((Int32) -> Void)?
     let onDrag: ((Int32) -> Void)?
     let onSecondaryClick: (() -> Void)?
@@ -139,6 +140,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
 
     func updateNSView(_ view: PointerView, context: Context) {
         view.dragTarget = dragTarget
+        view.onPrimary = onPrimary
         view.onWheel = onWheel
         view.onDrag = onDrag
         view.onSecondaryClick = onSecondaryClick
@@ -160,6 +162,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         var stopFastForwardTarget: CGRect?
         var onStopFastForward: (() -> Void)?
         var dragTarget: DragTarget?
+        var onPrimary: ((FirstControlInput.Event, CGPoint) -> Bool)?
         private var monitor: Any?
         private var remainder: CGFloat = 0
         private var dragging = false
@@ -187,7 +190,11 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
 
         private func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window else {
-                if event.type == .leftMouseUp { dragging = false; lastDragY = nil }
+                if event.type == .leftMouseUp {
+                    dragging = false
+                    lastDragY = nil
+                    _ = onPrimary?(.cancel,.zero)
+                }
                 return false
             }
             // Leave sheets and text editors alone. Plain Tab otherwise
@@ -217,6 +224,25 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
                 return true
             }
             if event.type != .scrollWheel {
+                if let onPrimary {
+                    guard window.attachedSheet == nil, viewport.scale > 0 else {
+                        _ = onPrimary(.cancel,.zero)
+                        return false
+                    }
+                    let phase: FirstControlInput.Event
+                    switch event.type {
+                    case .leftMouseDown:
+                        guard visibleRect.contains(position), viewport.canvasPoint(position) != nil else { return false }
+                        phase = .down
+                    case .leftMouseDragged: phase = .dragged
+                    case .leftMouseUp: phase = .up
+                    default: return false
+                    }
+                    // A captured drag can extend beyond the letterboxed canvas.
+                    let point = CGPoint(x:(position.x - viewport.origin.x) / viewport.scale,
+                                        y:(position.y - viewport.origin.y) / viewport.scale)
+                    if onPrimary(phase,point) { return true }
+                }
                 if event.type == .leftMouseDown {
                     guard let dragTarget, visibleRect.contains(position), let point = viewport.canvasPoint(position),
                           dragTarget.track.contains(point) else { return false }
@@ -265,6 +291,7 @@ struct DialogueFrameTexture: Sendable {
     let image: CGImage
     let bounds: CGRect
     let alpha: UInt8
+    var firstSettingsMask = false
     var usesBoundSource = false
     var rotation: Double = 0
     var beforePetals = false
@@ -274,9 +301,10 @@ struct PlayerLayer: Sendable, Identifiable {
     static let savedCaptureID = UInt64.max
     static let openingWhiteOverlapID = UInt64.max - 2
     static let logScrollbarThumbID = UInt64.max - 3
+    static let logScrollbarTrackID = UInt64.max - 4
     let id: UInt64
     var image: CGImage
-    let hoverImage: CGImage?
+    var hoverImage: CGImage?
     var x: Int32
     var y: Int32
     var priority: Int32
@@ -317,7 +345,12 @@ struct PlayerLayer: Sendable, Identifiable {
     var firstTimed = false
     var firstThumbnail: (rest: CGImage, hover: CGImage, frameOffset: CGPoint, artOffset: CGPoint)?
     var firstCaption: CGImage?
-    var firstHitSize: CGSize?
+    var firstHoverTip: CGImage?
+    var firstControlArt: FirstControlArt?
+    var firstSlider: FirstSlider?
+    var firstSavePulse: FirstSavePulse?
+    var firstSlotLocked: Bool?
+    var firstLocalHit: CGRect?
     var titleHoverMark: CGImage?
     var firstSelection = false
     var firstTitleHit = false
@@ -328,25 +361,21 @@ struct PlayerLayer: Sendable, Identifiable {
     var choiceTransition: ChoiceGroupMotion? = nil
 
     var bounds: CGRect {
-        if let firstHitSize {
-            let left = CGFloat(x) - firstHitSize.width * CGFloat(alignmentXPercent) / 100
-            let top = CGFloat(y) - firstHitSize.height * CGFloat(alignmentYPercent) / 100
-            return CGRect(origin: CGPoint(x: left, y: top), size: firstHitSize)
-        }
+        if let firstSlider, firstSlider.handle == id { return firstSlider.track }
+        if let firstLocalHit { return firstLocalHit.offsetBy(dx:CGFloat(x),dy:CGFloat(y)) }
         if let draws = fifthDraws { return draws.reduce(CGRect.null) { $0.union($1.rect) } }
         if let textures = dialogueFrameTextures { return textures.first?.bounds ?? .zero }
         return bounds(for: image)
     }
 
     func containsInteractivePoint(_ point: CGPoint) -> Bool {
-        guard opacity > 0, choiceTransition?.alpha != 0, !firstTitleEntering else { return false }
+        guard opacity > 0, choiceTransition?.alpha != 0, !firstTitleEntering, firstSlotLocked != true,
+              firstControlArt?.locked != true else { return false }
         if firstTitleHit {
             // The title button's type-6 key is 120 × 32, centered on placement.
             return CGRect(x: CGFloat(x) - 60, y: CGFloat(y) - 16, width: 120, height: 32).contains(point)
         }
-        // SelectButton.b: the type-6 hit key is 570 × 50 inside 576 × 64.
         let box = bounds
-        if firstSelection { return box.insetBy(dx: box.width * 6 / 576, dy: box.height * 10 / 64).contains(point) }
         if secondTitleButton {
             return CGRect(x: box.midX - 80, y: box.midY - 20, width: 160, height: 40).contains(point)
         }
@@ -389,6 +418,15 @@ struct PlayerState: Sendable {
     let first: Bool
     let firstChinese: Bool
     let firstSpeakerOutline: (handle: UInt64, argb: UInt32)?
+    let firstDialogueOutline: (handle: UInt64, argb: UInt32)?
+    let firstSettingsEdge: UInt32?
+
+    func outline(for id: UInt64) -> (color: UInt32, radius: CGFloat)? {
+        if let name = firstSpeakerOutline, name.handle == id { return (name.argb, 1) }
+        if let body = firstDialogueOutline, body.handle == id { return (body.argb, 2) }
+        return nil
+    }
+
     let second: Bool
     let secondChinese: Bool
     var hasGameControls: Bool { first || second || fifth }
@@ -409,6 +447,7 @@ struct PlayerState: Sendable {
     var isTerminal: Bool { status.phase == .stopped || status.phase == .finished }
     let buttonSounds: [UInt64: [Int32: PlayerButtonAudio]]
     let channelMix: [UInt64: Int32]
+    let suspendedChannelMix: [UInt64: Int32]?
     let channelFilter: FifthAudioFilter
     let choiceButtons: [UInt64: Int32]
     let visibleChoiceButtons: [UInt64: Int32]
@@ -463,6 +502,7 @@ struct PlayerState: Sendable {
                 ScriptMachine.firstMusicPage].contains(page) ? .firstMenuEscape : nil
     }
     func interactiveTrack(_ bar: ScriptMachine.SoundmodeBarControl) -> CGRect {
+        if first, let slider = layers.first(where: { $0.id == bar.handle })?.firstSlider { return slider.track }
         if fifth || second, bar.knob != nil, let track = layers.first(where: { $0.id == bar.handle }) {
             return track.bounds
         }
@@ -2594,14 +2634,21 @@ actor PlayerSession {
                   let texture = recipe.embeddedTexture(layer.resource, slot: slot) else { return nil }
             // These configuration containers reserve textures for the host's
             // message surface and opacity callback. Draw the script text once.
-            if configurationPreview &&
-                (texture.name.hasPrefix("*MesAlpha") || texture.name.hasPrefix("*MesSurface")) { continue }
+            let firstMask = firstTitle && configurationPreview && texture.name == "*MesAlpha.png"
+            if configurationPreview && (texture.name.hasPrefix("*MesSurface") ||
+                (!firstMask && texture.name.hasPrefix("*MesAlpha"))) { continue }
             // WindowFrame_Window's *MesSurface is a script-owned text
             // surface. Its embedded sample contains placeholder squares.
             // The canvas draws live text when the next message is committed.
             if (secondWindow || layer.resource.sourceSHA256 == Self.dialogueFrameDigest) &&
                 texture.name.hasPrefix("*MesSurface") { continue }
-            guard texture.hasZeroAnchorOffset else { return nil }
+            // The two title-01 sample masks are byte-identical. Only the
+            // font sample carries the legacy sub-pixel anchor residue.
+            let tinyFontMask = firstMask && slot == 1 &&
+                layer.resource.sourceSHA256 == ScriptMachine.firstConfigurationFontPreview &&
+                texture.location.rangeSHA256 == "0f03ebdfe5d44586b005c44d9d7aa9879a00fded445fd892d9332976d9aadf7e" &&
+                recipe.hasTinyAnchorOffsetCandidate(layer.resource,slot:slot)
+            guard texture.hasZeroAnchorOffset || tinyFontMask else { return nil }
             let source = layer.boundTextureLocations[slot] ?? texture.location
             let image = try staticRaster(source, selectedMember: nil).image
             guard let rawBounds = recipe.fullTextureRectangle(key, size: CGSize(width: image.width, height: image.height),
@@ -2617,13 +2664,14 @@ actor PlayerSession {
             let pixelBounds = CGRect(x: bounds.minX.rounded(), y: bounds.minY.rounded(),
                                      width: bounds.width.rounded(), height: bounds.height.rounded())
             let previewAlpha: UInt8?
-            if opacityPreview && slot == (firstTitle ? 1 : 0) {
+            if firstMask || (!firstTitle && opacityPreview && slot == 0) {
                 previewAlpha = machine.configurationMessageAlpha
             } else if (fifthTitle != nil && layer.resource.sourceSHA256 == Self.dialogueFrameDigest) || secondWindow,
                       texture.name == "*MesAlpha.png", let setting = machine.researchMessageAlphaSettings["MessageAlpha"] {
                 previewAlpha = UInt8(clamping: (Int(setting) * Int(alpha) + 127) / 255)
             } else { previewAlpha = nil }
             result.append(.init(image: image, bounds: pixelBounds, alpha: previewAlpha ?? alpha,
+                                firstSettingsMask:firstMask,
                                 usesBoundSource: layer.boundTextureLocations[slot] != nil))
         }
         return result.isEmpty ? nil : result
@@ -2804,6 +2852,7 @@ actor PlayerSession {
 
     private func snapshot(movie: PlayerMovie? = nil, isSystemLoadFrame: Bool = false,
                           isSystemSaveTask: Bool = false,
+                          firstSettingsOwner: ScriptMachine? = nil,
                           sceneFrames: [UInt64: CGImage] = [:], sceneIssues: [UInt64: String] = [:]) -> PlayerState {
         // A restored session initially waits for saved audio to start. Check
         // its actual live controls when it reaches the first interactive stop.
@@ -3466,7 +3515,6 @@ actor PlayerSession {
                     (secondTitle && SecondLayerRenderer.dialogButtons.contains(layer.resource.sourceSHA256)) ||
                     isSystemLoadFrame && raster.originOffset == .zero &&
                         (layer.resource.sourceSHA256 == Self.saveSlotFrameDigest ||
-                         (firstTitle && layer.resource.sourceSHA256 == FirstTitleSurface.slotFrameDigest) ||
                          Self.saveFooterButtonDigests.contains(layer.resource.sourceSHA256) ||
                          machine.isLoadPageChecked(layer.id)) {
                     // The dialog script positions these raw rasters by their center.
@@ -3778,16 +3826,25 @@ actor PlayerSession {
             .union(systemTaskMenuButtons).union(machine.loadConfirmationButtons.keys).union(hoverableLayers) {
             let sounds = [Int32(0), 1].reduce(into: [Int32: PlayerButtonAudio]()) { sounds, slot in
                 guard let source = machine.buttonSound(handle, slot: slot) else { return }
-                let bus = fifthTitle != nil || secondTitle ? try? machine.researchButtonSound(handle, slot: slot) : nil
+                let fallback = firstTitle ? FirstMenuAudio.fallbackType(for: source) : nil
+                let bus = fifthTitle != nil || secondTitle || firstTitle
+                    ? try? machine.researchButtonSound(handle, slot: slot, fallbackType: fallback) : nil
                 sounds[slot] = PlayerButtonAudio(source: source, gain: Float(bus?.categoryGain ?? 256) / 256)
             }
             if !sounds.isEmpty { buttonSounds[handle] = sounds }
         }
         let channelMix: [UInt64: Int32]
-        do { channelMix = fifthTitle != nil || secondTitle ? try machine.soundCategoryGains() : [:] }
+        do { channelMix = fifthTitle != nil || secondTitle || firstTitle ? try machine.soundCategoryGains() : [:] }
         catch {
             channelMix = Dictionary(uniqueKeysWithValues: machine.activeSoundChannels.map { ($0, 0) })
             unavailableLayers.append("声道音量无法确认 · \(error)")
+        }
+        let suspendedChannelMix: [UInt64: Int32]?
+        do {
+            suspendedChannelMix = try firstSettingsOwner?.soundCategoryGains(applying: machine)
+        } catch {
+            suspendedChannelMix = nil
+            unavailableLayers.append("设置页声道音量无法确认 · \(error)")
         }
         let channelFilter: FifthAudioFilter = fifthTitle != nil || secondTitle
             ? .current(in: machine, channel: machine.soundPlaybackChannel) : .dry
@@ -3809,6 +3866,8 @@ actor PlayerSession {
             (machine.phase == .waitingForSoundPosition || machine.phase == .waitingForSoundSeek)
         return PlayerState(first: firstTitle, firstChinese: firstTranslation != nil,
                            firstSpeakerOutline: firstTitle && !isSystemLoadFrame ? machine.firstSpeakerOutline : nil,
+                           firstDialogueOutline: firstTitle && !isSystemLoadFrame ? machine.firstDialogueOutline : nil,
+                           firstSettingsEdge:firstTitle && isSystemLoadFrame ? machine.firstSettingsEdge : nil,
                            second: secondTitle, secondChinese: secondTitle && chinese != nil,
                            firstMenuKeys: firstTitle ? machine.firstMenuKeys : nil,
                            firstAlbumViewer: firstTitle && machine.isFirstAlbumViewer,
@@ -3817,7 +3876,8 @@ actor PlayerSession {
                            sceneAudio:firstSceneAudio, fifth: fifthTitle != nil, fifthFont: selectedFont, reducedResolution: reducedResolution,
                            camera: camera, textInput: machine.textInputRequest,
                            playbackIdentity: playbackIdentity, cutinSource: cutinSource, cutin: cutin, status: machine.playbackStatus, buttonSounds: buttonSounds,
-                           channelMix: channelMix, channelFilter: channelFilter, choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
+                           channelMix: channelMix, suspendedChannelMix: suspendedChannelMix, channelFilter: channelFilter,
+                           choiceButtons: choiceButtons, visibleChoiceButtons: visibleChoiceButtons, choiceText: choiceText, choiceTextSizes: choiceTextSizes,
                            choiceTextStyles: visibleChoiceButtons.keys.reduce(into: [:]) { $0[$1] = machine.storyChoiceTextStyle($1) },
                            waitingForChoice: machine.isWaitingForStoryChoice,
                            secondCanAdvance: secondTitle && !isSystemLoadFrame && machine.isResearchMessageAutoWait &&
@@ -3910,10 +3970,17 @@ actor PlayerSession {
         }
         func make(_ id: UInt64, _ image: CGImage, dx: Int32, dy: Int32, z: Int32) -> PlayerLayer {
             PlayerLayer(id: id, image: image, hoverImage: nil, x: bar.origin.x + dx, y: bar.origin.y + dy,
-                priority: bar.priority + z, opacity: bar.locked ? 120 : 255, scaleXPercent: 100, scaleYPercent: 100,
+                priority: bar.priority + z, opacity: !firstTitle && bar.locked ? 120 : 255, scaleXPercent: 100, scaleYPercent: 100,
                 alignmentXPercent: 0, alignmentYPercent: 0, usesVolumeButtonOffsets: false, isWindowControl: false)
         }
-        var layers = [make(bar.handle, track, dx: seek ? 0 : -6, dy: seek ? -6 : -8, z: 0)]
+        var frame = make(bar.handle, track, dx: seek ? 0 : -6, dy: seek ? -6 : -8, z: 0)
+        if firstTitle {
+            // Retain the full progress image so even an empty bar can preview a drag.
+            var progress = make(UInt64.max / 2 + bar.handle, fill, dx:seek ? 0 : 2, dy:seek ? 2 : 0, z:1)
+            try firstLayers.musicSlider(bar,recipe:recipe,frame:&frame,fill:&progress)
+            return [frame,progress]
+        }
+        var layers = [frame]
         let count = Int((Double(fill.width) * Double(bar.value) / Double(bar.maximum)).rounded(.toNearestOrEven))
         if count > 0, let part = fill.cropping(to: CGRect(x: 0, y: 0, width: count, height: fill.height)) {
             layers.append(make(UInt64.max / 2 + bar.handle, part, dx: seek ? 0 : 2, dy: seek ? 2 : 0, z: 1))
@@ -3922,6 +3989,10 @@ actor PlayerSession {
     }
 
     private func configurationBarLayers(_ bar: ScriptMachine.SoundmodeBarControl) throws -> [PlayerLayer] {
+        if firstTitle {
+            return try firstLayers.configurationSlider(bar, recipe:recipe,
+                raster:{ try staticRaster($0,selectedMember:nil).image })
+        }
         func raster(_ container: ScriptLocation, member name: String) throws -> CGImage {
             guard let member = try recipe.member(container, name) else {
                 throw ResourceError.rejected("configuration_bar_texture_missing")
@@ -3936,7 +4007,7 @@ actor PlayerSession {
         let track = try raster(bar.track, member: name)
         let thumb = try raster(knob, member: "メーターつまみ_off.png")
         var origin = bar.origin
-        if firstTitle || fifthTitle != nil || secondTitle {
+        if fifthTitle != nil || secondTitle {
             // Placement stores the start of the visible rail.
             // Its texture also contains transparent margins and a shadow.
             guard track.width == Int(bar.trackSize.x), track.height == Int(bar.trackSize.y),
@@ -3946,8 +4017,8 @@ actor PlayerSession {
                   }), key.literalAnchorRatio?.x == 0, key.literalAnchorRatio?.y == 0,
                   let shift = recipe.axisAlignedState([key]), shift.scaleX == 1, shift.scaleY == 1,
                   let dx = Int32(exactly:shift.x), let dy = Int32(exactly:shift.y),
-                  dx == (firstTitle ? (bar.trackSize.x == 480 ? -8 : -6) : (bar.trackSize.x == 480 ? -10 : -8)),
-                  dy == ((firstTitle || secondTitle) && bar.trackSize.x == 256 ? -10 : -11) else {
+                  dx == (bar.trackSize.x == 480 ? -10 : -8),
+                  dy == (secondTitle && bar.trackSize.x == 256 ? -10 : -11) else {
                 throw ResourceError.rejected("control_track_geometry")
             }
             origin = SIMD2(Int32(clamping:Int64(origin.x)+Int64(dx)), Int32(clamping:Int64(origin.y)+Int64(dy)))
@@ -3980,11 +4051,12 @@ actor PlayerSession {
         typealias Bar = ScriptMachine.DialogueLogScrollbar
         let knobX = bar.x + (Bar.trackWidth - Bar.knobWidth) / 2
         if firstTitle && bar.track.sourceSHA256 == ScriptMachine.firstLogTrack {
-            return try [
-                layer(UInt64.max - 4, raster(bar.track, slot: 0), x: bar.x - 8, y: bar.y - 6, priority: bar.priority),
-                layer(PlayerLayer.logScrollbarThumbID, raster(bar.knob, slot: 0), x: knobX - 4,
-                      y: bar.y + bar.knobOffset - 9, priority: bar.priority + 10, alpha: bar.locked ? 110 : 255)
-            ]
+            var frame = try layer(PlayerLayer.logScrollbarTrackID, raster(bar.track,slot:0),
+                                  x:bar.x - 8,y:bar.y - 6,priority:bar.priority)
+            var thumb = try layer(PlayerLayer.logScrollbarThumbID, raster(bar.knob,slot:0),x:knobX - 4,
+                                  y:bar.y + bar.knobOffset - 9,priority:bar.priority + 10)
+            try firstLayers.logSlider(bar,recipe:recipe,frame:&frame,thumb:&thumb,active:raster(bar.knob,slot:1))
+            return [frame,thumb]
         }
         // The time-zero keys of the pinned resources supply these texture offsets and alpha.
         return try [
@@ -4877,14 +4949,19 @@ actor PlayerSession {
         let decodedStateLength: Int
     }
 
-    private var menuPreview: (id: UUID, player: AVAudioPlayer, completion: PlayerAudioCompletion, gain: Float)?
+    private var menuPreview: (id: UUID, player: AVAudioPlayer, completion: PlayerAudioCompletion, sound: FifthMenuSound)?
 
     func refreshMenuVolume() {
         guard let preview = menuPreview else { return }
         let preferences = UserDefaults.standard
         let muted = SecondLocalLaunch.checking || preferences.bool(forKey: "player.isMuted")
         let master = preferences.object(forKey: "player.masterVolume") as? Double ?? 1
-        preview.player.volume = muted ? 0 : min(1, Float(min(1, max(0, master))) * preview.gain)
+        var gain = preview.sound.gain
+        if firstTitle, isConfigurationTask, let task = systemLoadTask,
+           let level = try? task.soundCategoryGains(only: [preview.sound.channel])[preview.sound.channel] {
+            gain = preview.sound.sourceGain * Float(level) / 256
+        }
+        preview.player.volume = muted ? 0 : min(1, Float(min(1, max(0, master))) * gain)
     }
 
     private func stopMenuPreview() {
@@ -4924,7 +5001,7 @@ actor PlayerSession {
         player.delegate = completion
         player.pan = sound.pan
         stopMenuPreview()
-        menuPreview = (id, player, completion, sound.gain)
+        menuPreview = (id, player, completion, sound)
         refreshMenuVolume()
         guard player.play() else {
             stopMenuPreview()
@@ -5331,8 +5408,12 @@ actor PlayerSession {
             writeDisplayConfigurationTrace(
                 "player_system_task_frame entry:\(systemLoadTaskEntryLabel ?? "nil") phase:\(machine.phase.rawValue) stop_callback_buttons:\(machine.stopCallbackButtons.count) controls:[\(controls)] title_buttons:\(machine.titleButtons.count)")
         }
+        // After the swap, task is the suspended game. Its streams must keep
+        // their positions, fades and handles while the settings UI is open.
+        if firstTitle && isConfigurationTask { refreshMenuVolume() }
         return snapshot(isSystemLoadFrame: true,
-                        isSystemSaveTask: systemLoadTaskEntryLabel?.lowercased() == "@@!save")
+                        isSystemSaveTask: systemLoadTaskEntryLabel?.lowercased() == "@@!save",
+                        firstSettingsOwner: firstTitle && isConfigurationTask ? task : nil)
     }
 
     func takeSaveStreamChannelTransitions() -> ([StreamChannelTransition], Int) {
@@ -6351,6 +6432,8 @@ struct PlayerWindow: View {
     @State private var state: PlayerState?
     @State private var issue: String?
     @State private var hoveredButton: UInt64?
+    @State private var firstTitleHighlight = FirstTitleHighlight()
+    @State private var firstControlInput = FirstControlInput()
     @State private var firstKeyFocus: UInt64?
     @State private var firstKeyMouseLocation = CGPoint.zero
     @State private var pendingFirstDisplay: DisplayConfigurationHostRequest?
@@ -6813,7 +6896,7 @@ struct PlayerWindow: View {
                                                 .frame(width: bounds.width, height: bounds.height)
                                                 .position(x: bounds.midX, y: bounds.midY)
                                             }
-                                            ForEach(state.soundmodeBarControls.filter { ($0.knob != nil || state.musicRoom) && !$0.locked }) { bar in
+                                            ForEach(state.soundmodeBarControls.filter { !state.first && ($0.knob != nil || state.musicRoom) && !$0.locked }) { bar in
                                                 let bounds = PlayerViewport(hitGeometry.size)
                                                     .displayRect(state.interactiveTrack(bar))
                                                 Color.clear
@@ -6980,6 +7063,7 @@ struct PlayerWindow: View {
                                     .onDisappear {
                                         canvasPointer = nil
                                         hoveredButton = nil
+                                        firstControlInput = FirstControlInput()
                                         if pendingFirstDisplay == nil { firstKeyFocus = nil }
                                     }
                                     .focusable(state.hasGameControls || state.acceptsLoadEscape || state.canOpenDialogueLog)
@@ -7252,6 +7336,11 @@ struct PlayerWindow: View {
         .padding(bundledPlayer || state?.fifth == true ? 0 : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(bundledPlayer ? Color.black : Color.clear)
+        .overlay {
+            if let game = FirstLocalLaunch.isBundled ? launch?.game : (state?.first == true ? currentReplay?.game : nil) {
+                FirstGameCursor(game: game).allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
         .preferredColorScheme(bundledPlayer ? .dark : nil)
         .playerTitle(chinese: state?.firstChinese == true || state?.secondChinese == true)
         .focusedSceneValue(\.playerMenu, playerMenuContext)
@@ -7326,6 +7415,14 @@ struct PlayerWindow: View {
                 issue = message
                 FileHandle.standardError.write(Data("player_error=\(message)\n".utf8))
             }
+        }
+        .task(id: firstTitleHighlight.transition) {
+            guard let start = firstTitleHighlight.transition else { return }
+            try? await Task.sleep(for:.milliseconds(520))
+            if !Task.isCancelled, firstTitleHighlight.transition == start { firstTitleHighlight.settle() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)) { _ in
+            if firstControlInput.pressed != nil { firstControlInput = FirstControlInput() }
         }
         .task(id: state?.firstAlbumViewer == true) {
             var last: CGPoint?
@@ -7502,33 +7599,66 @@ struct PlayerWindow: View {
         if FirstLocalLaunch.isChecking {
             writeDisplayConfigurationTrace("player_first_key_focus key=\(code) handle=\(handle) tab=\(frame.firstMenuKeys?.order[handle] ?? -1)")
         }
-        if hoveredButton != handle {
-            hoveredButton = handle
-            playButtonAudio(frame.buttonSounds[handle]?[0])
-        }
+        focusButton(handle, state: frame)
         return true
     }
 
-    private func updateHoveredButton(_ point: CGPoint?, state: PlayerState) {
-        if let handle = firstKeyFocus, state.firstKeyAction(handle) != nil { return }
-        let hovered = (state.dialogueWindowHidden ? nil : point).flatMap { location in
+    private func focusButton(_ handle: UInt64?, state: PlayerState) {
+        guard handle != hoveredButton else { return }
+        let previous = hoveredButton
+        hoveredButton = handle
+        if state.first {
+            firstTitleHighlight.enter(at:ProcessInfo.processInfo.systemUptime, from:previous)
+        }
+        guard let handle else { return }
+        playButtonAudio(state.buttonSounds[handle]?[0])
+    }
+
+    private func pointerTarget(_ point: CGPoint?, state: PlayerState) -> PlayerLayer? {
+        (state.dialogueWindowHidden ? nil : point).flatMap { location in
             state.layers.last {
                 (!state.isSystemLoadFrame || (state.isWaitingForLoadConfirmation
                     ? state.loadConfirmationButtons[$0.id] != nil :
-                        state.systemTaskMenuButtons.contains($0.id) || state.stopCallbackButtons[$0.id] != nil)) &&
+                    $0.firstSlider != nil || (state.first && $0.id == PlayerLayer.logScrollbarTrackID) ||
+                    state.systemTaskMenuButtons.contains($0.id) || state.stopCallbackButtons[$0.id] != nil)) &&
                     (!$0.isUpperDialogueMenu || upperDialogueMenuVisible(state)) &&
                     ($0.hoverImage != nil || state.buttonSounds[$0.id] != nil) && $0.containsInteractivePoint(location)
-            }?.id
+            }
         }
-        if hovered != hoveredButton {
-            hoveredButton = hovered
-            if let hovered { playButtonAudio(state.buttonSounds[hovered]?[0]) }
+    }
+
+    private func updateHoveredButton(_ point: CGPoint?, state: PlayerState) {
+        if firstControlInput.capturedSlider != nil { return }
+        if let handle = firstKeyFocus, state.firstKeyAction(handle) != nil { return }
+        let layer = pointerTarget(point, state:state)
+        focusButton(layer?.firstControlID, state:state)
+    }
+
+    private func firstPrimary(_ event: FirstControlInput.Event, point: CGPoint, state: PlayerState) -> Bool {
+        guard state.first, !showingHistory, pendingFirstDisplay == nil else {
+            firstControlInput = FirstControlInput()
+            return false
+        }
+        guard event == .down || firstControlInput.pressed != nil else { return false }
+        let layer = pointerTarget(point, state:state)
+        let target = layer?.firstControlID
+        let slider = firstControlInput.capturedSlider.flatMap { handle in
+            state.layers.first { $0.id == handle }?.firstSlider
+        } ?? layer?.firstSlider
+        let result = firstControlInput.change(event, at:point, target:target, slider:slider)
+        if event != .cancel { focusButton(firstControlInput.capturedSlider ?? target, state:state) }
+        switch result {
+        case .pass: return false
+        case .consumed: return true
+        case .commit(let handle, let value):
+            send(.scriptBarValueChange(handle:handle, value:value))
+            return true
         }
     }
 
     @ViewBuilder
     private func canvasPointerInput(for state: PlayerState) -> some View {
-        if state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueAutoActive ||
+        if state.first || state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueAutoActive ||
             state.dialogueFastForwardActive || state.canHideFirstWindow || state.firstAlbumViewer ||
             (state.first && state.canOpenDialogueLog) || state.firstMenuCancel != nil {
             let dragTarget = state.dialogueLogScrollbar.flatMap { bar -> PlayerCanvasPointerInput.DragTarget? in
@@ -7541,6 +7671,7 @@ struct PlayerWindow: View {
             }
             let stopAuto: (() -> Void)? = state.canStopSecondAuto ? { requestSecondAutoStop() } : nil
             PlayerCanvasPointerInput(dragTarget: dragTarget,
+                onPrimary: state.first ? { firstPrimary($0, point:$1, state:state) } : nil,
                 onWheel: wheelHandler(for: state),
                 onDrag: state.isDialogueLogFrame ? { send(.dragDialogueLogScrollbar($0)) } : nil,
                 onSecondaryClick: secondaryHandler(for: state),
@@ -7832,6 +7963,10 @@ struct PlayerWindow: View {
             runningIdleTimer = true
         default:
             issue = nil
+        }
+        if let state, state.first, case .canvasClick(_, _, let index?) = input,
+           let handle = state.titleButtons.first(where: { $0.value == index })?.key {
+            firstTitleHighlight.select(handle, at: ProcessInfo.processInfo.systemUptime)
         }
         let id = UUID()
         workID = id
@@ -8506,9 +8641,13 @@ struct PlayerWindow: View {
             let volume = normalizedVolume(state?.movieRequest?.volume ?? 256) * master
             if video.volume != volume { video.volume = volume }
         }
+        applyStreamVolumes(master)
+    }
+
+    private func applyStreamVolumes(_ master: Float, levels: [UInt64: Float]? = nil) {
+        let gains = levels ?? categoryGains
         for (channel, player) in audio {
-            let volume = min(1, (audioGains[channel] ?? 1) * (categoryGains[channel] ?? 1) * master)
-            if player.volume != volume { player.volume = volume }
+            player.applyGameVolume(audioGains[channel] ?? 1, category: gains[channel] ?? 1, master: master)
         }
     }
 
@@ -9251,7 +9390,7 @@ struct PlayerWindow: View {
                     try PlayerMovie.validateDuration(player.duration)
                     player.pan = normalizedPan(next.immediateSoundPans[channel] ?? 0)
                     gain = streamGain(next.soundInitialVolume ?? next.immediateSoundVolumes[channel] ?? 256, on: channel)
-                    player.volume = min(1, gain * (categoryGains[channel] ?? 1) * masterGain)
+                    player.applyGameVolume(gain, category: categoryGains[channel] ?? 1, master: masterGain)
                 }
                 if prepared == nil, let seconds = next.soundSeekSeconds[channel] {
                     seek(player, toSeconds: seconds)
@@ -10983,17 +11122,28 @@ struct PlayerWindow: View {
     @ViewBuilder
     private func sceneCanvas(_ state: PlayerState,
                              includes: @escaping (Int32, UInt64) -> Bool) -> some View {
-        if !state.dialogueWindowHidden && state.layers.contains(where: {
-            ($0.isDialogueCursor || $0.firstPetals != nil) && $0.opacity > 0 && includes($0.priority, $0.id)
-        }) {
+        if (state.first && firstTitleHighlight.transition != nil) || (!state.dialogueWindowHidden && state.layers.contains(where: {
+            ($0.isDialogueCursor || $0.firstPetals != nil ||
+                (($0.firstTitleHit || $0.firstHoverTip != nil) && $0.id == hoveredButton)) &&
+                $0.opacity > 0 && includes($0.priority, $0.id)
+        })) {
             // The wait marker follows display time even while the script's
             // placement clock is paused or an automatic callback is running.
             TimelineView(.animation(minimumInterval: 1.0 / (state.reducedResolution ? 30.0 : 60.0))) { _ in
                 sceneFrameCanvas(state, showPointerHover: true, cursorUptime: ProcessInfo.processInfo.systemUptime,
                                  live:true, includes: includes)
             }
+        } else if state.first, state.layers.contains(where: {
+            $0.firstSavePulse != nil && $0.opacity > 0 && includes($0.priority,$0.id)
+        }) {
+            TimelineView(.periodic(from: .now, by: 1.0 / 15)) { _ in
+                sceneFrameCanvas(state, showPointerHover:true, cursorUptime:ProcessInfo.processInfo.systemUptime,
+                                 live:true, includes:includes)
+            }
         } else {
-            sceneFrameCanvas(state, showPointerHover: true, cursorUptime: 0, live:true, includes: includes)
+            sceneFrameCanvas(state, showPointerHover: true,
+                             cursorUptime: state.first ? ProcessInfo.processInfo.systemUptime : 0,
+                             live:true, includes: includes)
         }
     }
 
@@ -11038,6 +11188,12 @@ struct PlayerWindow: View {
     private func rasterCanvas(_ state: PlayerState, showPointerHover: Bool, cursorUptime: TimeInterval,
                               live: Bool, includes: @escaping (Int32, UInt64) -> Bool) -> some View {
         let hoveredButton = showPointerHover ? self.hoveredButton : nil
+        let firstHighlight = live && showPointerHover && state.first ? firstTitleHighlight : nil
+        let firstPointer = firstHighlight != nil ? firstControlInput : nil
+        let settingsAlpha: UInt8? = state.soundmodeBarControls.first(where:{ $0.callbackName == "@@!windowalpha" })
+            .flatMap { bar in
+                firstPointer?.preview(for:bar.handle).map { UInt8(clamping:Int64($0)*255/Int64(bar.maximum)) }
+            }
         let showUpperDialogueMenu = showPointerHover && upperDialogueMenuVisible(state)
         let traceTitleCanvas = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_TITLE_CANVAS"] == "1"
         let traceDialogueCanvas = ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_DIALOGUE_CANVAS"] == "1"
@@ -11088,7 +11244,8 @@ struct PlayerWindow: View {
                 let opacity = state.fullTextAlphas[layer.id] ?? background?.opacity ?? 255
                 guard opacity > 0, let geometry = messageGeometry(layer, background: background, viewport: viewport) else { return }
                 let secondSlot = SecondLayerRenderer.slotText(layer, in: state)
-                let frame = geometry.frame.offsetBy(
+                let preview = state.first ? FirstPreviewText(layer) : nil
+                let frame = preview.map { viewport.displayRect($0.rect(layer)) } ?? geometry.frame.offsetBy(
                     dx: CGFloat(secondSlot?.dx ?? 0) * viewport.scale,
                     dy: CGFloat(secondSlot?.dy ?? 0) * viewport.scale)
                 let text = NSMutableAttributedString()
@@ -11101,8 +11258,8 @@ struct PlayerWindow: View {
                     layer.backgroundResource == nil
                 let firstPrompt = state.first && layer.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface
                 let slotText = state.first && state.isSystemLoadFrame && !state.loadPageIndices.isEmpty
-                    ? FirstTitleSurface.slotTextSize(layer) : nil
-                let centered = firstClock || firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
+                    ? FirstTitleSurface.slotTextStyle(layer) : nil
+                let centered = firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
                     layer.backgroundResource?.sourceSHA256 == SecondTitleProfile.dialogSurfaceSHA
                 for run in layer.runs {
                     if centered && run.horizontalAdvance != nil { continue }
@@ -11133,7 +11290,7 @@ struct PlayerWindow: View {
                         ? "PingFangSC-Regular" : run.fontName
                     let baseFont = dialogueFont(fontName, size: fontSize)
                     let widthScale = CGFloat(slotText?.width ?? run.width) / CGFloat(slotText?.height ?? run.height)
-                    let color = dialogueColor(run.colorARGB)
+                    let color = dialogueColor(slotText?.color ?? run.colorARGB)
                     if let reading = run.ruby, !reading.text.isEmpty {
                         let readingSize = reading.height.map { max(1, CGFloat($0) * viewport.scale) } ?? fontSize / 2
                         let readingBase = dialogueFont(reading.fontName ?? run.fontName, size: readingSize)
@@ -11165,15 +11322,21 @@ struct PlayerWindow: View {
                     paragraph.alignment = .center
                     text.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: text.length))
                 }
+                preview?.adjustSpaces(text)
                 let typesetter = CTFramesetterCreateWithAttributedString(text)
                 let path = CGPath(rect: CGRect(origin: .zero, size: frame.size), transform: nil)
                 let textFrame = CTFramesetterCreateFrame(typesetter, CFRange(), path, nil)
+                let bias = preview == nil && !firstClock ? 0 : FirstPreviewText.baselineOffset(
+                    textFrame,height:frame.height,topRow:firstClock ? 14 * viewport.scale : nil)
                 let outline: CTFrame?
-                if let speaker = state.firstSpeakerOutline, speaker.handle == layer.id, text.length > 0 {
+                var edgeStyle = text.length > 0 ? state.outline(for: layer.id) : nil
+                if preview != nil, let color = state.firstSettingsEdge, text.length > 0 { edgeStyle = (color,2) }
+                if let edgeStyle {
                     let edge = NSMutableAttributedString(attributedString: text)
-                    // Core Text takes a percentage of the font size. Draw a
-                    // two-pixel stroke at 24 px, then restore the original fill.
-                    edge.addAttributes([.strokeColor: dialogueColor(speaker.argb), .strokeWidth: 100.0 / 12.0],
+                    // At 24 px half of this centered stroke remains after the
+                    // fill pass. The two radii follow the Windows reference.
+                    edge.addAttributes([.strokeColor: dialogueColor(edgeStyle.color),
+                                        .strokeWidth: edgeStyle.radius * 100 / 12],
                                        range: NSRange(location: 0, length: edge.length))
                     outline = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(edge), CFRange(), path, nil)
                 } else { outline = nil }
@@ -11188,6 +11351,7 @@ struct PlayerWindow: View {
                 let textContext = projectedContext(layer.priority)
                 textContext.withCGContext { graphics in
                     func drawText(in target: CGContext) {
+                        if bias != 0 { target.translateBy(x:0,y:bias) }
                         if let outline {
                             target.saveGState()
                             target.setLineJoin(.round)
@@ -11202,7 +11366,7 @@ struct PlayerWindow: View {
                     defer { graphics.restoreGState() }
                     graphics.concatenate(geometry.transform)
                     graphics.setAlpha(CGFloat(opacity) / 255)
-                    let edgeMargin = outline == nil ? 0 : ceil(viewport.scale)
+                    let edgeMargin = ceil((edgeStyle?.radius ?? 0) * viewport.scale)
                     graphics.clip(to: frame.insetBy(dx: -edgeMargin, dy: -edgeMargin))
                     graphics.translateBy(x: frame.minX, y: frame.maxY)
                     graphics.scaleBy(x: 1, y: -1)
@@ -11301,7 +11465,8 @@ struct PlayerWindow: View {
                             pendingPetals = nil
                         }
                         var textureContext = projectedContext(layer.priority)
-                        let alpha = (Int(texture.alpha) * Int(layer.opacity) + 127) / 255
+                        let value = texture.firstSettingsMask ? (settingsAlpha ?? texture.alpha) : texture.alpha
+                        let alpha = (Int(value) * Int(layer.opacity) + 127) / 255
                         textureContext.opacity = Double(alpha) / 255
                         let rect = viewport.displayRect(texture.bounds)
                         if texture.rotation != 0 {
@@ -11316,7 +11481,9 @@ struct PlayerWindow: View {
                                         origin: viewport.origin, scale: viewport.scale, opacity: layer.opacity)
                     continue
                 }
-                let isHovered = layer.id == hoveredButton && layer.hoverImage != nil
+                let control = layer.firstControlID
+                let held = firstPointer?.isPressed(control) == true
+                let isHovered = control == hoveredButton && layer.hoverImage != nil
                 if let card = layer.firstThumbnail {
                     var target = projectedContext(layer.priority)
                     target.opacity = Double(layer.opacity) / 255
@@ -11328,7 +11495,11 @@ struct PlayerWindow: View {
                     }
                     continue
                 }
-                let raster = isHovered ? (layer.hoverImage ?? layer.image) : layer.image
+                let highlight = layer.firstTitleHit && layer.hoverImage != nil
+                    ? firstHighlight?.sample(id:layer.id, hovered:isHovered, at:cursorUptime, held:held) : nil
+                let raster: CGImage
+                if held, let art = layer.firstControlArt { raster = art.pressedImage }
+                else { raster = isHovered || highlight != nil ? (layer.hoverImage ?? layer.image) : layer.image }
                 // 0x54fe9c and 0x5345e0 select fractional sampling for filter 2.
                 let rasterImage = Image(decorative: raster, scale: 1)
                 let image: Image
@@ -11339,7 +11510,11 @@ struct PlayerWindow: View {
                 }
                 // Button_s type-4 raster positions differ from the type-6 hit rectangle.
                 let textureOffset: CGFloat = layer.usesVolumeButtonOffsets ? (isHovered ? 3 : 5) : 0
-                let bounds = layer.bounds(for: raster, textureOffset: textureOffset)
+                var bounds = layer.bounds(for: raster, textureOffset: textureOffset)
+                if let slider = layer.firstSlider, slider.hasKnob, layer.id != slider.handle,
+                   let value = firstPointer?.preview(for:slider.handle) {
+                    bounds = slider.thumb(at:value)
+                }
                 guard !bounds.isEmpty else { continue }
                 var layerContext = projectedContext(layer.priority)
                 if layer.isAdditiveParticleOverlay || layer.isAdditiveFlash { layerContext.blendMode = .plusLighter }
@@ -11352,6 +11527,22 @@ struct PlayerWindow: View {
                     layerContext.opacity *= 63.0 / 255.0
                 }
                 var frame = viewport.displayRect(bounds)
+                if let bar = layer.firstSlider, !bar.hasKnob, layer.id != bar.handle {
+                    let visible = bar.fillWidth(raster.width,preview:firstPointer?.preview(for:bar.handle))
+                    guard visible > 0 else { continue }
+                    var crop = frame
+                    crop.size.width = visible * viewport.scale
+                    layerContext.clip(to:Path(crop))
+                    // Both first-title progress tracks use raw blend 2 (screen).
+                    layerContext.blendMode = .screen
+                }
+                if state.first, layer.isDialogueCursor {
+                    if !state.dialogueFastForwardActive {
+                        FirstDialogueEffects.drawMarker(image, in: layerContext, frame: frame,
+                            uptime: cursorUptime, auto: state.dialogueAutoActive)
+                    }
+                    continue
+                }
                 if layer.isDialogueCursor {
                     // Click and Auto use the authored 75% texture scale.
                     frame = frame.insetBy(dx: frame.width / 8, dy: frame.height / 8)
@@ -11379,7 +11570,34 @@ struct PlayerWindow: View {
                     split.draw(in:layerContext,rect:frame,smooth:layer.textureFilter == 2)
                     continue
                 }
-                layerContext.draw(image, in: frame)
+                if let highlight {
+                    highlight.draw(in: layerContext, image: image, resting: layer.image, frame: frame,
+                                   canvas: viewport.canvasBounds, scale: viewport.scale)
+                    continue
+                }
+                if live, let badge = layer.firstSavePulse {
+                    let add = badge.tint(at:cursorUptime - badge.started)
+                    if add > 0 {
+                        var matrix = ColorMatrix()
+                        matrix.r4 = add
+                        layerContext.addFilter(.colorMatrix(matrix))
+                    }
+                }
+                if layer.firstSlotLocked == true { FirstControlArt.shadeEmptySlot(&layerContext) }
+                if let art = layer.firstControlArt {
+                    var painted = layerContext
+                    art.apply(to:&painted, hovered:isHovered, held:held,
+                              leaving:firstHighlight?.leaving == control,
+                              elapsed:firstHighlight?.elapsed(at:cursorUptime) ?? 0)
+                    painted.draw(image, in:frame)
+                } else {
+                    layerContext.draw(image, in:frame)
+                }
+                if isHovered, !held, let tip = layer.firstHoverTip, let firstHighlight {
+                    FirstDialogueEffects.drawTip(tip, in: layerContext,
+                        center: CGPoint(x: frame.midX, y: frame.midY), scale: viewport.scale,
+                        elapsed: firstHighlight.elapsed(at: cursorUptime))
+                }
                 if let caption = layer.firstCaption {
                     let rect = CGRect(x: CGFloat(layer.x) - 150, y: CGFloat(layer.y) - CGFloat(caption.height) / 2,
                                       width: CGFloat(caption.width), height: CGFloat(caption.height))
@@ -11605,7 +11823,7 @@ struct PlayerWindow: View {
             switch control {
             case .volume:
                 audioGains[channel] = value
-                player.volume = min(1, value * (categoryGains[channel] ?? 1) * masterGain)
+                player.applyGameVolume(value, category: categoryGains[channel] ?? 1, master: masterGain)
             case .pan:
                 player.pan = value
             }
@@ -11760,6 +11978,21 @@ struct PlayerWindow: View {
     }
 
     private func show(_ next: PlayerState) {
+        if let mix = next.suspendedChannelMix {
+            // The task's active channels are previews. Applying their lifecycle
+            // to the suspended game would stop the music underneath the menu.
+            let gains = mix.mapValues(normalizedVolume)
+            categoryGains = gains
+            applyStreamVolumes(masterGain, levels: gains)
+            if FirstLocalLaunch.isChecking {
+                for (channel,level) in mix {
+                    guard let player = audio[channel], let stream = ScriptMachine.streamSaveChannelIndex(channel) else { continue }
+                    let ms = Int(player.currentTime * 1000)
+                    let step = audioPlaybackSteps[channel] ?? -1
+                    traceDisplayConfigurationEvent("player_first_mix stream=\(stream) step=\(step) category=\(level) playing=\(player.isPlaying) position_ms=\(ms) muted=\(player.volume == 0)")
+                }
+            }
+        }
         if next.second, next.canStartFromTitle, !next.isSystemLoadFrame,
            let selected = pendingSecondLanguage, (selected == .chinese) == next.secondChinese {
             pendingSecondLanguage = nil

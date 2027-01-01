@@ -1873,6 +1873,33 @@ final class ScriptTests: XCTestCase {
         XCTAssertThrowsError(try storage.soundCategoryGain(sound))
     }
 
+    func testSuspendedGameUsesLiveSettingsWithoutAdoptingPreviewStreams() throws {
+        var game = try run("\\wait,1\n")
+        var settings = try run("\\wait,1\n")
+        let channel = ScriptStorage.soundHandle
+        var music = ScriptStorage.SoundChannel()
+        music.playing = true
+        music.volumeType = 0
+        music.volume = 180
+        music.volumeDuration = 1200
+        game.storage.soundChannels[channel] = music
+        game.storage.configVoiceValues[0] = 204
+        var preview = music
+        preview.volumeType = 2
+        settings.storage.soundChannels[channel] = preview
+        settings.storage.configVoiceValues = [0:102, 2:64]
+        XCTAssertEqual(try game.soundCategoryGains(applying:settings), [channel:102])
+        XCTAssertEqual(try settings.soundCategoryGains(), [channel:64])
+        settings.storage.configVoiceModes[0] = 1
+        XCTAssertEqual(try game.soundCategoryGains(applying:settings), [channel:0])
+        XCTAssertEqual(try game.soundCategoryGains(), [channel:204])
+        XCTAssertEqual(game.storage.soundChannels[channel]?.volume,180)
+        XCTAssertEqual(game.storage.soundChannels[channel]?.volumeDuration,1200)
+        settings.storage.configVoiceModes[0] = 0
+        settings.storage.configVoiceValues[0] = 257
+        XCTAssertThrowsError(try game.soundCategoryGains(applying:settings))
+    }
+
     func testShortStreamEOFRecordsOnlyTheLiveFade() throws {
         var machine = try run("\\wait,1\n")
         let channel = ScriptStorage.soundHandle

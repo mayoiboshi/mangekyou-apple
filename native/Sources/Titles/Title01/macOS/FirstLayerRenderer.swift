@@ -9,9 +9,143 @@ final class FirstLayerRenderer {
     private var trackCaptions: [UInt64: (text: String, image: CGImage)] = [:]
     private var intro: FirstTitleIntro?
     private var lastFrame: (tick: Int32, image: CGImage)?
+    private var hitSizes: [FirstTitleSurface: CGSize] = [:]
+    private var badgePulse: FirstSavePulse?
+    private var controlMotions: [String: [Bool: FirstButtonMotion]] = [:]
+
+    private func controlMotion(_ source: ScriptLocation, checked: Bool, recipe: ScriptImageRecipe,
+                               payload: (ScriptLocation) throws -> Data) throws -> FirstButtonMotion? {
+        let digest = source.sourceSHA256
+        if let motion = controlMotions[digest]?[checked] { return motion }
+        let motion: FirstButtonMotion?
+        if digest == FirstTitleSurface.settingButtonMedium.rawValue {
+            let legacy = try FirstLegacyMotion.read(payload(source))
+            motion = FirstButtonMotion(legacy:legacy)
+        } else {
+            motion = FirstButtonMotion(recipe:recipe,source:source,checked:checked)
+        }
+        if let motion { controlMotions[digest, default:[:]][checked] = motion }
+        return motion
+    }
+
+    // The bitmap often includes a glow or padding. Only adopt an enabled
+    // centered type-6 key when the two pointer states agree on its geometry.
+    private func centeredHitSize(_ surface: FirstTitleSurface, source: ScriptLocation,
+                                 recipe: ScriptImageRecipe) -> CGSize? {
+        if let size = hitSizes[surface] { return size }
+        guard source.sourceSHA256 == surface.rawValue, let names = recipe.motionNames(source) else { return nil }
+        var size: CGSize?
+        for name in ["*OffMouse", "*OnMouse"] {
+            guard let member = names.firstIndex(of: name),
+                  let keys = recipe.motionKeys(source, selectedMember: Int32(member), time: 0) else { return nil }
+            let regions = keys.filter { $0.type == 6 }
+            guard regions.count == 1, let key = regions.first, key.time == 0,
+                  let anchor = key.literalAnchorRatio, anchor.x == 0.5, anchor.y == 0.5,
+                  let fields = key.transform_fields, fields["0x84"] == 0, fields["0x88"] == 0,
+                  fields["0xa4"] == 0, let width = fields["0x90"], let height = fields["0x94"],
+                  (1...1280).contains(width), (1...720).contains(height) else { return nil }
+            let next = CGSize(width: Int(width), height: Int(height))
+            guard size == nil || size == next else { return nil }
+            size = next
+        }
+        hitSizes[surface] = size
+        return size
+    }
 
     func leaveMusicPage() {
         if !trackCaptions.isEmpty { trackCaptions.removeAll() }
+    }
+
+    private func sliderMotion(_ source: ScriptLocation, _ recipe: ScriptImageRecipe) throws -> FirstButtonMotion {
+        let digest = source.sourceSHA256
+        if let saved = controlMotions[digest]?[false] { return saved }
+        guard let value = FirstButtonMotion(recipe:recipe, source:source, checked:false) else {
+            throw ResourceError.rejected("first_slider_motion")
+        }
+        controlMotions[digest, default:[:]][false] = value
+        return value
+    }
+
+    /// Log and music frames keep their existing texture offsets. The input
+    /// rectangle starts at the script's placement, inside the padded bitmap.
+    func musicSlider(_ bar: ScriptMachine.SoundmodeBarControl, recipe: ScriptImageRecipe,
+                     frame: inout PlayerLayer, fill: inout PlayerLayer) throws {
+        let motion = try sliderMotion(bar.track,recipe)
+        guard let size = motion.hitSize, motion.hitOffset == .zero,
+              motion.idle.slot == 0, motion.hover.slot == 0, motion.down.slot == 0,
+              motion.locked?.multiplier == 0xbfbfbf, let progress = bar.progress,
+              let key = recipe.motionKeys(progress,selectedMember:0,time:0)?.first(where:{ $0.type == 4 }),
+              key.texture_numbers?.first == 0, recipe.composedRasterModes(texture:key,states:[])?.blend == 4 else {
+            throw ResourceError.rejected("first_music_bar_motion")
+        }
+        let slider = try FirstSlider(bar,hit:size)
+        frame.firstSlider = slider
+        fill.firstSlider = slider
+        frame.hoverImage = bar.locked ? nil : frame.image
+        frame.firstControlArt = FirstControlArt(motion:motion,pressedImage:frame.image,locked:bar.locked)
+    }
+
+    func logSlider(_ bar: ScriptMachine.DialogueLogScrollbar, recipe: ScriptImageRecipe,
+                   frame: inout PlayerLayer, thumb: inout PlayerLayer, active: CGImage) throws {
+        let rail = try sliderMotion(bar.track,recipe)
+        let knob = try sliderMotion(bar.knob,recipe)
+        guard let size = rail.hitSize, size == CGSize(width:34,height:550), rail.hitOffset == .zero,
+              rail.idle.slot == 0, rail.hover.slot == 0, rail.down.slot == 0,
+              knob.idle.slot == 0, knob.hover.slot == 1, knob.down.slot == 1,
+              rail.locked?.multiplier == 0x7f7f7f, knob.locked?.multiplier == 0x7f7f7f,
+              active.width == thumb.image.width, active.height == thumb.image.height else {
+            throw ResourceError.rejected("first_log_bar_motion")
+        }
+        let locked = bar.locked || bar.maximum <= 0
+        frame.setFirstHit(size,offset:CGPoint(x:Int(bar.x - frame.x),y:Int(bar.y - frame.y)))
+        frame.hoverImage = locked ? nil : frame.image
+        thumb.hoverImage = locked ? nil : active
+        frame.firstControlArt = FirstControlArt(motion:rail,pressedImage:frame.image,locked:locked)
+        thumb.firstControlArt = FirstControlArt(motion:knob,pressedImage:active,locked:locked)
+    }
+
+    func configurationSlider(_ bar: ScriptMachine.SoundmodeBarControl, recipe: ScriptImageRecipe,
+                             raster: (ScriptLocation) throws -> CGImage) throws -> [PlayerLayer] {
+        guard let knob = bar.knob else { throw ResourceError.rejected("first_slider_knob") }
+        let rail = try sliderMotion(bar.track,recipe)
+        guard let hit = rail.hitSize,
+              let key = recipe.motionKeys(bar.track, selectedMember:0, time:0)?.first(where: { $0.type == 4 }),
+              let transform = recipe.axisAlignedState([key]), transform.scaleX == 1, transform.scaleY == 1,
+              let dx = Int32(exactly:transform.x), let dy = Int32(exactly:transform.y),
+              dx == (bar.trackSize.x == 480 ? -8 : -6), dy == (bar.trackSize.x == 480 ? -11 : -10) else {
+            throw ResourceError.rejected("first_slider_track")
+        }
+        let slider = try FirstSlider(bar, hit:hit)
+        func make(_ source: ScriptLocation, _ motion: FirstButtonMotion, point: CGPoint,
+                  thumb: Bool) throws -> PlayerLayer {
+            func image(_ slot: Int32) throws -> CGImage {
+                guard let ref = recipe.embeddedTexture(source,slot:slot) else {
+                    throw ResourceError.rejected("first_slider_texture")
+                }
+                let pixels = try raster(ref.location)
+                guard pixels.height == 32, pixels.width == (thumb ? 32 : Int(bar.trackSize.x)) else {
+                    throw ResourceError.rejected("first_slider_texture_dimensions")
+                }
+                return pixels
+            }
+            let focus = bar.locked ? nil : try image(motion.hover.slot)
+            // Layout places the short rails at 100 under the translucent
+            // settings paper (105). The thumb, unlike the rail, is above it.
+            let priority = thumb ? Int32(clamping:max(Int64(bar.priority),105) + 1) : bar.priority
+            var layer = PlayerLayer(id:thumb ? UInt64.max / 2 + bar.handle : bar.handle,
+                image:try image(motion.idle.slot), hoverImage:focus,
+                x:Int32(clamping:Int(point.x)), y:Int32(clamping:Int(point.y)), priority:priority,
+                opacity:255, scaleXPercent:100, scaleYPercent:100, alignmentXPercent:0, alignmentYPercent:0,
+                textureFilter:0, usesVolumeButtonOffsets:false, isWindowControl:false)
+            layer.firstSlider = slider
+            if !bar.locked {
+                layer.firstControlArt = FirstControlArt(motion:motion,pressedImage:try image(motion.down.slot))
+            }
+            return layer
+        }
+        let point = CGPoint(x:slider.track.minX + CGFloat(dx), y:slider.track.minY + CGFloat(dy))
+        return try [make(bar.track, rail, point:point, thumb:false),
+                    make(knob, sliderMotion(knob,recipe), point:slider.thumb(at:bar.value).origin, thumb:true)]
     }
 
     func portrait(_ layer: ScriptMachine.StaticImageLayer, recipe: ScriptImageRecipe,
@@ -63,13 +197,41 @@ final class FirstLayerRenderer {
         }
         func still(_ image: CGImage, x: Int32, y: Int32, anchor: (Int32,Int32) = (0,0),
                    hover: CGImage? = nil, opacity: UInt8? = nil) -> PlayerLayer {
-            PlayerLayer(id: layer.id, image: image, hoverImage: hover, x: x, y: y,
+            var result = PlayerLayer(id: layer.id, image: image, hoverImage: hover, x: x, y: y,
                 priority: layer.priority, opacity: opacity ?? layer.opacity, scaleXPercent: layer.scaleXPercent,
                 scaleYPercent: layer.scaleYPercent, alignmentXPercent: anchor.0, alignmentYPercent: anchor.1,
                 textureFilter: layer.textureFilter, usesVolumeButtonOffsets: false,
                 isWindowControl: [.window, .button, .face, .cursor, .upperBar].contains(surface))
+            if hover != nil, anchor == (50, 50), layer.scaleXPercent == 100, layer.scaleYPercent == 100,
+               surface != .selectButton, surface != .titleButton, surface != .slotPage, surface != .slotDelete {
+                result.setFirstHit(centeredHitSize(surface, source: source, recipe: recipe))
+            }
+            return result
+        }
+        func button(checked: Bool = false, regular: Int32 = 0, active: Int32 = 1) throws -> PlayerLayer {
+            let locked = layer.researchButtonLocked == true
+            let motion = try controlMotion(source, checked:checked, recipe:recipe, payload:payload)
+            // The older Button_M has no separate checked-hover track. Preserve
+            // the persistent selection while still using its authored hit key.
+            let fixed = checked && surface == .settingButtonMedium
+            let regularImage = try texture(fixed ? regular : motion?.idle.slot ?? regular)
+            let focus = locked ? nil : try texture(fixed ? active : motion?.hover.slot ?? active)
+            var result = still(regularImage, x:layer.x, y:layer.y, anchor:(50,50), hover:focus)
+            if let motion, !locked {
+                if surface == .settingButtonMedium, layer.scaleXPercent == 100, layer.scaleYPercent == 100 {
+                    result.setFirstHit(motion.hitSize)
+                }
+                if !fixed {
+                    result.firstControlArt = FirstControlArt(motion:motion, pressedImage:try texture(motion.down.slot))
+                }
+            }
+            return result
         }
         switch surface {
+        case .slotFrame:
+            var result = try button()
+            result.firstSlotLocked = layer.researchButtonLocked == true
+            return result
         case .slotPage, .slotDelete:
             // Both layouts position the type-4 bitmap and type-6 hit area
             // around the same center. The transparent bitmap margins are not clickable.
@@ -83,20 +245,20 @@ final class FirstLayerRenderer {
             // Page numbers share a container but each has its own pair of
             // bound images. Resolve them before the generic button raster cache.
             let checked = page && layer.researchButtonChecked == true
-            let normal = try texture(0), active = try texture(1)
-            var result = still(checked ? active : normal, x: layer.x, y: layer.y, anchor: (50, 50),
-                               hover: checked || layer.researchButtonLocked == true ? nil : active)
-            result.firstHitSize = page ? CGSize(width: 28, height: 36) : CGSize(width: 30, height: 30)
+            var result = checked ? still(try texture(1), x:layer.x, y:layer.y, anchor:(50,50)) : try button()
+            result.setFirstHit(page ? CGSize(width: 28, height: 36) : CGSize(width: 30, height: 30))
             return result
         case .albumBack:
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
+            return try button()
         case .albumCounter:
             // *MesSurface is filled by the current script's message renderer.
             return nil
         case .albumView:
             guard layer.boundTextureLocations[0] != nil else { throw ResourceError.rejected("first_view_icon") }
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50),
-                         hover: try texture(0), opacity: UInt8((Int(layer.opacity) * 95 + 127) / 255))
+            var icon = try button(active:0)
+            icon.firstControlArt?.fades = true
+            if icon.firstControlArt == nil { icon.opacity = UInt8((Int(layer.opacity) * 95 + 127) / 255) }
+            return icon
         case .albumThumb, .memoryThumb:
             // Always use the image selected by the guest. Its locked state
             // selects the unearned thumbnail and cannot be overridden here.
@@ -104,7 +266,7 @@ final class FirstLayerRenderer {
             let cg = surface == .albumThumb
             let canSelect = layer.researchButtonLocked == false
             var result = still(image, x: layer.x, y: layer.y, hover: canSelect ? image : nil)
-            result.firstHitSize = cg ? CGSize(width:160,height:90) : CGSize(width:206,height:116)
+            result.setFirstHit(cg ? CGSize(width:160,height:90) : CGSize(width:206,height:116))
             result.firstThumbnail = (frame,focus, cg ? CGPoint(x:-7,y:-19) : CGPoint(x:-9,y:-22),
                                      cg ? .zero : CGPoint(x:-1,y:-6))
             return result
@@ -113,8 +275,24 @@ final class FirstLayerRenderer {
                          opacity: UInt8((Int(layer.opacity) * 127 + 127) / 255))
         case .soundPlay:
             let active = layer.researchButtonChecked == true
-            return still(try texture(active ? 2 : 0), x: layer.x, y: layer.y,
-                         anchor:(50,50), hover:try texture(active ? 3 : 1))
+            return try button(checked:active, regular:active ? 2 : 0, active:active ? 3 : 1)
+        case .soundPrevious, .soundNext:
+            return try button()
+        case .soundLoop:
+            // The loop button uses the named checked/unchecked members.
+            // The intermediate records have no event names.
+            guard let checked = layer.researchButtonChecked,
+                  let index = recipe.motionNames(source)?.firstIndex(of:checked ? "*OnCheck" : "*OffCheck"),
+                  let keys = recipe.motionKeys(source,selectedMember:Int32(index),time:0),
+                  let slot = keys.first(where: { $0.type == 4 })?.texture_numbers?.first,
+                  slot == (checked ? 0 : 1), let hit = keys.first(where: { $0.type == 6 }),
+                  let center = hit.literalAnchorRatio, center.x == 0.5, center.y == 0.5,
+                  hit.transform_fields?["0x90"] == 28, hit.transform_fields?["0x94"] == 28 else {
+                throw ResourceError.rejected("first_music_loop_binding")
+            }
+            var icon = still(try texture(slot),x:layer.x,y:layer.y,anchor:(50,50))
+            icon.setFirstHit(CGSize(width:28,height:28))
+            return icon
         case .soundTrack:
             let locked = layer.researchButtonLocked != false
             let slot: Int32 = locked ? 2 : (layer.researchButtonChecked == true ? 1 : 0)
@@ -137,18 +315,16 @@ final class FirstLayerRenderer {
         case .logLine:
             return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50))
         case .logBack, .logVoice:
-            return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
+            return try button()
         case .settingButtonLarge, .settingButtonMedium:
             if source.sourceFile == "data7.pack/script/replaymode/button_l.b" {
-                return still(try texture(0), x: layer.x, y: layer.y, anchor:(50,50), hover:try texture(1))
+                return try button()
             }
             guard layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil,
                   let checked = layer.researchButtonChecked else {
                 throw ResourceError.rejected("first_settings_button_binding")
             }
-            let on = try texture(1)
-            return still(checked ? on : try texture(0), x: layer.x, y: layer.y,
-                         anchor: (50, 50), hover: on)
+            return try button(checked:checked, regular:checked ? 1 : 0)
         case .titleButton:
             // Display the selected page's own pair. The menu changes pages
             // after 500 ms, while the type-6 hit key first appears at 750 ms.
@@ -220,7 +396,15 @@ final class FirstLayerRenderer {
             result.firstTimed = true
             return result
         case .selectButton:
-            var result = still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50), hover:try texture(1))
+            // SelectButton.b centers the 576×64 image, but the 564×44
+            // interactive key has a vertical anchor of 46 percent.
+            var result = try button()
+            guard let motion = try controlMotion(source,checked:false,recipe:recipe,payload:payload),
+                  let offset = motion.hitOffset,
+                  motion.hitSize == CGSize(width:564,height:44), offset == CGPoint(x:-282,y:-20) else {
+                throw ResourceError.rejected("first_select_hit_key")
+            }
+            result.setFirstHit(motion.hitSize,offset:offset)
             result.firstSelection = true
             return result
         case .selectBack:
@@ -237,7 +421,12 @@ final class FirstLayerRenderer {
                   let alpha = recipe.composedOpacity(texture:key,states:[]) else { return nil }
             return still(try texture(0),x:layer.x,y:layer.y,opacity:UInt8((Int(layer.opacity)*Int(alpha)+127)/255))
         case .newSave:
-            return still(try texture(0), x:layer.x, y:layer.y)
+            if badgePulse == nil {
+                badgePulse = try FirstSavePulse(FirstLegacyMotion.read(payload(source)))
+            }
+            var badge = still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50))
+            badge.firstSavePulse = badgePulse
+            return badge
         case .cursor:
             var marker = still(try texture(1), x:layer.x, y:layer.y, anchor:(50,50))
             marker.isDialogueCursor = true
@@ -267,7 +456,7 @@ final class FirstLayerRenderer {
         case .dialogFrame:
             return still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50))
         case .yes, .no:
-            return still(try texture(0), x:layer.x, y:layer.y, anchor:(50,50), hover:try texture(1))
+            return try button()
         case .controller, .dialogController, .saveController, .selectController:
             // The only raster layer in the window controller is disabled.
             return nil
@@ -282,17 +471,25 @@ final class FirstLayerRenderer {
             var result = still(try texture(0), x: layer.x, y: layer.y)
             result.isUpperDialogueMenu = true
             return result
-        case .button:
+        case .button, .upperButton:
             guard let bound = layer.boundTextureLocations[0], layer.boundTextureLocations[1] != nil else {
                 throw ResourceError.rejected("first_window_button_unbound")
             }
             let skip = bound.sourceFile.hasSuffix("/スキップ_off.png")
             let active = (skip && machine.liveDialogueSkipIsActive) ||
                 (bound.sourceFile.hasSuffix("/オートプレイ_off.png") && machine.isDialogueAutoActive)
-            var button = still(try texture(active ? 1 : 0), x: layer.x, y: layer.y,
-                               anchor:(50,50), hover:try texture(1))
-            button.isFastForwardButton = skip
-            return button
+            var result = try button(checked:active, regular:active ? 1 : 0)
+            result.isFastForwardButton = skip
+            if surface == .upperButton {
+                result.isUpperDialogueMenu = true
+                result.isUpperScreenToggle = bound.sourceFile.hasSuffix("/画面の切り替え_off.png")
+            } else if !active, layer.researchButtonChecked != true, layer.researchButtonLocked != true,
+                      let help = layer.boundTextureLocations[2] {
+                // The third texture belongs to this button and language.
+                // Never substitute the container's sample for an unbound tip.
+                result.firstHoverTip = try raster(help)
+            }
+            return result
         case .flash:
             let keys = recipe.motionKeys(source, selectedMember: member, time: ticks) ?? []
             guard let key = keys.first(where: { $0.type == 1 }),
