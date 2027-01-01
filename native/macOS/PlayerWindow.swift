@@ -23,10 +23,11 @@ private struct PlayerVideoView: NSViewRepresentable {
         view.videoGravity = .resize
         view.player = player
         let cutin = traceCutin
-        if cutin || FifthRoute.selected != nil {
+        if cutin || FifthRoute.selected != nil || FirstLocalLaunch.startupCheck {
             context.coordinator.readiness = view.observe(\.isReadyForDisplay, options: [.initial, .new]) { _, change in
                 guard change.newValue == true else { return }
                 if cutin { FileHandle.standardError.write(Data("player_cutin_first_frame_ready=1\n".utf8)) }
+                if !cutin { FirstLocalLaunch.traceStartup("videoReady") }
                 if FifthRoute.selected != nil { FifthRoute.record("videoReady",["cutin":cutin]) }
             }
         }
@@ -521,6 +522,14 @@ struct PlayerState: Sendable {
     let maxMotionTicks: Int32
     let movie: PlayerMovie?
     let movieRequest: ScriptMachine.MoviePlaybackRequest?
+    var isFirstMakerLogo: Bool {
+        first && FirstStartupMedia.isLogo(movieRequest?.resource, at: status.currentLocation)
+    }
+    var firstStartupWait: FirstTitleProfile.StartupWait? {
+        guard first else { return nil }
+        if isFirstMakerLogo { return .logo }
+        return status.phase == .waiting ? FirstTitleProfile.startupWait(at: status.currentLocation) : nil
+    }
     let systemTaskRequest: ScriptMachine.SystemTaskRequest?
     let primarySavePriority: Int32?
     let primarySaveNeedsThumbnail: Bool
@@ -596,6 +605,7 @@ actor PlayerSession {
     }
 
     fileprivate static func startupWaitCanBeSkipped(_ location: ScriptLocation?) -> Bool {
+        if FirstTitleProfile.startupWait(at: location) != nil { return true }
         guard let location else { return false }
         if let allowed = SecondTitleProfile.startupWaitCanBeSkipped(location) { return allowed }
         switch (location.sourceFile, location.lineNumber) {
@@ -607,9 +617,6 @@ actor PlayerSession {
             return false
         }
     }
-
-    fileprivate static let makerLogoMovieDigest =
-        "625776718ddb6f924876016ca263485f4681036df38703fc5e8120ec2dab17e7"
 
     private var lastVoiceReceipt: [UInt64: Int] = [:]
     private var routeTiming = FifthRouteTiming()
@@ -813,6 +820,7 @@ actor PlayerSession {
     private var systemCaptureThumbnail: Data?
     private let assets: SafeDirectory
     private let firstTitle: Bool
+    private var firstStartupMedia: [ScriptLocation: Task<PlayerMovie, Error>] = [:]
     private let firstTranslation: FirstChinesePatch?
     private var seenChineseRasters = Set<String>()
     private let fifthTitle: FifthTitle?
@@ -911,6 +919,10 @@ actor PlayerSession {
     private var sceneVideoFailures: [ScriptLocation: String] = [:]
 
     deinit {
+        for pending in firstStartupMedia.values {
+            pending.cancel()
+            Task.detached { (try? await pending.value)?.remove() }
+        }
         if let pending = preparingButterflies {
             pending.cancel()
             Task.detached { (try? await pending.value)?.close() }
@@ -1599,11 +1611,18 @@ actor PlayerSession {
         case .soundStarted(let durationMilliseconds):
             try machine.acknowledgeSoundPlayback(durationMilliseconds: durationMilliseconds)
         case .movieFinished(let duration):
-            if machine.moviePlaybackRequest?.resource.sourceSHA256 == Self.makerLogoMovieDigest {
-                completedMakerLogoDuration = duration
+            let source = machine.moviePlaybackRequest?.resource
+            var elapsed = duration
+            if source?.sourceSHA256 == PlayerMovie.makerLogoDigest {
+                // Keep the encoded duration on the object, but advance the
+                // first title's clock only until the layout releases it.
+                if firstTitle, FirstStartupMedia.isLogo(source, at: machine.playbackStatus.currentLocation) {
+                    elapsed = min(duration, FirstTitleProfile.logoTicks)
+                }
+                completedMakerLogoDuration = elapsed
             }
             try machine.acknowledgeMoviePlayback(durationTicks: duration)
-            try machine.advancePlacementClock(ticks: duration)
+            try machine.advancePlacementClock(ticks: elapsed)
         case .start:
             prepareTitleExit()
             if firstTitle || secondTitle {
@@ -1970,6 +1989,11 @@ actor PlayerSession {
             }
             if machine.phase == .waiting, let remaining = machine.clickWaitRemaining, remaining >= 0 {
                 let status = machine.playbackStatus
+                if firstTitle, !accelerated, firstStartupMedia.isEmpty, remaining == FirstTitleProfile.logoTicks,
+                   FirstTitleProfile.startupWait(at: status.currentLocation) == .notice,
+                   let catalog = machine.repositoryForPreparation?.catalog {
+                    firstStartupMedia = FirstStartupMedia.prepare(catalog: catalog, assets: assets, ffmpeg: ffmpeg)
+                }
                 if startupSkipSteps == status.steps, Self.startupWaitCanBeSkipped(status.currentLocation) {
                     let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(remaining) : remaining
                     if elapsed >= remaining { startupSkipSteps = nil }
@@ -1998,6 +2022,9 @@ actor PlayerSession {
                         // AVPlayer has already spent these ticks on the logo and
                         // delivered its completion before the script resumes.
                         try machine.advanceClickWait(ticks: remaining)
+                        if firstTitle && traceStartup {
+                            FileHandle.standardError.write(Data("player_startup_credit logo_ms=\(remaining)\n".utf8))
+                        }
                         continue
                     }
                 }
@@ -2145,7 +2172,10 @@ actor PlayerSession {
                 continue
             }
             if let request = machine.moviePlaybackRequest {
-                if let chinese, request.resource.sourceSHA256 == SecondLocalization.originalMovie {
+                if firstTitle, FirstStartupMedia.isLogo(request.resource, at: machine.playbackStatus.currentLocation),
+                   let pending = firstStartupMedia.removeValue(forKey: request.resource) {
+                    movie = try await pending.value
+                } else if let chinese, request.resource.sourceSHA256 == SecondLocalization.originalMovie {
                     movie = try await PlayerMovie.prepare(resource:chinese.ending,assets:chinese.game,ffmpeg:ffmpeg)
                 } else {
                     movie = try await PlayerMovie.prepare(request, assets: assets, ffmpeg: ffmpeg)
@@ -2269,6 +2299,14 @@ actor PlayerSession {
         return startupBackupRecoveryIssue
     }
 
+    func playbackAudio(_ source: ScriptLocation, filter: FifthAudioFilter) async throws -> Data {
+        if firstTitle, !filter.active, source.sourceFile == FirstStartupMedia.musicPath,
+           let pending = firstStartupMedia.removeValue(forKey: source) {
+            return try readAudio(await pending.value, source: source)
+        }
+        return try convertedAudio(source, filter: filter)
+    }
+
     func convertedAudio(_ source: ScriptLocation, filter: FifthAudioFilter = .dry) throws -> Data {
         if filter.active {
             audioConversions += 1
@@ -2285,6 +2323,10 @@ actor PlayerSession {
         } else { directory = assets }
         let prepared = try PlayerMovie.prepareAudio(source, assets: directory, ffmpeg: ffmpeg,
                                                      preserveFloat: fifthTitle != nil)
+        return try readAudio(prepared, source: source)
+    }
+
+    private func readAudio(_ prepared: PlayerMovie, source: ScriptLocation) throws -> Data {
         defer { prepared.remove() }
         let data = try Data(contentsOf: prepared.url)
         try Task.checkCancellation()
@@ -2335,7 +2377,7 @@ actor PlayerSession {
             fifthVideo = nil
         }
         let candidates = movie == nil ? machine.staticImageLayers.filter {
-            if firstTitle && $0.resource.sourceSHA256 == Self.makerLogoMovieDigest { return false }
+            if firstTitle && $0.resource.sourceSHA256 == PlayerMovie.makerLogoDigest { return false }
             if fifthTitle != nil, FifthMotionVideo($0) != nil { return true }
             if secondClips[$0.resource.sourceSHA256] != nil, $0.selectedMember == 0,
                $0.motionElapsedTicks != nil, !$0.unappliedTransform { return true }
@@ -2826,7 +2868,7 @@ actor PlayerSession {
             let path = (fifthTitle?.displayRecipePath(layer.resource) ?? layer.resource.sourceFile).lowercased()
             let upperDialogueMenu = path.contains("/avg/uppermenu/") || (firstTitle && path.contains("/library/uppermenu/"))
             if firstTitle {
-                if layer.isTheoraResource && (movie != nil || layer.resource.sourceSHA256 == Self.makerLogoMovieDigest) {
+                if layer.isTheoraResource && (movie != nil || layer.resource.sourceSHA256 == PlayerMovie.makerLogoDigest) {
                     // The dedicated video view already owns the maker logo.
                     return nil
                 }
@@ -5896,6 +5938,7 @@ actor PlayerSession {
 
 struct PlayerLaunch: Sendable {
     var simplifiedChineseSaves: URL?
+    var firstMediaVerification: Task<Void, Error>?
     static let homebrewDecoder = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
 
     static func isDecoder(_ url: URL) -> Bool {
@@ -6538,7 +6581,7 @@ struct PlayerWindow: View {
             }
             if let state {
                 let result = state.status
-                if video != nil || cutinVideo != nil || !state.layers.isEmpty || state.messageLayers.contains(where: { $0.canvasBounds != nil }) {
+                if video != nil || cutinVideo != nil || state.firstStartupWait != nil || !state.layers.isEmpty || state.messageLayers.contains(where: { $0.canvasBounds != nil }) {
                     // The movie placement profile treats the third operand as its layer priority.
                     let movieOrder: (Int32, UInt64)? = video != nil
                         ? state.movieRequest?.placement.last.map { ($0, 0) }
@@ -6572,9 +6615,27 @@ struct PlayerWindow: View {
                     }
                     .clipped()
                     .overlay {
-                        if let session, (result.phase == .waiting &&
+                        if let session, let stage = state.firstStartupWait {
+                            let item = state.isFirstMakerLogo ? video?.currentItem : nil
+                            Button {
+                                if let item {
+                                    finishMoviePlayback(item, natural: false)
+                                } else {
+                                    Task { await session.requestStartupSkip(steps: result.steps) }
+                                }
+                            } label: {
+                                Color.clear.contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .keyboardShortcut(.space, modifiers: [])
+                            .accessibilityLabel("跳过当前片头段落")
+                            .accessibilityIdentifier("player.first.skip." + stage.rawValue)
+                            .onAppear { FirstLocalLaunch.traceStartup(stage.rawValue) }
+                            // Each shortcut must capture this wait's step or AVPlayerItem.
+                            .id(stage)
+                        } else if let session, (result.phase == .waiting &&
                             PlayerSession.startupWaitCanBeSkipped(result.currentLocation)) ||
-                            (video != nil && state.movieRequest?.resource.sourceSHA256 == PlayerSession.makerLogoMovieDigest) {
+                            (video != nil && state.movieRequest?.resource.sourceSHA256 == PlayerMovie.makerLogoDigest) {
                             Color.clear.contentShape(Rectangle())
                                 .onTapGesture {
                                     if let item = video?.currentItem {
@@ -7211,6 +7272,17 @@ struct PlayerWindow: View {
         .task {
             guard let launch, !launched else { return }
             launched = true
+            if let verification = launch.firstMediaVerification {
+                do {
+                    try await verification.value
+                    guard !Task.isCancelled else { return }
+                } catch {
+                    issue = "第一作的媒体工具校验失败，请检查本机播放配置。"
+                    FileHandle.standardError.write(Data("player_first_launch_issue=\(error)\n".utf8))
+                    if FirstLocalLaunch.startupCheck { exit(66) }
+                    return
+                }
+            }
             do {
                 let assets = try Self.openAssetsDirectory(launch.assets, game: launch.game)
                 var bank = launch.simplifiedChineseSaves ?? launch.saveURL
@@ -7353,10 +7425,17 @@ struct PlayerWindow: View {
 
     private func finishMoviePlayback(_ item: AVPlayerItem, natural: Bool) {
             guard item === video?.currentItem, let movie = state?.movie else { return }
-            let seconds = item.duration.seconds
+            // A click may precede AVPlayerItem readiness. The converter has
+            // already verified the full movie duration before starting playback.
+            let firstLogo = state?.isFirstMakerLogo == true
+            if firstLogo { FirstLocalLaunch.traceStartup("videoEnd") }
+            let seconds = firstLogo ? movie.verifiedDuration ?? item.duration.seconds : item.duration.seconds
             guard seconds.isFinite, seconds > 0, seconds <= PlayerMovie.maximumDuration else {
                 failVideo("影片时长无法确认")
                 return
+            }
+            if firstLogo && !natural && ProcessInfo.processInfo.environment["MANGEKYOU_TRACE_STARTUP_TIMING"] == "1" {
+                FileHandle.standardError.write(Data("player_startup_skip source=makerlogo_movie\n".utf8))
             }
             if let source = state?.movieRequest?.resource, FifthRoute.selected != nil {
                 let now = DispatchTime.now().uptimeNanoseconds
@@ -9130,7 +9209,7 @@ struct PlayerWindow: View {
                     completion = currentCompletion
                 } else {
                     guard !reuse else { throw ResourceError.rejected("player_stream_completion_unavailable") }
-                    let sound = try await session.convertedAudio(source, filter: next.channelFilter)
+                    let sound = try await session.playbackAudio(source, filter: next.channelFilter)
                     try Task.checkCancellation()
                     player = try AVAudioPlayer(data: sound)
                     completion = PlayerAudioCompletion()
@@ -10720,6 +10799,7 @@ struct PlayerWindow: View {
             guard received.stamp == frame.presentationStamp, received.step == frame.status.steps else {
                 throw ResourceError.rejected("fifth_button_not_submitted")
             }
+            if frame.first, frame.canStartFromTitle, kind == "quit" { FirstLocalLaunch.traceStartup("menu") }
         }
         let sound = frame.buttonSounds[item.id]?[1]
         FifthRoute.record("button",["kind":kind,"step":frame.status.steps,"id":String(item.id),
@@ -11865,6 +11945,9 @@ struct PlayerWindow: View {
         if !next.isTerminal, let movie = next.movie {
             clearVideo()
             let item = AVPlayerItem(url: movie.url)
+            if next.isFirstMakerLogo {
+                item.forwardPlaybackEndTime = CMTime(value: Int64(FirstTitleProfile.logoTicks), timescale: 1_000)
+            }
             let player = AVPlayer(playerItem: item)
             // The original PCM mixer scales the movie operand in units of 1/256.
             player.volume = normalizedVolume(next.movieRequest?.volume ?? 256) * masterGain
@@ -12075,7 +12158,7 @@ struct PlayerWindow: View {
             let accelerated = !SecondLocalLaunch.checking && (firstSlotCheck || FirstLocalLaunch.checkSettings || FirstLocalLaunch.fastPreview || probeFast || skipAudioForChoiceProbe || launch?.checkLoadRecovery == true || launch?.checkDialogueLoad == true ||
                 launch?.checkExperimentalSaveAdoption == true || launch?.checkQuickSave == true ||
                 launch?.checkQuickLoadConfirmation != nil || launch?.checkStartupBackupResponse != nil ||
-                (launch?.checkTitleQuitResponse != nil && !FifthLocalLaunch.selfCheck && !SecondLocalLaunch.checking && FifthRoute.selected == nil) || launch?.checkAutosaveRecoveryResponse != nil ||
+                (launch?.checkTitleQuitResponse != nil && !FirstLocalLaunch.startupCheck && !FifthLocalLaunch.selfCheck && !SecondLocalLaunch.checking && FifthRoute.selected == nil) || launch?.checkAutosaveRecoveryResponse != nil ||
                 launch?.checkWindowClose != nil ||
                 launch?.checkMacExceptionBackup == true ||
                 launch?.checkApplicationQuit != nil ||

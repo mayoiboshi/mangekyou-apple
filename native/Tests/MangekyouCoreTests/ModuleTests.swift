@@ -43,6 +43,23 @@ final class ModuleTests: XCTestCase {
         }
     }
 
+    func testFirstStartupWaitDistinguishesTheNoticeFromTheMovieAndOtherTitles() {
+        let maker = "data7.pack/script/makerlogo/main.s"
+        let title = "data7.pack/script/title/main.s"
+        let digest = "6bd46e301a95f2498a8b55e36379235397d5f135a7292c936ad96eca3281806d"
+        func wait(_ path: String, _ hash: String, _ line: Int) -> FirstTitleProfile.StartupWait? {
+            FirstTitleProfile.startupWait(at: ScriptLocation(sourceFile: path, sourceSHA256: hash,
+                byteOffset: 0, byteLength: 0, rangeSHA256: hash, lineNumber: line))
+        }
+        XCTAssertEqual(wait(maker, digest, 27), .notice)
+        XCTAssertEqual(wait(maker, digest, 32), .logo)
+        XCTAssertEqual(wait(title, FirstTitleProfile.titleScript, 25), .title)
+        XCTAssertNil(wait(maker, digest, 31))
+        XCTAssertNil(wait(title, digest, 32))
+        XCTAssertNil(wait(title, SecondTitleProfile.titleSHA256, 25))
+        XCTAssertNil(wait(title, FirstTitleProfile.titleScript, 29))
+    }
+
     func testSecondTitleViewScrollSamplesOnlyItsSingleZeroPeriodTimer() throws {
         let source = Data(#"""
         \gvar,int,Sample
