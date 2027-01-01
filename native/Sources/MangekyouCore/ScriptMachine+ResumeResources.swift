@@ -460,6 +460,7 @@ extension ScriptMachine {
                             }
                             let ownerDigest = savedVisualResources[offset]?.location.sourceSHA256
                             let portraitTexture = slot.index == 0 && (
+                                ownerDigest == FirstTitleProfile.faceWindow ||
                                 ownerDigest == "5b0f2bc31cc6b14311642df53590c1efd3edec3b6a032e13b90424ce70e99b03" ||
                                 (slotHeaderVersion == 11 &&
                                  ownerDigest == "52d65f9113d5c32e62800398ffcda3a3046a248e9c6098fa5cb583dfc86fdc11"))

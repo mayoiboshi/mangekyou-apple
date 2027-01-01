@@ -70,6 +70,24 @@ final class FirstLayerRenderer {
                 isWindowControl: [.window, .button, .face, .cursor, .upperBar].contains(surface))
         }
         switch surface {
+        case .slotPage, .slotDelete:
+            // Both layouts position the type-4 bitmap and type-6 hit area
+            // around the same center. The transparent bitmap margins are not clickable.
+            let page = surface == .slotPage
+            if page {
+                guard let index = machine.loadPageIndex(layer.id), (0..<15).contains(index),
+                      layer.boundTextureLocations[0] != nil, layer.boundTextureLocations[1] != nil else {
+                    throw ResourceError.rejected("first_slot_page_binding")
+                }
+            }
+            // Page numbers share a container but each has its own pair of
+            // bound images. Resolve them before the generic button raster cache.
+            let checked = page && layer.researchButtonChecked == true
+            let normal = try texture(0), active = try texture(1)
+            var result = still(checked ? active : normal, x: layer.x, y: layer.y, anchor: (50, 50),
+                               hover: checked || layer.researchButtonLocked == true ? nil : active)
+            result.firstHitSize = page ? CGSize(width: 28, height: 36) : CGSize(width: 30, height: 30)
+            return result
         case .albumBack:
             return still(try texture(0), x: layer.x, y: layer.y, anchor: (50, 50), hover: try texture(1))
         case .albumCounter:

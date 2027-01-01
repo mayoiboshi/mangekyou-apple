@@ -43,6 +43,88 @@ final class ModuleTests: XCTestCase {
         }
     }
 
+    func testFirstSpeakerOutlineFollowsNameTextAndFontSlotOne() throws {
+        try temporary { root in
+            let script = try write(root, "window.s", "\\gvar,msg,MessageText,NameText\r\n\\wait,1")
+            let dir = try SafeDirectory(root)
+            let program = try ScriptProgram(ScriptDocument(data: dir.read(script.sourceFile), relativePath: script.sourceFile))
+            let config = try ScriptTable(data: Data("Font[0].StyleColor=$000000\r\nFont[1].Style=5\r\nFont[1].StyleColor=$FFFFFF\r\n".utf8),
+                                         relativePath: "config.txt")
+            for first in [true, false] {
+                let title = ScriptModuleReference(logicalPath: "startup.s", sourceFile: "data0.pack/startup.s",
+                    sourceSHA256: first ? FirstTitleProfile.startup : String(repeating: "1", count: 64))
+                let catalog = try ScriptModuleCatalog(entries: [script, title])
+                var machine = try ScriptMachine(program: program, allowExperimental: true,
+                    repository: ScriptRepository(directory: dir, catalog: catalog), configuration: config)
+                XCTAssertNil(machine.firstSpeakerOutline)
+                try machine.run()
+                XCTAssertNil(machine.stopReason)
+                guard first else { XCTAssertNil(machine.firstSpeakerOutline); continue }
+                let outline = try XCTUnwrap(machine.firstSpeakerOutline)
+                XCTAssertEqual(try machine.value(named: "NameText"), .object(outline.handle))
+                XCTAssertNotEqual(try machine.value(named: "MessageText"), .object(outline.handle))
+                XCTAssertEqual(outline.argb, 0xffff_ffff)
+                machine.storage.fontOverrides["Font[1].StyleColor"] = .integer(0xabcdef)
+                XCTAssertEqual(machine.firstSpeakerOutline?.argb, 0xffab_cdef)
+                machine.storage.fontOverrides["Font[1].Style"] = .integer(0)
+                XCTAssertNil(machine.firstSpeakerOutline)
+            }
+        }
+    }
+
+    func testFirstFaceWindowSwitchHonorsPaddingWithoutChangingOtherLineTags() throws {
+        try temporary { root in
+            let input = [
+                #"\gvar,int,Enabled"#, #"\gvar,str,Literal"#,
+                "^facewindow,1\t\t\t", #"\wait,1"#,
+                "^facewindow,0\t\t\t", #"\wait,2"#,
+                "@@!Avg_FaceWindowEnable", #"\cal,Enabled=ParamInt[0],Literal=ParamStr[0]"#, #"\ret"#
+            ].joined(separator: "\r\n")
+            let script = try write(root, "scene.s", input)
+            let dir = try SafeDirectory(root)
+            let program = try ScriptProgram(ScriptDocument(data: dir.read(script.sourceFile), relativePath: script.sourceFile))
+            for first in [true, false] {
+                let title = ScriptModuleReference(logicalPath: "startup.s", sourceFile: "data0.pack/startup.s",
+                    sourceSHA256: first ? FirstTitleProfile.startup : String(repeating: "1", count: 64))
+                let catalog = try ScriptModuleCatalog(entries: [script, title])
+                var machine = try ScriptMachine(program: program, allowExperimental: true,
+                    repository: ScriptRepository(directory: dir, catalog: catalog))
+                try machine.storage.registerReplacement(key: "^facewindow", value: #"\sub,@@!Avg_FaceWindowEnable,self"#)
+                try machine.run()
+                XCTAssertNil(machine.stopReason)
+                XCTAssertEqual(machine.clickWaitRemaining, 1)
+                XCTAssertEqual(try machine.value(named: "Enabled"), .integer(first ? 1 : 0))
+                XCTAssertEqual(try machine.value(named: "Literal"), .string("1\t\t\t"))
+                try machine.advanceClickWait(ticks: 1)
+                try machine.run()
+                XCTAssertNil(machine.stopReason)
+                XCTAssertEqual(machine.clickWaitRemaining, 2)
+                XCTAssertEqual(try machine.value(named: "Enabled"), .integer(0))
+            }
+        }
+    }
+
+    func testFirstFaceSaveReadsTheBoundResourceWithoutALooseCopy() throws {
+        try temporary { root in
+            let startup = ScriptModuleReference(logicalPath: "startup.s", sourceFile: "data0.pack/startup.s",
+                sourceSHA256: FirstTitleProfile.startup)
+            let bytes = Data("synthetic binding".utf8)
+            let name = "charaface/speaker/expression.png"
+            let face = ScriptModuleReference(logicalPath: name, sourceFile: "data1.pack/" + name,
+                sourceSHA256: bytes.sha256Hex)
+            let catalog = try ScriptModuleCatalog(entries: [startup], indexedResourceNames: [name])
+            let repository = try ScriptRepository(directory: SafeDirectory(root), catalog: catalog,
+                materializePinnedResource: nil, loadPinnedResourceData: { _ in bytes },
+                supplyResource: { _ in face })
+            let location = face.wholeFileLocation(byteLength: bytes.count)
+            XCTAssertEqual(try SaveVisualObjectEncoder.readTexture(location, storage: ScriptStorage(),
+                                                                  repository: repository), bytes)
+            XCTAssertThrowsError(try repository.firstFaceData(face.wholeFileLocation(byteLength: bytes.count - 1)))
+            XCTAssertNil(try repository.firstFaceData(startup.wholeFileLocation(byteLength: 1)))
+            XCTAssertNil(FirstTitleProfile.faceName("data1.pack/charaface/../other.png"))
+        }
+    }
+
     func testFirstStartupWaitDistinguishesTheNoticeFromTheMovieAndOtherTitles() {
         let maker = "data7.pack/script/makerlogo/main.s"
         let title = "data7.pack/script/title/main.s"

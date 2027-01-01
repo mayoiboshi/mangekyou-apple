@@ -730,7 +730,8 @@ package enum SaveVisualObjectEncoder {
         guard let repository, location.byteLength > 0, location.byteLength <= 16 * 1024 * 1024 else {
             throw ResourceError.rejected("save_visual_texture_source_unavailable")
         }
-        let bytes = try repository.directory.read(location.sourceFile, limit: 32 * 1024 * 1024)
+        let bytes = try repository.firstFaceData(location)
+            ?? repository.directory.read(location.sourceFile, limit: 32 * 1024 * 1024)
         guard bytes.sha256Hex == location.sourceSHA256,
               location.byteOffset >= 0, location.byteOffset <= bytes.count,
               location.byteLength <= bytes.count - location.byteOffset else {
