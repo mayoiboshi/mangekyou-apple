@@ -159,7 +159,7 @@ struct PlayerMovie: Sendable {
     }
 
     static func prepareAudio(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL,
-                             preserveFloat: Bool = false) throws -> Self {
+                             preserveFloat: Bool = false, fastLossless: Bool = false) throws -> Self {
         if preserveFloat {
             // Preserve the decoded signal before gain is applied. A few
             // Vorbis files have duplicate timestamps at the first block.
@@ -167,8 +167,11 @@ struct PlayerMovie: Sendable {
             return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.caf",
                 options: ["-map", "0:a:0", "-af", "asetpts=N/SR/TB", "-c:a", "pcm_f32le"])
         }
-        return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a",
-                           options: ["-map", "0:a:0", "-c:a", "alac"])
+        var options = ["-map", "0:a:0", "-c:a", "alac"]
+        // Level zero trades a larger temporary file for a shorter encode
+        // when a long track has only a few frames of lead time.
+        if fastLossless { options += ["-compression_level", "0"] }
+        return try convert(source, assets: assets, ffmpeg: ffmpeg, filename: "sound.m4a", options: options)
     }
 
     static func savedDirectBufferBytes(_ source: ScriptLocation, assets: SafeDirectory, ffmpeg: URL) throws -> Int {

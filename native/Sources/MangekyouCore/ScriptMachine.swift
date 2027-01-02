@@ -399,6 +399,7 @@ public struct ScriptMachine: Sendable {
     var pendingMemoryCheckpointRestore: CheckpointScope?
     var returnsToDialogueAfterLoad = false
     var pendingSlotDeletion: (name: String, sha256: String, confirmed: Bool)?
+    var firstSlotDeletionNotice: FirstSlotDeletionNotice?
     var systemTaskResumeState: (phase: ScriptMachinePhase,
                                         clickWaitRemaining: Int32?, clickWaitInitial: Int32?)?
     var systemLoadRollback: (id: UUID, bindings: [Data: ScriptBinding], mask: Int32, outputMask: Int32, mode: Int32, nameSlots: [String])?
@@ -735,8 +736,9 @@ public struct ScriptMachine: Sendable {
                     step.storage.frames.last?.tableScope == [ScriptStorage.systemHandle]
                 let selectsSaveData = command == "scp" && record.fields.count == 1 &&
                     asciiLower(record.fields[0].raw) == "dat"
-                let usesSaveData = (command == "l" || command == "s") &&
-                    step.storage.frames.last?.tableScope == [ScriptStorage.saveDataHandle]
+                let usesSaveData = step.storage.frames.last?.tableScope == [ScriptStorage.saveDataHandle] &&
+                    (command == "l" || command == "s" ||
+                     (command == "d" && permitsFirstSlotDeletion(at: record.location)))
                 let usesLinkedLog = linkedLogJumpCheckpoints != nil &&
                     ((command == "scp" && record.fields.count == 1 && asciiLower(record.fields[0].raw) == "tdat") ||
                      (command == "l" && step.storage.frames.last?.tableScope == [ScriptStorage.temporaryDataHandle]))

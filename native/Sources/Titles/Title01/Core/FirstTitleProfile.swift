@@ -54,6 +54,14 @@ package enum FirstTitleProfile {
         }
     }
 
+    // AVG_FadeObject waits with \clk,t at line 282. As with startup waits
+    // the VM reports the following record, not the wait itself.
+    package static func isDialogueFadeWait(_ location: ScriptLocation?) -> Bool {
+        guard let location, location.lineNumber == 283 else { return false }
+        return location.sourceFile == "data7.pack/library/avg/avgsystem_fadeobject.s" &&
+            location.sourceSHA256 == "af0158fc7ae89f1d73e43f2e2fec2682edfe78578d496dbb5b9ae5ac2015a1c8"
+    }
+
     static let selection = "9170e435c104355dc9f5f4f56ea106231bef2c33b07d3a024a7b2cba2cbdce0d"
     private static let configLayout = "16e6ae4fc2330121cd86f3e15ca222fc4a9224747221b7e5ee9d81e5e9e4f487"
     static let configKnob = "b0b2fa43b568b49fbcabfe8e0d9ce24ab07ad8e326ef8e5e3c75f9e9f1e89248"

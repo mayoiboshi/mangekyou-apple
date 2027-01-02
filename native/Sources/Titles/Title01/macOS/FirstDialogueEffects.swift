@@ -73,6 +73,10 @@ enum FirstDialogueEffects {
     static func drawMarker(_ image: Image, in base: GraphicsContext, frame: CGRect,
                            uptime: TimeInterval, auto: Bool) {
         let time = uptime.truncatingRemainder(dividingBy: 2)
+        // Click.b's parent track multiplies green by 0 → 255 → 0 at
+        // 0/1000/2000 ms. The two child rotations use different easing.
+        var tint = ColorMatrix()
+        tint.g2 = Float(time < 1 ? time : 2 - time)
         let fraction = time < 1 ? time : time - 1
         let weight = time < 1 ? 1 - pow(1 - fraction, 1.35) : pow(fraction, 1.35)
         let phase = time < 1 ? weight : 1 - weight
@@ -80,6 +84,8 @@ enum FirstDialogueEffects {
         let rect = frame.insetBy(dx: frame.width * shrink, dy: frame.height * shrink)
         func draw(_ angle: Double, alpha: Double) {
             var context = base
+            context.blendMode = .screen
+            context.addFilter(.colorMatrix(tint))
             context.opacity *= alpha
             context.translateBy(x: frame.midX, y: frame.midY)
             context.rotate(by: .degrees(angle))

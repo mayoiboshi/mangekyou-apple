@@ -2,6 +2,122 @@ import SwiftUI
 import MangekyouCore
 import MangekyouMedia
 
+extension PlayerState {
+    var acceptsFirstLogScroll: Bool {
+        first && !isWaitingForLoadConfirmation && !firstAlbumViewer && !waitingForChoice &&
+            (isDialogueLogFrame || canOpenDialogueLog)
+    }
+
+    // Ctrl uses the very same selectable SysButton[2] as the toolbar.
+    // The VM omits the callback when unread text or the system lock blocks Skip.
+    var firstControlSkip: PlayerSession.Input? {
+        guard first, !isSystemLoadFrame, !waitingForChoice, !dialogueWindowHidden,
+              !dialogueFastForwardActive, status.phase == .waitingForEvent,
+              let layer = layers.first(where: { $0.isFastForwardButton }),
+              let button = stopCallbackButtons[layer.id], button.array == "sysbutton", button.index == 2
+        else { return nil }
+        let center = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
+        guard layer.containsInteractivePoint(center) else { return nil }
+        return .scriptButtonClick(x: Int32(center.x), y: Int32(center.y), array: button.array, index: button.index)
+    }
+}
+
+/// A mouse detent is one command. A touch gesture yields a first command
+/// promptly and then one per line of travel, independent of the window scale.
+struct FirstLogScroll {
+    enum Step { case earlier, later, laterOrExit }
+    private var distance: CGFloat = 0
+    private var sent = false
+    private var lastTime: TimeInterval?
+
+    mutating func read(x: CGFloat, y: CGFloat, precise: Bool, inverted: Bool, time: TimeInterval,
+                       phase: NSEvent.Phase, momentum: NSEvent.Phase) -> [Step] {
+        guard momentum.isEmpty, phase.isDisjoint(with: [.cancelled, .ended]) else {
+            self = FirstLogScroll()
+            return []
+        }
+        if phase.contains(.began) || lastTime.map({ time - $0 > 0.2 }) == true { self = FirstLogScroll() }
+        guard y.isFinite, y != 0, abs(y) >= abs(x) else { return [] }
+        // AppKit applies the user's natural-scroll preference to both
+        // devices. Match the physical wheel/finger direction in the AVG.
+        let delta = inverted ? -y : y
+        if !precise { return [delta > 0 ? .earlier : .laterOrExit] }
+        lastTime = time
+        if distance.sign != delta.sign { distance = 0 }
+        distance += delta
+        let threshold: CGFloat = sent ? 36 : 5
+        guard abs(distance) >= threshold else { return [] }
+        let excess = abs(distance) - threshold
+        let extra = Int(min(7, excess / 36))
+        distance = excess.truncatingRemainder(dividingBy: 36) * (delta > 0 ? 1 : -1)
+        // Reaching the newest entry must not dismiss it in the same swipe.
+        let first: Step = delta > 0 ? .earlier : (sent ? .later : .laterOrExit)
+        sent = true
+        return [first] + Array(repeating: delta > 0 ? .earlier : .later, count: extra)
+    }
+}
+
+/// Drain at script input boundaries, including after the log's opening
+/// transition. Summing deltas loses steps because the script uses only the sign.
+struct FirstDialogueInput {
+    private enum Control { case idle, requested, started, released }
+    private var control: Control = .idle
+    private var scroll: [FirstLogScroll.Step] = []
+
+    mutating func changeControl(_ down: Bool, in frame: PlayerState) {
+        if down {
+            if control == .idle, frame.firstControlSkip != nil || frame.canRevealLine {
+                control = .requested
+            }
+        } else if control == .requested {
+            control = .idle
+        } else if control == .started {
+            control = .released
+        }
+    }
+
+    mutating func enqueue(_ steps: [FirstLogScroll.Step]) {
+        guard let first = steps.first else { return }
+        if let last = scroll.last, (first == .earlier) != (last == .earlier) { scroll.removeAll() }
+        scroll.append(contentsOf: steps.prefix(16 - scroll.count))
+    }
+
+    mutating func next(in frame: PlayerState) -> PlayerSession.Input? {
+        switch control {
+        case .requested:
+            if let action = frame.firstControlSkip {
+                control = .started
+                return action
+            }
+            control = .idle
+        case .released:
+            control = .idle
+            if frame.dialogueFastForwardActive { return .firstStopSkip }
+        case .started where !frame.dialogueFastForwardActive:
+            control = .idle
+        default: break
+        }
+        guard let step = scroll.first else { return nil }
+        guard frame.acceptsFirstLogScroll else { scroll.removeAll(); return nil }
+        if frame.dialogueFastForwardActive { return .firstStopSkip }
+        scroll.removeFirst()
+        if !frame.isDialogueLogFrame {
+            guard step == .earlier else { scroll.removeAll(); return nil }
+            return .openDialogueLog(playback: frame.playbackIdentity, steps: frame.status.steps)
+        }
+        guard let bar = frame.dialogueLogScrollbar else { scroll.removeAll(); return nil }
+        if step == .earlier {
+            guard !bar.locked, bar.value > 0 else { scroll.removeAll(); return nil }
+            return .scrollDialogueLog(120)
+        }
+        if !bar.locked, bar.value < bar.maximum { return .scrollDialogueLog(-120) }
+        // A short, locked log never dispatches a wheel callback in the script.
+        let exit = scroll.contains(.laterOrExit) || step == .laterOrExit
+        scroll.removeAll()
+        return exit ? .loadMenuEscape : nil
+    }
+}
+
 extension PlayerLayer {
     /// Parts of a single bar share one pointer target and presentation clock.
     var firstControlID: UInt64 {

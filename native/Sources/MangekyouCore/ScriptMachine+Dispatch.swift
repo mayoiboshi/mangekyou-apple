@@ -342,6 +342,8 @@ extension ScriptMachine {
             try debugBreak(&step)
         case "ddlg":
             try debugDialog(&step)
+        case "sl" where entryScope == [ScriptStorage.dialogHandle] && usesFirstTitleWindow:
+            try presentFirstSlotDeletionError(&step)
         case "dthm":
             try debugTheme(&step)
         case "derr":

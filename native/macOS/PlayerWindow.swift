@@ -129,6 +129,8 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
     let dragTarget: DragTarget?
     let onPrimary: ((FirstControlInput.Event, CGPoint) -> Bool)?
     let onWheel: ((Int32) -> Void)?
+    let onFirstLogScroll: (([FirstLogScroll.Step]) -> Void)?
+    let onFirstControl: ((Bool) -> Void)?
     let onDrag: ((Int32) -> Void)?
     let onSecondaryClick: (() -> Void)?
     let onDialogueTab: (() -> Void)?
@@ -142,6 +144,8 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         view.dragTarget = dragTarget
         view.onPrimary = onPrimary
         view.onWheel = onWheel
+        view.onFirstLogScroll = onFirstLogScroll
+        view.onFirstControl = onFirstControl
         view.onDrag = onDrag
         view.onSecondaryClick = onSecondaryClick
         view.onDialogueTab = onDialogueTab
@@ -155,6 +159,9 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
     final class PointerView: NSView {
         override var isFlipped: Bool { true }
         var onWheel: ((Int32) -> Void)?
+        var onFirstLogScroll: (([FirstLogScroll.Step]) -> Void)?
+        var onFirstControl: ((Bool) -> Void)?
+        private var firstScroll = FirstLogScroll()
         var onDrag: ((Int32) -> Void)?
         var onSecondaryClick: (() -> Void)?
         var onDialogueTab: (() -> Void)?
@@ -166,6 +173,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
         private var monitor: Any?
         private var remainder: CGFloat = 0
         private var dragging = false
+        private var stoppingFastForward = false
         private var grabOffset: CGFloat = 0
         private var lastDragY: Int32?
 
@@ -173,7 +181,7 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
             super.viewDidMoveToWindow()
             detach()
             guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseUp, .keyDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseUp, .keyDown, .flagsChanged]) { [weak self] event in
                 let handled = MainActor.assumeIsolated { self?.handle(event) ?? false }
                 return handled ? nil : event
             }
@@ -183,12 +191,34 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
             remainder = 0
+            firstScroll = FirstLogScroll()
             dragging = false
+            stoppingFastForward = false
             grabOffset = 0
             lastDragY = nil
         }
 
         private func handle(_ event: NSEvent) -> Bool {
+            if event.type == .flagsChanged {
+                guard let onFirstControl, let window,
+                      event.window === window || (event.window == nil && window.isKeyWindow) else { return false }
+                let flags = event.modifierFlags
+                if !flags.contains(.control) || !flags.isDisjoint(with: [.command, .option, .shift]) {
+                    onFirstControl(false)
+                } else if (event.keyCode == 59 || event.keyCode == 62),
+                          window.attachedSheet == nil, !(window.firstResponder is NSTextView) {
+                    onFirstControl(true)
+                }
+                // Do not steal modifier changes from AppKit or menu shortcuts.
+                return false
+            }
+            // The stop can redraw the whole toolbar before the mouse comes up.
+            // Consume the rest of that gesture even if Skip is already off.
+            if event.type == .leftMouseDown { stoppingFastForward = false }
+            if stoppingFastForward, event.type == .leftMouseDragged || event.type == .leftMouseUp {
+                if event.type == .leftMouseUp { stoppingFastForward = false }
+                return event.window === window
+            }
             guard let window, event.window === window else {
                 if event.type == .leftMouseUp {
                     dragging = false
@@ -218,8 +248,10 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
                 onSecondaryClick()
                 return true
             }
-            if event.type == .leftMouseDown, let onStopFastForward, visibleRect.contains(position),
+            if event.type == .leftMouseDown, window.attachedSheet == nil,
+               let onStopFastForward, visibleRect.contains(position),
                let point = viewport.canvasPoint(position), stopFastForwardTarget?.contains(point) == true {
+                stoppingFastForward = true
                 onStopFastForward()
                 return true
             }
@@ -273,8 +305,16 @@ private struct PlayerCanvasPointerInput: NSViewRepresentable {
             }
             if dragging { return true }
             let delta = event.scrollingDeltaY
-            guard let onWheel, delta.isFinite, delta != 0, visibleRect.contains(position),
-                  viewport.canvasPoint(position) != nil else { return false }
+            guard visibleRect.contains(position), viewport.canvasPoint(position) != nil else { return false }
+            if let onFirstLogScroll {
+                guard window.attachedSheet == nil, !(window.firstResponder is NSTextView) else { return false }
+                let steps = firstScroll.read(x: event.scrollingDeltaX, y: delta,
+                    precise: event.hasPreciseScrollingDeltas, inverted: event.isDirectionInvertedFromDevice,
+                    time: event.timestamp, phase: event.phase, momentum: event.momentumPhase)
+                if !steps.isEmpty { onFirstLogScroll(steps) }
+                return true
+            }
+            guard let onWheel, delta.isFinite, delta != 0 else { return false }
             // A wheel event supplies one Windows-style notch. Precise scrolling follows the canvas scale.
             let movement: CGFloat = event.hasPreciseScrollingDeltas ? delta / viewport.scale : (delta > 0 ? 120 : -120)
             let limit = CGFloat(ScriptMachine.maximumDialogueLogWheelDelta)
@@ -465,6 +505,14 @@ struct PlayerState: Sendable {
     let dialogueWindowHidden: Bool
     let dialogueAutoActive: Bool
     let dialogueFastForwardActive: Bool
+    var fastForwardStopTarget: CGRect? {
+        guard dialogueFastForwardActive else { return nil }
+        if first {
+            guard !isSystemLoadFrame, !waitingForChoice, !isWaitingForLoadConfirmation else { return nil }
+            return CGRect(x: 0, y: 0, width: PlayerViewport.width, height: PlayerViewport.height)
+        }
+        return layers.first(where: { $0.isFastForwardButton })?.bounds
+    }
     let isSystemLoadFrame: Bool
     let isSystemSaveTask: Bool
     let loadConfirmationButtons: [UInt64: Bool]
@@ -477,6 +525,7 @@ struct PlayerState: Sendable {
     let titleQuitCleanupIssue: String?
     let displayConfigurationHostRequest: DisplayConfigurationHostRequest?
     let isWaitingForSaveDeletionConfirmation: Bool
+    var firstSlotDeletionNotice: ScriptMachine.FirstSlotDeletionNotice?
     let visibleSaveThumbnails: Int
     let loadMenuButtons: Set<UInt64>
     let saveMenuButtons: Set<UInt64>
@@ -811,6 +860,7 @@ actor PlayerSession {
         case click
         case timerTick
         case dialogueClock(Int32)
+        case firstStopSkip
         case secondAuto, secondStopAuto
         case canvasClick(x: Int32, y: Int32, titleButton: Int32?)
         case scriptButtonClick(x: Int32, y: Int32, array: String, index: Int32)
@@ -831,6 +881,14 @@ actor PlayerSession {
         case quickSave
         case quickLoad
         case recoverAutosave(String)
+
+        var stopsFirstSkip: Bool {
+            switch self {
+            case .firstStopSkip, .click, .canvasClick(_, _, nil): return true
+            case .scriptButtonClick(_, _, let array, 2): return array.lowercased() == "sysbutton"
+            default: return false
+            }
+        }
     }
     private var machine: ScriptMachine
     private var titleCheckpoint: ScriptMachine?
@@ -866,6 +924,7 @@ actor PlayerSession {
     private let assets: SafeDirectory
     private let firstTitle: Bool
     private var firstStartupMedia: [ScriptLocation: Task<PlayerMovie, Error>] = [:]
+    private var firstSkipAudio = FirstSkipAudio()
     private let firstTranslation: FirstChinesePatch?
     private var seenChineseRasters = Set<String>()
     private let fifthTitle: FifthTitle?
@@ -965,6 +1024,7 @@ actor PlayerSession {
     private var sceneVideoFailures: [ScriptLocation: String] = [:]
 
     deinit {
+        firstSkipAudio.cancel()
         for pending in firstStartupMedia.values {
             pending.cancel()
             Task.detached { (try? await pending.value)?.remove() }
@@ -1606,7 +1666,17 @@ actor PlayerSession {
         streamRepeatsForSave = streamRepeats
         self.fifthSampler = fifthSampler
         machine.beginCallDepthProbe()
+        if firstTitle, systemLoadTask == nil, machine.liveDialogueSkipIsActive, input?.stopsFirstSkip == true {
+            machine.cancelLiveDialogueSkip()
+            firstSkipAudio.cancel()
+            // Publish the current line and the newly unchecked button together.
+            // Do not acknowledge the line or dispatch a second script click.
+            return await playbackSnapshot()
+        }
         switch input {
+        case .firstStopSkip:
+            // The clock may have stopped on its own before the input arrived.
+            return await playbackSnapshot()
         case .loadConfirmation(let accept) where machine.isWaitingForStartupBackupConfirmation:
             guard try machine.dispatchLoadConfirmation(accept: accept) else {
                 throw ResourceError.rejected("startup_backup_confirmation_unavailable")
@@ -1654,9 +1724,10 @@ actor PlayerSession {
                 break
             }
             if try await finishCompletedSystemLoadTask() { break }
-            guard let frame = systemLoadFrame() else {
+            guard var frame = systemLoadFrame() else {
                 throw ResourceError.rejected(status.reason ?? "system_task_bootstrap_waiting")
             }
+            if firstTitle { frame.firstSlotDeletionNotice = systemLoadTask?.takeFirstSlotDeletionNotice() }
             return frame
         case .soundStarted(let durationMilliseconds):
             try machine.acknowledgeSoundPlayback(durationMilliseconds: durationMilliseconds)
@@ -1886,7 +1957,9 @@ actor PlayerSession {
             autoAnchor = nil
             try machine.dispatchResearchWindowAutoButton(handle)
         case .dialogueClock(let ticks):
-            if secondTitle && machine.isDialogueAutoActive && machine.isResearchMessageAutoWait {
+            if isFirstSkipClickWait {
+                try machine.completeIndefiniteClickWait()
+            } else if secondTitle && machine.isDialogueAutoActive && machine.isResearchMessageAutoWait {
                 let position = machine.researchCurrentStoryDialoguePosition
                 let fresh = autoAnchor == nil || autoAnchor != position
                 if fresh { acknowledgeVisibleDialogue() }
@@ -2039,6 +2112,18 @@ actor PlayerSession {
             }
             if machine.phase == .waiting, let remaining = machine.clickWaitRemaining, remaining >= 0 {
                 let status = machine.playbackStatus
+                if firstTitle, !accelerated, machine.liveDialogueSkipIsActive, remaining > 0,
+                   machine.ticksUntilTimer == nil,
+                   machine.firstStoryClickWait || FirstTitleProfile.isDialogueFadeWait(status.currentLocation) {
+                    // Settle the click wait on the script clock, including any time
+                    // already requested by the script exactly once.
+                    let hostTicks = max(1, remaining - machine.pendingResearchSkipTime)
+                    let elapsed = try machine.consumeResearchSkipTime(hostTicks: hostTicks,
+                        allowHeadlessStreams: true, allowObservedDirectSounds: true, allowHeadlessMovies: true)
+                    try machine.advanceClickWait(ticks: elapsed)
+                    try machine.advancePlacementClock(ticks: elapsed)
+                    continue
+                }
                 if firstTitle, !accelerated, firstStartupMedia.isEmpty, remaining == FirstTitleProfile.logoTicks,
                    FirstTitleProfile.startupWait(at: status.currentLocation) == .notice,
                    let catalog = machine.repositoryForPreparation?.catalog {
@@ -2197,7 +2282,7 @@ actor PlayerSession {
                 try machine.acknowledgeSoundPlayback(durationMilliseconds: duration)
                 continue
             }
-            if fifthTitle != nil, machine.liveDialogueSkipIsActive, machine.isWaitingForStoryChoice {
+            if firstTitle || fifthTitle != nil, machine.liveDialogueSkipIsActive, machine.isWaitingForStoryChoice {
                 // The branch takes a fresh input. Never carry Skip into its first line.
                 machine.cancelLiveDialogueSkip()
             }
@@ -2236,6 +2321,11 @@ actor PlayerSession {
             if Task.isCancelled {
                 movie?.remove()
                 throw CancellationError()
+            }
+            if firstTitle, !accelerated, machine.phase == .waitingForEvent {
+                firstSkipAudio.update(machine.firstSkipAudioCandidates, assets: assets, ffmpeg: ffmpeg) {
+                    audioCache.value(for: $0) != nil
+                }
             }
             let frame = await playbackSnapshot(movie: movie)
             if case .canvasClick(let x, let y, let titleButton) = input,
@@ -2325,6 +2415,7 @@ actor PlayerSession {
             FileHandle.standardError.write(Data("player_restore_system_writeback_issue=\(issue)\n".utf8))
         }
         preparedSaveAudio = prepared
+        firstSkipAudio.cancel()
         machine = committed
         hostedAudioIDs.removeAll()
         restoredDisplay = display
@@ -2350,6 +2441,16 @@ actor PlayerSession {
     }
 
     func playbackAudio(_ source: ScriptLocation, filter: FifthAudioFilter) async throws -> Data {
+        if firstTitle, !filter.active, let job = firstSkipAudio.take(source) {
+            if let result = try? await job.value {
+                if FirstLocalLaunch.isChecking {
+                    writeDisplayConfigurationTrace("player_first_skip_prepared music=\(source.sourceFile.hasPrefix("data1.pack/music/"))")
+                }
+                return try readAudio(result, source: source)
+            }
+            // A failed hint has no authority over the real playback request.
+            try Task.checkCancellation()
+        }
         if firstTitle, !filter.active, source.sourceFile == FirstStartupMedia.musicPath,
            let pending = firstStartupMedia.removeValue(forKey: source) {
             return try readAudio(await pending.value, source: source)
@@ -4734,8 +4835,14 @@ actor PlayerSession {
             noiseMovieTicks: ticks, linearNoise:linear)
     }
 
+    private var isFirstSkipClickWait: Bool {
+        firstTitle && machine.liveDialogueSkipIsActive && machine.clickWaitRemaining == -1 &&
+            machine.firstStoryClickWait
+    }
+
     private var isAutomaticDialogueWait: Bool {
-        fifthTitle != nil ? machine.dialoguePlaybackClockActive :
+        if isFirstSkipClickWait { return true }
+        return fifthTitle != nil ? machine.dialoguePlaybackClockActive :
             (machine.isResearchMessageAutoWait && (2...5).contains(machine.researchMessageWaitPlayMode))
     }
 
@@ -6431,9 +6538,12 @@ struct PlayerWindow: View {
     @State private var dialogueSaveProbeCompleted = false
     @State private var state: PlayerState?
     @State private var issue: String?
+    @State private var slotDeletionNotice: ScriptMachine.FirstSlotDeletionNotice?
     @State private var hoveredButton: UInt64?
     @State private var firstTitleHighlight = FirstTitleHighlight()
     @State private var firstControlInput = FirstControlInput()
+    @State private var firstDialogueInput = FirstDialogueInput()
+    @State private var suppressFirstSkipHover = false
     @State private var firstKeyFocus: UInt64?
     @State private var firstKeyMouseLocation = CGPoint.zero
     @State private var pendingFirstDisplay: DisplayConfigurationHostRequest?
@@ -6573,7 +6683,7 @@ struct PlayerWindow: View {
             }
             if frame.dialogueFastForwardActive {
                 playbackItems.append(.init(id: "player.stopFastForward", title: "停止快进", enabled: true) {
-                    Task { await session?.stopDialogueFastForward() }
+                    requestFastForwardStop()
                 })
             }
             if frame.isSystemLoadFrame, !frame.isWaitingForLoadConfirmation {
@@ -6662,8 +6772,24 @@ struct PlayerWindow: View {
     }
 
     var body: some View {
+        let chinese = state?.firstChinese == true
+        let presented = Binding(get: { slotDeletionNotice != nil }, set: { if !$0 { slotDeletionNotice = nil } })
+        playerContent.alert(chinese ? "删除存档失败" : slotDeletionNotice?.title ?? "",
+                            isPresented: presented, presenting: slotDeletionNotice) { notice in
+            Button(chinese ? "关闭" : notice.dismissal, role: .cancel) {}
+        } message: { notice in
+            if chinese {
+                Text(notice.fileChanged ? "存档文件已更改，本次未删除。请重新打开游戏后确认存档。" :
+                     "未能删除存档。请检查存档文件夹的写入权限和磁盘状态。")
+            } else {
+                Text(notice.message)
+            }
+        }
+    }
+
+    private var playerContent: some View {
         let bundledPlayer = BundledPlayer.active
-        VStack(spacing: 8) {
+        return VStack(spacing: 8) {
             if session == nil, !bundledPlayer {
                 Text("万華鏡").font(.largeTitle)
                 Text("原生试玩 · 开发中").foregroundStyle(.secondary)
@@ -6698,6 +6824,11 @@ struct PlayerWindow: View {
                         }
                         .frame(width: bounds.width, height: bounds.height)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .onChange(of: bounds, initial: true) { _, rect in
+                            if FirstLocalLaunch.isChecking, state.first {
+                                writeDisplayConfigurationTrace("player_first_viewport=\(rect) steps=\(result.steps)")
+                            }
+                        }
                     }
                     .frame(maxHeight: .infinity)
                     .layoutPriority(1)
@@ -6787,6 +6918,13 @@ struct PlayerWindow: View {
                                         let menuHandles = state.systemTaskSlotAccessibilityLabels.keys.sorted()
                                         GeometryReader { accessibilityGeometry in
                                             ZStack {
+                                                // Keep the first title's advance action accessible without
+                                                // reserving a row below the movie on every click wait.
+                                                if state.first, !state.isSystemLoadFrame, !state.isWaitingForLoadConfirmation,
+                                                   !state.waitingForChoice, state.titleButtons.isEmpty, state.stopCallbackButtons.isEmpty {
+                                                    Button(state.dialogueWindowHidden ? "恢复对话窗口" : "继续") { send(.click) }
+                                                        .disabled(work != nil)
+                                                }
                                                 if state.first, state.choicesOnCanvas {
                                                     ForEach(state.choices, id: \.self) { choice in
                                                         if let label = state.choiceText[choice],
@@ -7301,7 +7439,7 @@ struct PlayerWindow: View {
                             .keyboardShortcut(KeyEquivalent(Character(String(choice + 1))), modifiers: [])
                         }
                     }.disabled(work != nil)
-                } else if !state.fifth && !state.second && !state.isWaitingForLoadConfirmation && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
+                } else if !state.hasGameControls && !state.isWaitingForLoadConfirmation && !state.waitingForChoice && state.titleButtons.isEmpty && state.stopCallbackButtons.isEmpty &&
                             (result.phase == .waitingForEvent || state.waitingForClick) {
                     Button(state.dialogueWindowHidden ? "恢复对话窗口" : "继续") { send(.click) }
                         .keyboardShortcut(.space, modifiers: [])
@@ -7423,6 +7561,7 @@ struct PlayerWindow: View {
         }
         .onReceive(NotificationCenter.default.publisher(for:NSWindow.didResignKeyNotification)) { _ in
             if firstControlInput.pressed != nil { firstControlInput = FirstControlInput() }
+            if state?.first == true { firstControlChanged(false) }
         }
         .task(id: state?.firstAlbumViewer == true) {
             var last: CGPoint?
@@ -7631,6 +7770,10 @@ struct PlayerWindow: View {
         if firstControlInput.capturedSlider != nil { return }
         if let handle = firstKeyFocus, state.firstKeyAction(handle) != nil { return }
         let layer = pointerTarget(point, state:state)
+        if suppressFirstSkipHover, state.first {
+            if layer?.isFastForwardButton == true { return }
+            if point != nil { suppressFirstSkipHover = false }
+        }
         focusButton(layer?.firstControlID, state:state)
     }
 
@@ -7640,6 +7783,7 @@ struct PlayerWindow: View {
             return false
         }
         guard event == .down || firstControlInput.pressed != nil else { return false }
+        if event == .down { suppressFirstSkipHover = false }
         let layer = pointerTarget(point, state:state)
         let target = layer?.firstControlID
         let slider = firstControlInput.capturedSlider.flatMap { handle in
@@ -7660,7 +7804,7 @@ struct PlayerWindow: View {
     private func canvasPointerInput(for state: PlayerState) -> some View {
         if state.first || state.isDialogueLogFrame || state.dialogueWindowHidden || state.dialogueAutoActive ||
             state.dialogueFastForwardActive || state.canHideFirstWindow || state.firstAlbumViewer ||
-            (state.first && state.canOpenDialogueLog) || state.firstMenuCancel != nil {
+            state.firstMenuCancel != nil {
             let dragTarget = state.dialogueLogScrollbar.flatMap { bar -> PlayerCanvasPointerInput.DragTarget? in
                 guard !bar.locked, bar.maximum > 0 else { return nil }
                 let track = CGRect(x: Int(bar.x), y: Int(bar.y),
@@ -7670,16 +7814,21 @@ struct PlayerWindow: View {
                 return .init(track: track, thumb: thumb.bounds)
             }
             let stopAuto: (() -> Void)? = state.canStopSecondAuto ? { requestSecondAutoStop() } : nil
+            let logScroll: (([FirstLogScroll.Step]) -> Void)? = state.acceptsFirstLogScroll
+                ? { firstLogScroll($0) } : nil
+            let control: ((Bool) -> Void)? = state.first ? { firstControlChanged($0) } : nil
             PlayerCanvasPointerInput(dragTarget: dragTarget,
                 onPrimary: state.first ? { firstPrimary($0, point:$1, state:state) } : nil,
                 onWheel: wheelHandler(for: state),
+                onFirstLogScroll: logScroll,
+                onFirstControl: control,
                 onDrag: state.isDialogueLogFrame ? { send(.dragDialogueLogScrollbar($0)) } : nil,
                 onSecondaryClick: secondaryHandler(for: state),
                 onDialogueTab: firstLogHandler(for: state),
                 onStopAutomatic: stopAuto,
-                stopFastForwardTarget: state.layers.first(where: { $0.isFastForwardButton })?.bounds,
-                onStopFastForward: state.dialogueFastForwardActive
-                    ? { Task { await session?.stopDialogueFastForward() } } : nil)
+                stopFastForwardTarget: state.fastForwardStopTarget,
+                onStopFastForward: state.dialogueFastForwardActive && !showingHistory && pendingFirstDisplay == nil
+                    ? { requestFastForwardStop() } : nil)
                     .allowsHitTesting(false)
         }
     }
@@ -7697,16 +7846,37 @@ struct PlayerWindow: View {
     }
 
     private func wheelHandler(for state: PlayerState) -> ((Int32) -> Void)? {
-        if state.isDialogueLogFrame { return { send(.scrollDialogueLog($0)) } }
+        if !state.first, state.isDialogueLogFrame { return { send(.scrollDialogueLog($0)) } }
         if state.firstAlbumViewer {
             return { delta in
                 if work == nil { send(.albumViewerKey(delta > 0 ? 0x400f0 : 0x400f1)) }
             }
         }
-        guard state.first, state.canOpenDialogueLog else { return nil }
-        return { delta in
-            if delta > 0 { send(.openDialogueLog(playback: state.playbackIdentity, steps: state.status.steps)) }
+        return nil
+    }
+
+    private func firstControlChanged(_ pressed: Bool) {
+        guard let state, state.first, !pressed || (!showingHistory && pendingFirstDisplay == nil) else { return }
+        firstDialogueInput.changeControl(pressed, in: state)
+        if pressed, state.canRevealLine, let session {
+            Task { await session.revealCurrentLine(step: state.status.steps) }
         }
+        dispatchFirstDialogueInput()
+    }
+
+    private func firstLogScroll(_ steps: [FirstLogScroll.Step]) {
+        guard !showingHistory, pendingFirstDisplay == nil, state?.acceptsFirstLogScroll == true else { return }
+        firstDialogueInput.enqueue(steps)
+        dispatchFirstDialogueInput()
+    }
+
+    @discardableResult
+    private func dispatchFirstDialogueInput() -> Bool {
+        guard work == nil, session != nil, let state, state.first, !state.isTerminal,
+              !showingHistory, pendingFirstDisplay == nil, issue == nil,
+              let input = firstDialogueInput.next(in: state) else { return false }
+        send(input)
+        return work != nil
     }
 
     private func secondaryHandler(for state: PlayerState) -> (() -> Void)? {
@@ -7835,6 +8005,12 @@ struct PlayerWindow: View {
         send(.scriptBarValueChange(handle: bar.handle, value: value))
     }
 
+    private func requestFastForwardStop() {
+        guard let frame = state, frame.dialogueFastForwardActive else { return }
+        if frame.first { send(.firstStopSkip) }
+        else { Task { await session?.stopDialogueFastForward() } }
+    }
+
     private func send(_ input: PlayerSession.Input) {
         guard pendingFirstDisplay == nil else { return }
         if secondPlayback.advancing { cancelSecondForward(); return }
@@ -7868,6 +8044,19 @@ struct PlayerWindow: View {
                 "player_canvas_click_send=\(x),\(y) title_button:\(titleButton.map(String.init) ?? "nil") session:\(session != nil) work:\(work != nil) idle:\(runningIdleTimer) location:\(location?.sourceFile ?? "nil"):\(location?.lineNumber ?? 0) phase:\(state?.status.phase.rawValue ?? "nil")")
         }
         guard let session, !showingHistory else { return }
+        if let frame = state, frame.first, frame.dialogueFastForwardActive, input.stopsFirstSkip {
+            // A stationary pointer must not immediately light the off button again.
+            suppressFirstSkipHover = true
+            hoveredButton = nil
+            firstKeyFocus = nil
+            firstControlInput = FirstControlInput()
+            if work != nil {
+                // Let the current clock callback finish, then stop at its input
+                // boundary. Cancelling it mid-step can drop the pending frame.
+                inputDuringIdleTimer = .firstStopSkip
+                return
+            }
+        }
         if let state, state.first, state.isSystemLoadFrame, !state.isWaitingForLoadConfirmation,
            state.status.currentLocation?.sourceSHA256 == ScriptMachine.firstConfigurationPage,
            case .scriptButtonClick(_, _, let array, 0) = input,
@@ -7968,10 +8157,14 @@ struct PlayerWindow: View {
            let handle = state.titleButtons.first(where: { $0.value == index })?.key {
             firstTitleHighlight.select(handle, at: ProcessInfo.processInfo.systemUptime)
         }
+        let nextSkipTick: ContinuousClock.Instant?
+        if case .dialogueClock = input, state?.first == true, state?.dialogueFastForwardActive == true {
+            nextSkipTick = .now + .milliseconds(16)
+        } else { nextSkipTick = nil }
         let id = UUID()
         workID = id
         work = Task {
-            defer { finishWork(id) }
+            defer { finishWork(id, nextSkipTick: nextSkipTick) }
             do {
                 try await driveWithSaveRecovery(session, input: input)
                 if traceDisplayConfiguration, case .canvasClick(let x, let y, let titleButton) = input {
@@ -7996,6 +8189,7 @@ struct PlayerWindow: View {
     }
 
     private func driveWithSaveRecovery(_ session: PlayerSession, input: PlayerSession.Input) async throws {
+        let deletingSlot = state?.isWaitingForSaveDeletionConfirmation == true
         do {
             try await drive(session, input: input)
         } catch {
@@ -8026,6 +8220,8 @@ struct PlayerWindow: View {
                     message = "退出失败，已返回标题。"
                 } else if dialogueLog {
                     message = "回跳失败，已返回游戏。"
+                } else if deletingSlot {
+                    message = "删除存档时发生错误，已返回游戏。"
                 } else {
                     message = "读取存档失败，已返回游戏。"
                 }
@@ -8169,7 +8365,7 @@ struct PlayerWindow: View {
     }
     #endif
 
-    private func finishWork(_ id: UUID) {
+    private func finishWork(_ id: UUID, nextSkipTick: ContinuousClock.Instant? = nil) {
         guard workID == id else { return }
         work = nil
         workID = nil
@@ -8224,6 +8420,7 @@ struct PlayerWindow: View {
             send(.choice(queuedChoice.index))
             return
         }
+        if dispatchFirstDialogueInput() { return }
         if let drag, state?.isDialogueLogFrame == true {
             send(.dragDialogueLogScrollbar(drag))
             return
@@ -8262,13 +8459,19 @@ struct PlayerWindow: View {
             idleVisuals = Task {
                 let clock = ContinuousClock()
                 var lastTick = clock.now
+                var skipDeadline = nextSkipTick
                 var loggedFrames = 0
                 var loggedSceneFrames = 0
                 var loggedMotionFrames = 0
                 var dialogueTicks: Int32 = 0
                 while !Task.isCancelled {
                     do {
-                        if state?.canStartFromTitle == true {
+                        if let deadline = skipDeadline, state?.dialogueFastForwardActive == true {
+                            // Charge decoding/render time to the current frame. Always
+                            // yield for input, without chasing missed frames in a burst.
+                            skipDeadline = nil
+                            try await clock.sleep(until: max(deadline, lastTick + .milliseconds(1)))
+                        } else if state?.canStartFromTitle == true {
                             try await clock.sleep(until: lastTick.advanced(by: .milliseconds(16)))
                         } else {
                             try await Task.sleep(for: .milliseconds(16))
@@ -8420,7 +8623,8 @@ struct PlayerWindow: View {
                     }
                     if values.automaticDialogue, !showingHistory {
                         dialogueTicks += min(ticks, 250)
-                        if dialogueTicks >= 50 {
+                        // One skip callback per displayed tick. Keep the regular auto cadence.
+                        if (next.first && next.dialogueFastForwardActive) || dialogueTicks >= 50 {
                             send(.dialogueClock(dialogueTicks))
                             return
                         }
@@ -8851,6 +9055,7 @@ struct PlayerWindow: View {
         pendingWindowControlDuringTimedWait = nil
         pendingLogWheel = 0
         pendingLogDrag = nil
+        firstDialogueInput = FirstDialogueInput()
         timedWaitSaveProbeTriggered = false
         dialogueSaveProbeCompleted = false
         pendingSecondLanguage = nil
@@ -11203,6 +11408,10 @@ struct PlayerWindow: View {
             context.clip(to: Path(viewport.canvasBounds))
             let descendingAlbumViewerOrder =
                 state.status.currentLocation?.sourceFile.lowercased().hasSuffix("/script/albummode/viewfunction.s") == true
+            // The dialog takes the page buttons out of the input map while
+            // the slot frames and their text remain part of the backdrop.
+            let firstSlotPage = state.first && state.isSystemLoadFrame &&
+                state.layers.contains { $0.firstSlotLocked != nil }
             let dialogueLayers = state.dialogueWindowHidden ? [] : state.messageLayers
             let messages = dialogueLayers.compactMap { layer
                 -> (priority: Int32, layer: ScriptMachine.MessageTextLayer)? in
@@ -11257,8 +11466,7 @@ struct PlayerWindow: View {
                 let firstClock = state.first && state.musicRoom && layer.x == 300 && layer.y == 78 &&
                     layer.backgroundResource == nil
                 let firstPrompt = state.first && layer.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface
-                let slotText = state.first && state.isSystemLoadFrame && !state.loadPageIndices.isEmpty
-                    ? FirstTitleSurface.slotTextStyle(layer) : nil
+                let slotText = firstSlotPage ? FirstTitleSurface.slotTextStyle(layer) : nil
                 let centered = firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
                     layer.backgroundResource?.sourceSHA256 == SecondTitleProfile.dialogSurfaceSHA
                 for run in layer.runs {
@@ -11903,6 +12111,7 @@ struct PlayerWindow: View {
         if displayedPlaybackIdentity != nil {
             titleMenuVisible = nil
             hoveredButton = nil
+            firstDialogueInput = FirstDialogueInput()
             let stoppedChannels = audio.count
             stopAudio()
             clearCutin()
@@ -11978,6 +12187,14 @@ struct PlayerWindow: View {
     }
 
     private func show(_ next: PlayerState) {
+        if FirstLocalLaunch.isChecking, next.first, next.status.phase == .waitingForEvent || next.waitingForClick,
+           next.dialogueFastForwardActive || state?.dialogueFastForwardActive == true ||
+           next.isDialogueLogFrame || state?.isDialogueLogFrame == true || next.waitingForChoice {
+            let ms = Int(ProcessInfo.processInfo.systemUptime * 1_000)
+            let row = next.dialogueLogScrollbar?.value ?? -1
+            writeDisplayConfigurationTrace("player_first_dialogue ms=\(ms) steps=\(next.status.steps) skip=\(next.dialogueFastForwardActive) log=\(row) choice=\(next.waitingForChoice)")
+        }
+        if let notice = next.firstSlotDeletionNotice { slotDeletionNotice = notice }
         if let mix = next.suspendedChannelMix {
             // The task's active channels are previews. Applying their lifecycle
             // to the suspended game would stop the music underneath the menu.

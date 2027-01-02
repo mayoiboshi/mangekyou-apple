@@ -24,6 +24,49 @@ extension ScriptMachine {
             FirstTitleProfile.startup
     }
 
+    private func firstSlotSites(_ location: ScriptLocation) -> (delete: Int, notice: Int)? {
+        guard usesFirstTitleWindow, systemLoadTaskID != nil else { return nil }
+        switch location.sourceSHA256 {
+        case "b6c3fee4ccb95c2143dc1c67646f8b03f975bebe78fd69f78aacc2201444b6eb": return (95, 113)
+        case "b89c8b2b642e4ebb74be5a0c60365b80a0c93373621bd8f0d7bfd5477ad27dcb": return (92, 110)
+        default: return nil
+        }
+    }
+
+    // Both file menus switch to the primary dat table for the confirmed delete.
+    // Slot publication still checks the selected name, digest and on-disk file.
+    func permitsFirstSlotDeletion(at location: ScriptLocation) -> Bool {
+        pendingSlotDeletion?.confirmed == true && firstSlotSites(location)?.delete == location.lineNumber
+    }
+
+    package struct FirstSlotDeletionNotice: Sendable {
+        package let title, message, dismissal: String
+        package let fileChanged: Bool
+    }
+
+    // These two failure branches display a single close button, then refresh
+    // the same page. No dialog result is read by the script.
+    mutating func presentFirstSlotDeletionError(_ step: inout ScriptStep) throws {
+        let location = step.record.location
+        guard firstSlotSites(location)?.notice == location.lineNumber, let issue = lastSaveWriteIssue,
+              step.record.fields.count == 9,
+              case .object(let handle) = try step.record.readOperand(0, in: step.storage,
+                  rejectingMutation: "mutating_slot_error_list"),
+              let list = step.storage.lists[handle], list.lineCount == 5 else {
+            throw ResourceError.rejected("first_slot_error_dialog_outside_profile")
+        }
+        firstSlotDeletionNotice = try FirstSlotDeletionNotice(
+            title: step.callLabel(2), message: list.rawLines.joined(separator: "\n"),
+            dismissal: step.callLabel(5), fileChanged: issue == "atomic_replace_destination_changed" ||
+                issue == "save_delete_destination_changed")
+        step.action = "first_slot_deletion_notice"
+    }
+
+    package mutating func takeFirstSlotDeletionNotice() -> FirstSlotDeletionNotice? {
+        defer { firstSlotDeletionNotice = nil }
+        return firstSlotDeletionNotice
+    }
+
     /// The original AVG callback reads sys ?ap on every tick and resumes
     /// only at zero. The speaker's own channel can still defer the play.
     mutating func advanceFirstDialogueWait(elapsed: Int32, clicked: Bool) {
@@ -39,6 +82,50 @@ extension ScriptMachine {
         usesFirstTitleWindow && phase == .waitingForEvent && stopCallbackFrameDepth == nil &&
             !isWaitingForStoryChoice && (isResearchMessageTextWait || isResearchMessageAutoWait) &&
             storage.systemKeyEnabled != false
+    }
+
+    /// The story alternates between AVG callbacks and explicit \clk
+    /// instructions (in particular while the kaleidoscope is playing).
+    /// The saved program counter already points past the active wait.
+    package var firstStoryClickWait: Bool {
+        guard phase == .waiting, clickWaitRemaining != nil, systemLoadTaskID == nil,
+              usesFirstTitleWindow, pc > 0, program.document.records.indices.contains(pc - 1)
+        else { return false }
+        let record = program.document.records[pc - 1]
+        return record.kind == .command && record.command == "clk" &&
+            record.location.sourceFile.hasPrefix("data0.pack/scenario/ks_01/kk_")
+    }
+
+    /// Hints for the host's decoder only. Never load a new script, execute
+    /// ahead or decide a branch. Only the actual sound request starts a track.
+    package var firstSkipAudioCandidates: [ScriptModuleReference] {
+        guard liveDialogueSkipIsActive, acceptsFirstDialogueInput,
+              let catalog = repository?.catalog, let story = researchCurrentStoryDialoguePosition else { return [] }
+        for frame in storage.frames.reversed() {
+            guard let records = frame.returnProgram?.document.records, let index = frame.returnIndex,
+                  index > 0, records.indices.contains(index - 1), records[index - 1].location == story
+            else { continue }
+            var voices = [ScriptModuleReference]()
+            var music: ScriptModuleReference?
+            for record in records[index...].prefix(192) {
+                guard record.location.sourceFile == story.sourceFile else { break }
+                if voices.count < 2, record.kind == .sound, let id = record.identifier,
+                   id.hasSuffix("％"), let ref = catalog.reference(forPhysical:
+                    "data1.pack/voice/\(asciiLower(String(id.dropLast()))).ogg"), !voices.contains(ref) {
+                    voices.append(ref)
+                } else if music == nil, record.kind == .lineTag, record.command == "mload",
+                          record.fields.count >= 2, record.fields[0].value == "BGM1" {
+                    let name = asciiLower(record.fields[1].value)
+                    if name.hasPrefix("nbgm") {
+                        music = catalog.reference(forPhysical: "data1.pack/music/\(name).ogg")
+                    }
+                }
+                if voices.count == 2 && music != nil { break }
+            }
+            if let music { voices.append(music) }
+            return voices
+        }
+        return []
     }
 
     package var firstCanHideWindow: Bool {
