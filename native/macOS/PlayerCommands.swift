@@ -2,11 +2,13 @@ import SwiftUI
 
 #if !TITLE03_DESKTOP
 extension View {
-    @ViewBuilder func playerTitle(chinese: Bool) -> some View {
-        if FirstLocalLaunch.isBundled {
+    @ViewBuilder func playerTitle(chinese: Bool, first: Bool = false, libraryTitle: String? = nil) -> some View {
+        if first || FirstLocalLaunch.isBundled {
             navigationTitle(chinese ? FirstLocalLaunch.chineseDisplayName : FirstLocalLaunch.displayName)
         } else if SecondLocalLaunch.isBundled {
             navigationTitle(SecondLocalLaunch.name(chinese: chinese))
+        } else if let libraryTitle {
+            navigationTitle(libraryTitle)
         } else {
             self
         }
@@ -27,6 +29,7 @@ struct PlayerMenuContext {
     let playbackItems: [PlayerMenuItem]
     let loadPages: [PlayerMenuItem]
     var languages: [PlayerMenuItem] = []
+    var firstTitle = false
 }
 
 private struct PlayerMenuContextKey: FocusedValueKey {
@@ -62,7 +65,7 @@ struct PlayerCommands: Commands {
                     menuButton(item)
                 }
                 if !menu.loadPages.isEmpty {
-                    Menu(BundledPlayer.saveMenuTitle) {
+                    Menu(menu.firstTitle ? "存读档页码" : BundledPlayer.saveMenuTitle) {
                         ForEach(menu.loadPages) { item in menuButton(item) }
                     }
                 }
@@ -96,7 +99,7 @@ struct PlayerCommands: Commands {
 
     @ViewBuilder
     private func menuButton(_ item: PlayerMenuItem) -> some View {
-        switch BundledPlayer.active ? item.id : "" {
+        switch (BundledPlayer.active || menu?.firstTitle == true) ? item.id : "" {
         case "player.second.auto":
             menuAction(item).keyboardShortcut("a",modifiers:[.command,.shift])
         case "player.forward.all","player.forward.stop":

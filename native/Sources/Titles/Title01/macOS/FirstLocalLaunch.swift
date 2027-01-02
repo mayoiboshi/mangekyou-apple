@@ -9,7 +9,8 @@ private extension PlayerLanguage {
 /// application alone never transfers game files, tools or player progress.
 struct FirstLocalLaunch: Decodable {
     static let isBundled = Bundle.main.object(forInfoDictionaryKey: "MangekyouFirstPlayer") as? Bool == true
-    static let isChecking = isBundled && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
+    static let isChecking = (isBundled || ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_DIRECT_CHECK"] == "1") &&
+        ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_CHECK"] == "1"
     static let startupCheck = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_STARTUP"] == "1"
     static let checkSettings = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_SETTINGS"] == "1"
     static let fastPreview = isChecking && ProcessInfo.processInfo.environment["MANGEKYOU_FIRST_PREVIEW"] == "1"

@@ -1038,6 +1038,7 @@ enum AbmpRecipeBuilder {
         var directNestedMotionSlots: [Int: ImageMemberRecipe.DirectNestedMotion]?
         var extendedScalarValues: [Int: Int32]?
         var memoLines: [String]?
+        var secondTitleScene: SecondTitleScene?
 
         func freeze() -> ImageMemberRecipe {
             ImageMemberRecipe(
@@ -1064,7 +1065,8 @@ enum AbmpRecipeBuilder {
                 partialMotionTimelines: partialMotionTimelines,
                 directNestedMotionSlots: directNestedMotionSlots,
                 extendedScalarValues: extendedScalarValues,
-                memoLines: memoLines
+                memoLines: memoLines,
+                secondTitleScene: secondTitleScene
             )
         }
     }
@@ -1233,6 +1235,9 @@ enum AbmpRecipeBuilder {
         }
 
         try collect(audit, base: 0, span: content.count, depth: 0, directScope: false)
+        if !recipes.isEmpty && (rootSHA == SecondTitleScene.curved || rootSHA == SecondTitleScene.flat) {
+            recipes[0].secondTitleScene = try SecondTitleScene.direct(audit)
+        }
 
         let dataMembers = audit.members.filter { $0.name == "data_000.bin" }
         if dataMembers.count == 1, let dataMember = dataMembers.first, let meta = dataMember.metadata {

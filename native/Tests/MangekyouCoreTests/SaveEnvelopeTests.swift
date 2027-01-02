@@ -345,6 +345,26 @@ final class SaveEnvelopeTests: XCTestCase {
         }
     }
 
+    func testFirstDialogueScopeRequiresUniqueTitle01V10Message() throws {
+        var storage = ScriptStorage()
+        try storage.declare("MessageText", category: "gvar", type: "msg")
+        try storage.declare("NameText", category: "gvar", type: "msg")
+        let key = Data("messagetext".utf8)
+        guard case .object(let handle) = storage.global[key]?.first else { return XCTFail("missing message") }
+        let frame = storage.frames[0]
+        XCTAssertEqual(try ScriptMachine.restoredScope("MessageText", storage: storage, frame: frame, firstTitle: true),
+                       [handle])
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("MessageText", storage: storage, frame: frame))
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("MessageText", storage: storage, frame: frame,
+                                                             slotHeaderVersion: 11, firstTitle: true))
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("NameText", storage: storage, frame: frame, firstTitle: true))
+        var shadow = frame
+        shadow.locals[key] = storage.global[key]
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("MessageText", storage: storage, frame: shadow, firstTitle: true))
+        storage.global[Data("also".utf8)] = storage.global[key]
+        XCTAssertThrowsError(try ScriptMachine.restoredScope("MessageText", storage: storage, frame: frame, firstTitle: true))
+    }
+
     func testTimedWaitSaveEncodesUniqueGlobalListScope() throws {
         let source = Data("@@Root\n\\sub,@@Caller\n\\ret\n@@Caller\n\\gvar,list,SelectButtonList\n\\scp,SelectButtonList\n\\sub,@@Child\n\\ret\n@@Child\n\\clk,100\n\\cal,1\n".utf8)
         let program = try ScriptProgram(ScriptDocument(data: source, relativePath: "list-scope-wait.s"))

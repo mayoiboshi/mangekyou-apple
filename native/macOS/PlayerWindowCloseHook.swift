@@ -54,6 +54,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
     }
 
     let applicationExit: PlayerApplicationExit
+    var didClose: (@MainActor () -> Void)?
     let managedSaveRoot: String?
     let probeClose: Bool
     let probeApplicationQuit: Bool
@@ -67,6 +68,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
 
     func updateNSView(_ view: WindowView, context: Context) {
         view.applicationExit = applicationExit
+        view.didClose = didClose
         view.managedSaveRoot = managedSaveRoot
         view.prepareClose = prepareClose
         view.probeClose = probeClose
@@ -78,6 +80,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
 
     static func dismantleNSView(_ view: WindowView, coordinator: ()) {
         view.prepareClose = nil
+        view.didClose = nil
         view.detach()
     }
 
@@ -88,6 +91,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
         }
 
         weak var applicationExit: PlayerApplicationExit?
+        var didClose: (@MainActor () -> Void)?
         var managedSaveRoot: String?
         var prepareClose: ((Origin) -> Task<Void, Never>?)?
         var probeClose = false
@@ -112,6 +116,7 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
             guard let window else { return }
             applicationExit?.register(self)
             if window.delegate !== self {
+                if didClose != nil { window.isRestorable = false }
                 previousDelegate = window.delegate
                 attachedWindow = window
                 window.delegate = self
@@ -240,10 +245,12 @@ struct PlayerWindowCloseHook: NSViewRepresentable {
         }
 
         func windowWillClose(_ notification: Notification) {
+            let closed = didClose
             if didProbe {
                 FileHandle.standardError.write(Data("player_window_close_observed=1\n".utf8))
             }
             previousDelegate?.windowWillClose?(notification)
+            closed?()
         }
 
         func windowDidEnterFullScreen(_ notification: Notification) {

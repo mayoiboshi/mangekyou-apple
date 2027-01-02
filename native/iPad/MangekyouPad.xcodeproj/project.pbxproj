@@ -7,6 +7,26 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		94D6125AEEAC488D316B1D4F /* PlayerTextPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE63443448B45E4C81A52C4 /* PlayerTextPresentation.swift */; };
+		B196B01B0902EE167FDBECC6 /* FirstSceneTransition.swift in Sources */ = {isa = PBXBuildFile; fileRef = 211D1210643EBF0C3291FB50 /* FirstSceneTransition.swift */; };
+		2CBAE8C807B4F45CBBEF92C8 /* FirstTitleHighlight.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AF32B4EA2D12841068C8720 /* FirstTitleHighlight.swift */; };
+		91629AA39091A3466A191073 /* FirstPadChecks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A155C8DC59F0594DA356A402 /* FirstPadChecks.swift */; };
+		89E920769E1E4946B8AB12DB /* FirstPadTouch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A68629D38669B671EA5F6DB /* FirstPadTouch.swift */; };
+		B8CAB9EA41652F850A786F58 /* FirstPadArtwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B2950FC2C075961AE2210B0 /* FirstPadArtwork.swift */; };
+		EA8D4B61692E246517695E58 /* FirstPadPages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FB04C92BCDA2C954A7804FB /* FirstPadPages.swift */; };
+		891E2E64DE289010DDE0DFF3 /* FirstPadMenus.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCF7DD5024CAC92D6D30D1C0 /* FirstPadMenus.swift */; };
+		351024CB00A54750BA2EE0E3 /* PadArtwork.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = C97EDDB8F2734AA39B3699EE /* PadArtwork.xcassets */; };
+		E6331FD1CE77FE001A359CE4 /* PlayerExecutor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2C04509CCAB91DD6BD45F0B /* PlayerExecutor.swift */; };
+		A198D758574463176FB18303 /* FirstPadPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DD629F5A495D8DB9D6B2231 /* FirstPadPlayer.swift */; };
+		DB6F01C4B890B508FB589224 /* PadLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7CE541DB06DF433DC6D2FD41 /* PadLibrary.swift */; };
+		D6C24317219FAAA6B1A36556 /* FirstPadRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76C3E06EA5571CBE0C8F9B5D /* FirstPadRuntime.swift */; };
+		64CFD8EC77F3FE4578DAE281 /* PadMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8CFAAFCCCCDE20BB8B8DA2F /* PadMedia.swift */; };
+		95C44367C717200DDC4A9D54 /* FirstPadFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C5E1CC97EB4661CC47830FC /* FirstPadFrame.swift */; };
+		D6FB23C369883B352BE1CFF4 /* FirstDialogueEffects.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA9827C3BCF7808FAD827081 /* FirstDialogueEffects.swift */; };
+		F96A6B15470C96D010FA7786 /* FirstTitleSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BC5B8AFF52A86500A94A6E4 /* FirstTitleSurface.swift */; };
+		49B9226E9A71A317EDCF3332 /* FirstControlInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7791AF5509138FC3C175071D /* FirstControlInput.swift */; };
+		7BE2B37F4E9094256A8F829C /* FirstLayerRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 545E421959B58C468643B1BB /* FirstLayerRenderer.swift */; };
+		905CB45DF2FB4C399330A81A /* Xiph-Licenses.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0777430BEAC2471BAB801F2E /* Xiph-Licenses.txt */; };
 		16B6CF9E6A831532058C3CBA /* MangekyouPad.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA4AE8509F056E527A4B0DFD /* MangekyouPad.swift */; };
 		30AE70FCB1FB4ADBF81E64FA /* MangekyouMedia in Frameworks */ = {isa = PBXBuildFile; productRef = F984E70BD0699E1E4C1D5C52 /* MangekyouMedia */; };
 		83415E1D59B9F16E4D3DAAD9 /* MangekyouCore in Frameworks */ = {isa = PBXBuildFile; productRef = E366708D8CDD4F49B5D3388B /* MangekyouCore */; };
@@ -15,6 +35,27 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		ADE63443448B45E4C81A52C4 /* PlayerTextPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macOS/PlayerTextPresentation.swift"; sourceTree = "<group>"; };
+		211D1210643EBF0C3291FB50 /* FirstSceneTransition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Sources/Titles/Title01/macOS/FirstSceneTransition.swift"; sourceTree = "<group>"; };
+		8AF32B4EA2D12841068C8720 /* FirstTitleHighlight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Sources/Titles/Title01/macOS/FirstTitleHighlight.swift"; sourceTree = "<group>"; };
+		A155C8DC59F0594DA356A402 /* FirstPadChecks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadChecks.swift"; sourceTree = "<group>"; };
+		2A68629D38669B671EA5F6DB /* FirstPadTouch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadTouch.swift"; sourceTree = "<group>"; };
+		1B2950FC2C075961AE2210B0 /* FirstPadArtwork.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadArtwork.swift"; sourceTree = "<group>"; };
+		7FB04C92BCDA2C954A7804FB /* FirstPadPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadPages.swift"; sourceTree = "<group>"; };
+		BCF7DD5024CAC92D6D30D1C0 /* FirstPadMenus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadMenus.swift"; sourceTree = "<group>"; };
+		C97EDDB8F2734AA39B3699EE /* PadArtwork.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = PadArtwork.xcassets; sourceTree = DERIVED_FILE_DIR; };
+		A2C04509CCAB91DD6BD45F0B /* PlayerExecutor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../macOS/PlayerExecutor.swift"; sourceTree = "<group>"; };
+		4DD629F5A495D8DB9D6B2231 /* FirstPadPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadPlayer.swift"; sourceTree = "<group>"; };
+		7CE541DB06DF433DC6D2FD41 /* PadLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PadLibrary.swift"; sourceTree = "<group>"; };
+		76C3E06EA5571CBE0C8F9B5D /* FirstPadRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadRuntime.swift"; sourceTree = "<group>"; };
+		E8CFAAFCCCCDE20BB8B8DA2F /* PadMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PadMedia.swift"; sourceTree = "<group>"; };
+		7C5E1CC97EB4661CC47830FC /* FirstPadFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "FirstPadFrame.swift"; sourceTree = "<group>"; };
+		BA9827C3BCF7808FAD827081 /* FirstDialogueEffects.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Sources/Titles/Title01/macOS/FirstDialogueEffects.swift"; sourceTree = "<group>"; };
+		6BC5B8AFF52A86500A94A6E4 /* FirstTitleSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Sources/Titles/Title01/macOS/FirstTitleSurface.swift"; sourceTree = "<group>"; };
+		7791AF5509138FC3C175071D /* FirstControlInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Sources/Titles/Title01/macOS/FirstControlInput.swift"; sourceTree = "<group>"; };
+		545E421959B58C468643B1BB /* FirstLayerRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Sources/Titles/Title01/macOS/FirstLayerRenderer.swift"; sourceTree = "<group>"; };
+		0777430BEAC2471BAB801F2E /* Xiph-Licenses.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "Xiph-Licenses.txt"; sourceTree = DERIVED_FILE_DIR; };
+		C59A4FD990D44E309B94CC1D /* Codecs */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Codecs; sourceTree = "<group>"; };
 		6F8C0CA8FF2680CD5579565F /* FourthTitle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = FourthTitle.swift; sourceTree = "<group>"; };
 		A4E13BC9E2F3B8F2969FE4F2 /* MangekyouPad.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MangekyouPad.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C89A586385D77869E5AF53CE /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
@@ -57,7 +98,28 @@
 				5B257FDE4ACA02D78D6A520E /* Products */,
 				E44C23AC8B90D9281ECE9B43 /* Frameworks */,
 				CA4AE8509F056E527A4B0DFD /* MangekyouPad.swift */,
+				C59A4FD990D44E309B94CC1D /* Codecs */,
+				0777430BEAC2471BAB801F2E /* Xiph-Licenses.txt */,
+				C97EDDB8F2734AA39B3699EE /* PadArtwork.xcassets */,
 				6F8C0CA8FF2680CD5579565F /* FourthTitle.swift */,
+				ADE63443448B45E4C81A52C4 /* PlayerTextPresentation.swift */,
+				211D1210643EBF0C3291FB50 /* FirstSceneTransition.swift */,
+				8AF32B4EA2D12841068C8720 /* FirstTitleHighlight.swift */,
+				A155C8DC59F0594DA356A402 /* FirstPadChecks.swift */,
+				2A68629D38669B671EA5F6DB /* FirstPadTouch.swift */,
+				1B2950FC2C075961AE2210B0 /* FirstPadArtwork.swift */,
+				7FB04C92BCDA2C954A7804FB /* FirstPadPages.swift */,
+				BCF7DD5024CAC92D6D30D1C0 /* FirstPadMenus.swift */,
+				A2C04509CCAB91DD6BD45F0B /* PlayerExecutor.swift */,
+				4DD629F5A495D8DB9D6B2231 /* FirstPadPlayer.swift */,
+				7CE541DB06DF433DC6D2FD41 /* PadLibrary.swift */,
+				76C3E06EA5571CBE0C8F9B5D /* FirstPadRuntime.swift */,
+				E8CFAAFCCCCDE20BB8B8DA2F /* PadMedia.swift */,
+				7C5E1CC97EB4661CC47830FC /* FirstPadFrame.swift */,
+				BA9827C3BCF7808FAD827081 /* FirstDialogueEffects.swift */,
+				6BC5B8AFF52A86500A94A6E4 /* FirstTitleSurface.swift */,
+				7791AF5509138FC3C175071D /* FirstControlInput.swift */,
+				545E421959B58C468643B1BB /* FirstLayerRenderer.swift */,
 			);
 			sourceTree = "<group>";
 		};
@@ -76,6 +138,8 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 49401D21526B9B2BDC83929C /* Build configuration list for PBXNativeTarget "MangekyouPad" */;
 			buildPhases = (
+				1A8B93289B174FB48B9F991C /* Build Xiph decoders */,
+				86E18B42DE084F9DA074839F /* Draw series icon */,
 				AD802E1F89C3BDE13F30FDDF /* Sources */,
 				CF308CA8310F9E434039C208 /* Frameworks */,
 				2F02FCBCE519E3B291299D3E /* Resources */,
@@ -130,10 +194,44 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				905CB45DF2FB4C399330A81A /* Xiph-Licenses.txt in Resources */,
+				351024CB00A54750BA2EE0E3 /* PadArtwork.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		86E18B42DE084F9DA074839F /* Draw series icon */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/../Sources/Titles/Title05/Tools/PlayerIcon.swift");
+			name = "Draw series icon";
+			outputPaths = ("$(DERIVED_FILE_DIR)/PadArtwork.xcassets");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -eu\nunset SDKROOT IPHONEOS_DEPLOYMENT_TARGET\nxcrun --sdk macosx swift -swift-version 6 -module-cache-path \"$DERIVED_FILE_DIR/IconCache\" \"$SCRIPT_INPUT_FILE_0\" \"$SCRIPT_OUTPUT_FILE_0\" --ipad-assets\n";
+		};
+		1A8B93289B174FB48B9F991C /* Build Xiph decoders */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = (
+				"$(SRCROOT)/Codecs/build-xiph.sh",
+				"$(SRCROOT)/Codecs/MGOgg.h",
+				"$(SRCROOT)/Codecs/MGOgg.c",
+			);
+			name = "Build Xiph decoders";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/libMGOgg.a",
+				"$(DERIVED_FILE_DIR)/Xiph-Licenses.txt",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "exec /bin/bash \"$SRCROOT/Codecs/build-xiph.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		AD802E1F89C3BDE13F30FDDF /* Sources */ = {
@@ -142,6 +240,24 @@
 			files = (
 				16B6CF9E6A831532058C3CBA /* MangekyouPad.swift in Sources */,
 				C6B5C1C6625A03258249177D /* FourthTitle.swift in Sources */,
+				94D6125AEEAC488D316B1D4F /* PlayerTextPresentation.swift in Sources */,
+				B196B01B0902EE167FDBECC6 /* FirstSceneTransition.swift in Sources */,
+				2CBAE8C807B4F45CBBEF92C8 /* FirstTitleHighlight.swift in Sources */,
+				91629AA39091A3466A191073 /* FirstPadChecks.swift in Sources */,
+				89E920769E1E4946B8AB12DB /* FirstPadTouch.swift in Sources */,
+				B8CAB9EA41652F850A786F58 /* FirstPadArtwork.swift in Sources */,
+				EA8D4B61692E246517695E58 /* FirstPadPages.swift in Sources */,
+				891E2E64DE289010DDE0DFF3 /* FirstPadMenus.swift in Sources */,
+				E6331FD1CE77FE001A359CE4 /* PlayerExecutor.swift in Sources */,
+				A198D758574463176FB18303 /* FirstPadPlayer.swift in Sources */,
+				DB6F01C4B890B508FB589224 /* PadLibrary.swift in Sources */,
+				D6C24317219FAAA6B1A36556 /* FirstPadRuntime.swift in Sources */,
+				64CFD8EC77F3FE4578DAE281 /* PadMedia.swift in Sources */,
+				95C44367C717200DDC4A9D54 /* FirstPadFrame.swift in Sources */,
+				D6FB23C369883B352BE1CFF4 /* FirstDialogueEffects.swift in Sources */,
+				F96A6B15470C96D010FA7786 /* FirstTitleSurface.swift in Sources */,
+				49B9226E9A71A317EDCF3332 /* FirstControlInput.swift in Sources */,
+				7BE2B37F4E9094256A8F829C /* FirstLayerRenderer.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -218,6 +334,12 @@
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Mangekyou;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_UIFileSharingEnabled = YES;
+				"INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad" = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				OTHER_LDFLAGS = ("$(inherited)", "$(DERIVED_FILE_DIR)/libMGOgg.a");
+				OTHER_SWIFT_FLAGS = ("$(inherited)", "-package-name", native);
+				SWIFT_OBJC_BRIDGING_HEADER = Codecs/MGOgg.h;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
@@ -291,6 +413,12 @@
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_CFBundleDisplayName = Mangekyou;
+				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
+				INFOPLIST_KEY_UIFileSharingEnabled = YES;
+				"INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad" = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				OTHER_LDFLAGS = ("$(inherited)", "$(DERIVED_FILE_DIR)/libMGOgg.a");
+				OTHER_SWIFT_FLAGS = ("$(inherited)", "-package-name", native);
+				SWIFT_OBJC_BRIDGING_HEADER = Codecs/MGOgg.h;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";

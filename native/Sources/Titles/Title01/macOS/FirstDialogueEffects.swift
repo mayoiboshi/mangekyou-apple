@@ -2,6 +2,7 @@ import SwiftUI
 import MangekyouCore
 import CoreText
 
+#if os(macOS)
 /// The settings samples are text surfaces within their own preview frames.
 /// Only these two resources use the original preview pen and line offsets.
 enum FirstPreviewText {
@@ -49,6 +50,7 @@ enum FirstPreviewText {
         return center - origin.y - bounds.midY
     }
 }
+#endif
 
 /// The first title has separate motion assets for the dialogue toolbar
 /// and the wait marker. Both continue playing during a script input wait.

@@ -354,6 +354,7 @@ struct PlayerLayer: Sendable, Identifiable {
     var motionOffset: CGPoint = .zero
     var generatorOffset: CGPoint = .zero
     var sampledScale: SIMD2<Float>? = nil
+    var dialogTextOpacity: UInt8?
     var isSampledPortrait = false
     var fifthDraws: [FifthDraw]? = nil
     let alignmentXPercent: Int32
@@ -925,6 +926,7 @@ actor PlayerSession {
     private let firstTitle: Bool
     private var firstStartupMedia: [ScriptLocation: Task<PlayerMovie, Error>] = [:]
     private var firstSkipAudio = FirstSkipAudio()
+    private let firstMediaSupplier: FirstStartupMedia.Supplier?
     private let firstTranslation: FirstChinesePatch?
     private var seenChineseRasters = Set<String>()
     private let fifthTitle: FifthTitle?
@@ -1017,6 +1019,7 @@ actor PlayerSession {
     private var sceneVideoOrder: [ScriptLocation] = []
     private var firstSceneAudio: FirstSceneAudio?
     private let firstLayers = FirstLayerRenderer()
+    private let firstTransition = FirstSceneTransition()
     private var lastCheckedFirstFace: String?
     private let secondLayers = SecondLayerRenderer()
     private var activeSceneVideos: [UInt64: ScriptLocation] = [:]
@@ -1086,7 +1089,8 @@ actor PlayerSession {
 
     init(assets: SafeDirectory, replayDirectory: URL?, gameDirectory: URL, ffmpeg: URL, saveURL: URL?, accelerated: Bool,
          skipAudioForChoiceProbe: Bool, allowSaveAdoption: Bool, allowLabelHistoryCandidate: Bool = false,
-         recoverAutosaveSlot: String? = nil, resourceProvider: URL? = nil, simplifiedChinese: Bool = false) throws {
+         recoverAutosaveSlot: String? = nil, resourceProvider: URL? = nil, simplifiedChinese: Bool = false,
+         firstDirectLanguage: PlayerLanguage? = nil) throws {
         saveDirectory = try saveURL.map { try SafeDirectory($0) }
         self.ffmpeg = ffmpeg
         self.accelerated = accelerated
@@ -1113,6 +1117,8 @@ actor PlayerSession {
         let provider: LocalResourceProvider?
         let effectiveAssets: SafeDirectory
         if let replay = replayDir, hasFullReplay {
+            guard firstDirectLanguage == nil else { throw ResourceError.rejected("first_direct_profile_conflict") }
+            firstMediaSupplier = nil
             effectiveAssets = assets
             self.assets = assets
             func readReplay(_ name: String, limit: Int) throws -> Data {
@@ -1351,16 +1357,29 @@ actor PlayerSession {
                 assets: packedAssets,
                 simplifiedChinese: simplifiedChinese
             )
+            guard runtime.title != .title03 else {
+                throw ResourceError.rejected("third_title_requires_v5_player")
+            }
             configurationData = runtime.configurationData
-            catalog = runtime.catalog
             replayChoices = []
             firstTitle = runtime.title == .title01
             self.firstTitle = firstTitle
-            if firstTitle {
-                try FirstTitleProfile.validate(configuration: configurationData, modules: catalog.entries,
-                                               externalProvider: nil)
+            guard firstDirectLanguage == nil || firstTitle else {
+                throw ResourceError.rejected("first_direct_wrong_title")
             }
-            firstTranslation = nil
+            var builtCatalog = runtime.catalog
+            if firstTitle {
+                try FirstTitleProfile.validate(configuration: configurationData, modules: builtCatalog.entries,
+                                               externalProvider: nil)
+                if firstDirectLanguage == .chinese {
+                    builtCatalog.firstChinese = try FirstChinesePatch(game: game, assets: packedAssets, runtime: runtime)
+                }
+            }
+            firstTranslation = builtCatalog.firstChinese
+            catalog = builtCatalog
+            if firstTitle && FirstLocalLaunch.isChecking {
+                writeDisplayConfigurationTrace("player_first_language=\(firstTranslation == nil ? "jp" : "zh") bank=\(saveURL?.lastPathComponent ?? "-")")
+            }
             second = runtime.title == .title02
             secondTitle = second
             self.chinese = nil
@@ -1410,10 +1429,12 @@ actor PlayerSession {
                 return (channelCount, lockMilliseconds)
             }()
             provider = nil
+            let supplier = runtime.makeResourceSupplier(assets: packedAssets)
+            firstMediaSupplier = firstTitle ? FirstStartupMedia.directSupplier(runtime, assets: packedAssets) : nil
             repository = try ScriptRepository(
                 directory: packedAssets,
                 catalog: catalog,
-                supplyResource: runtime.makeResourceSupplier(assets: packedAssets)
+                supplyResource: supplier
             )
         }
         let configuration = try ScriptTable(data: configurationData, relativePath: "GameData/System/config.txt")
@@ -2094,7 +2115,11 @@ actor PlayerSession {
                 tracedWait = nil
                 let before = traceStartup ? machine.playbackStatus : nil
                 let started = traceStartup ? ProcessInfo.processInfo.systemUptime : 0
-                try machine.run(stepQuota: 10_000)
+                if firstTitle {
+                    try firstTransition.run(&machine, presenting: !accelerated)
+                } else {
+                    try machine.run(stepQuota: 10_000)
+                }
                 if let before {
                     let after = machine.playbackStatus
                     let milliseconds = (ProcessInfo.processInfo.systemUptime - started) * 1000
@@ -2127,7 +2152,7 @@ actor PlayerSession {
                 if firstTitle, !accelerated, firstStartupMedia.isEmpty, remaining == FirstTitleProfile.logoTicks,
                    FirstTitleProfile.startupWait(at: status.currentLocation) == .notice,
                    let catalog = machine.repositoryForPreparation?.catalog {
-                    firstStartupMedia = FirstStartupMedia.prepare(catalog: catalog, assets: assets, ffmpeg: ffmpeg)
+                    firstStartupMedia = FirstStartupMedia.prepare(catalog: catalog, supplier: firstMediaSupplier, assets: assets, ffmpeg: ffmpeg)
                 }
                 if startupSkipSteps == status.steps, Self.startupWaitCanBeSkipped(status.currentLocation) {
                     let elapsed = fifthTitle != nil ? try machine.fifthWaitTicks(remaining) : remaining
@@ -2323,7 +2348,8 @@ actor PlayerSession {
                 throw CancellationError()
             }
             if firstTitle, !accelerated, machine.phase == .waitingForEvent {
-                firstSkipAudio.update(machine.firstSkipAudioCandidates, assets: assets, ffmpeg: ffmpeg) {
+                firstSkipAudio.update(machine.firstSkipAudioPaths, catalog: machine.repositoryForPreparation?.catalog,
+                                      supplier: firstMediaSupplier, assets: assets, ffmpeg: ffmpeg) {
                     audioCache.value(for: $0) != nil
                 }
             }
@@ -2416,6 +2442,7 @@ actor PlayerSession {
         }
         preparedSaveAudio = prepared
         firstSkipAudio.cancel()
+        firstTransition.reset()
         machine = committed
         hostedAudioIDs.removeAll()
         restoredDisplay = display
@@ -2443,10 +2470,13 @@ actor PlayerSession {
     func playbackAudio(_ source: ScriptLocation, filter: FifthAudioFilter) async throws -> Data {
         if firstTitle, !filter.active, let job = firstSkipAudio.take(source) {
             if let result = try? await job.value {
-                if FirstLocalLaunch.isChecking {
-                    writeDisplayConfigurationTrace("player_first_skip_prepared music=\(source.sourceFile.hasPrefix("data1.pack/music/"))")
+                if result.source == source {
+                    if FirstLocalLaunch.isChecking {
+                        writeDisplayConfigurationTrace("player_first_skip_prepared music=\(source.sourceFile.hasPrefix("data1.pack/music/"))")
+                    }
+                    return try readAudio(result.movie, source: source)
                 }
-                return try readAudio(result, source: source)
+                result.movie.remove()
             }
             // A failed hint has no authority over the real playback request.
             try Task.checkCancellation()
@@ -3067,8 +3097,8 @@ actor PlayerSession {
                 // Its embedded editor sample is not an independent game layer.
                 return nil
             }
-            if fifthTitle != nil || secondTitle {
-                // A prepared movie has its own video view. Only exclude the matching
+            if fifthTitle != nil || secondTitle || layer.resource.sourceSHA256 == PlayerMovie.makerLogoDigest {
+                // A playing movie has its own video view. Only exclude the matching
                 // movie object from raster decoding, never other Theora image layers.
                 if movie != nil, layer.isTheoraResource,
                    let request = machine.moviePlaybackRequest, layer.resource == request.resource {
@@ -3076,6 +3106,19 @@ actor PlayerSession {
                         $0.enabled && $0.sourceFile == request.resource.sourceFile && $0.placement == request.placement
                     }
                     if owners.count == 1, owners[0].id == layer.id { return nil }
+                }
+            }
+            if fifthTitle == nil {
+                // The two V11 editions use the same warning and dialog assets.
+                // Restrict reuse to the exact containers, including in direct mode.
+                if layer.resource.sourceSHA256 == FifthTitleScene.caution,
+                   let warning = try? fifthInterfaceLayer(layer) {
+                    return warning
+                }
+                if layer.resource.sourceSHA256 == FifthTitleScene.dialog,
+                   messages.contains(where: { $0.id == layer.id && $0.backgroundResource == layer.resource }),
+                   let frame = try? liveDialogFrame(layer) {
+                    return frame
                 }
             }
             if fifthTitle != nil {
@@ -3752,6 +3795,17 @@ actor PlayerSession {
                     resolved.generatorOffset = CGPoint(x:CGFloat(shift.x),y:CGFloat(shift.y))
                 }
                 rendered.append(resolved)
+            }
+        }
+        if firstTitle && !isSystemLoadFrame && movie == nil {
+            do {
+                let overlay = try firstTransition.layers(machine: machine, recipe: recipe, white: Self.whitePixel,
+                    title: titleExitLayers,
+                    raster: { try self.staticRaster($0, selectedMember: nil).image }, resolve: resolveLayer)
+                rendered.append(contentsOf: overlay)
+                if !overlay.isEmpty { titleExitLayers.removeAll() }
+            } catch {
+                unavailableLayers.append("转场 · \(error)")
             }
         }
         let barControls = machine.soundmodeBarControls
@@ -4499,6 +4553,26 @@ actor PlayerSession {
             raster: { try staticRaster($0, selectedMember: nil, imageFilter: $1).image })
     }
 
+    /// 04 and 05 share Layout_YesNo. SceneCanvas replaces the slot-zero
+    /// editor sample with the live centered message. Keep both fade tracks.
+    private func liveDialogFrame(_ layer: ScriptMachine.StaticImageLayer) throws -> PlayerLayer? {
+        guard let action = layer.selectedMember, let clock = layer.motionElapsedTicks,
+              let keys = recipe.samplePartialMotion(layer.resource, selectedMember: action, time: clock),
+              let frame = keys.first(where: { $0.type == 4 && $0.texture_numbers?.first == 1 }),
+              let surface = keys.first(where: { $0.type == 4 && $0.texture_numbers?.first == 0 }),
+              let transform = recipe.axisAlignedState([frame]),
+              let modes = recipe.composedRasterModes(texture: frame, states: []),
+              modes.blend == 1, modes.sampling == 0,
+              let alpha = recipe.composedOpacity(texture: frame, states: []),
+              let textAlpha = recipe.composedOpacity(texture: surface, states: []),
+              var result = try fifthInterfaceLayer(layer) else { return nil }
+        result.opacity = UInt8((Int(layer.opacity) * Int(alpha) + 127) / 255)
+        result.sampledScale = SIMD2(Float(transform.scaleX) * Float(layer.scaleXPercent),
+                                    Float(transform.scaleY) * Float(layer.scaleYPercent))
+        result.dialogTextOpacity = UInt8((Int(layer.opacity) * Int(textAlpha) + 127) / 255)
+        return result
+    }
+
     private func textEffectTime(_ layer: ScriptMachine.StaticImageLayer) -> Int32? {
         guard layer.selectedMember == 0, layer.resource.sourceSHA256 ==
             "cd20f60e0984abd828a5f8c8567335a385339372dd99c2731def35ac4b4e972b" else { return nil }
@@ -4855,7 +4929,7 @@ actor PlayerSession {
         guard !Task.isCancelled, !accelerated, systemLoadTask == nil, machine.moviePlaybackRequest == nil,
               machine.phase == .waitingForEvent || (machine.phase == .waiting && machine.clickWaitRemaining == -1),
               ticks > 0 else { return nil }
-        guard hasActiveBoundMotion || machine.ticksUntilOpacityEndpoint != nil ||
+        guard firstTransition.active || hasActiveBoundMotion || machine.ticksUntilOpacityEndpoint != nil ||
                 machine.ticksUntilPlacementEndpoint != nil || machine.ticksUntilTimer != nil ||
                 machine.savedCaptureFade != nil || isAutomaticDialogueWait ||
                 (fifthTitle != nil && machine.isDialogueAutoActive && machine.dialogueVoiceWaitChannel != nil) ||
@@ -4873,6 +4947,14 @@ actor PlayerSession {
         var sceneIssues: [String] = []
         var timedImageLayers: [PlayerLayer] = []
         if firstTitle {
+            if firstTransition.active {
+                do {
+                    timedImageLayers += try firstTransition.sample(machine: machine, white: Self.whitePixel)
+                } catch {
+                    firstTransition.reset()
+                    sceneIssues.append("转场采样失败 · \(error)")
+                }
+            }
             for layer in layers {
                 do {
                     if FirstTitleSurface.portraits.contains(layer.resource.sourceSHA256) {
@@ -5392,6 +5474,7 @@ actor PlayerSession {
             guard let titleCheckpoint else { throw ResourceError.rejected("title_checkpoint_unavailable") }
             try machine.restartAfterLinkedTitleReset(task, titleCheckpoint: titleCheckpoint, firstStartup: firstStartup)
             if firstTitle {
+                firstTransition.reset()
                 self.titleCheckpoint = nil
                 firstSceneAudio = nil
                 for stream in sceneVideos.values { stream.close() }
@@ -6147,6 +6230,10 @@ actor PlayerSession {
 }
 
 struct PlayerLaunch: Sendable {
+    let sessionID = UUID()
+    var libraryTitle: QlieTitleIdentity?
+    let firstLanguage: PlayerLanguage?
+    let firstDirectory: Bool
     var simplifiedChineseSaves: URL?
     var firstMediaVerification: Task<Void, Error>?
     static let homebrewDecoder = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
@@ -6219,6 +6306,12 @@ struct PlayerLaunch: Sendable {
 
     init?(arguments launchArguments: [String]) {
         var arguments = launchArguments
+        if let i = arguments.firstIndex(of: "--language") {
+            guard i + 1 < arguments.count, let value = PlayerLanguage(rawValue: arguments[i + 1]),
+                  !arguments.contains("--replay-dir") else { return nil }
+            firstLanguage = value
+            arguments.removeSubrange(i...i + 1)
+        } else { firstLanguage = nil }
         let autosaveOptions = arguments.indices.filter { arguments[$0] == "--recover-autosave" }
         guard autosaveOptions.count <= 1 else { return nil }
         if let index = autosaveOptions.first {
@@ -6459,6 +6552,7 @@ struct PlayerLaunch: Sendable {
         self.assets = paths["--assets-dir"] ?? game
         self.replay = replay
         self.game = game
+        firstDirectory = replay == nil && FirstDirectGame.isFirstConfiguration(game)
         self.ffmpeg = ffmpeg
         saveURL = paths["--save-dir"]
         resourceProvider = paths["--resource-provider"]
@@ -6467,13 +6561,16 @@ struct PlayerLaunch: Sendable {
 }
 
 struct PlayerWindow: View {
+    @Environment(\.dismissWindow) private var dismissWindow
     var launch: PlayerLaunch? = nil
     let applicationExit: PlayerApplicationExit
+    var libraryDidClose: (@MainActor () -> Void)?
     @AppStorage("player.masterVolume") private var masterVolume: Double = 1
     @AppStorage("player.isMuted") private var isMuted = false
     @State private var showingDiagnostics = false
     @AppStorage("player.fifth.useImportedSaves") private var preferImported = false
     private struct ReplayConfiguration: Sendable {
+        let firstDirect: FirstDirectGame?
         let assets: SafeDirectory
         let replay: URL?
         let game: URL
@@ -6706,7 +6803,8 @@ struct PlayerWindow: View {
                 }
             }
         }
-        if (FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled) && !FifthLocalLaunch.selfCheck && !SecondLocalLaunch.checking, let active = currentReplay?.saveURL {
+        if (FifthLocalLaunch.isBundled || SecondLocalLaunch.isBundled || currentReplay?.firstDirect != nil),
+           !FifthLocalLaunch.selfCheck, !SecondLocalLaunch.checking, let active = currentReplay?.saveURL {
             if state?.fifthTitleMenu == true && state?.canStartFromTitle == true {
                 if let chinese = launch?.simplifiedChineseSaves {
                     let onChinese = active == chinese
@@ -6746,12 +6844,14 @@ struct PlayerWindow: View {
         playbackItems.append(.init(id: "player.diagnostics", title: "运行诊断", enabled: state != nil) {
             showingDiagnostics = true
         })
-        if !BundledPlayer.active {
+        if !BundledPlayer.active && launch?.libraryTitle == nil && currentReplay?.firstDirect == nil {
             playbackItems.append(.init(id: "player.stop", title: "停止试玩",
                                        enabled: work != nil || session != nil, perform: stopSession))
         }
         var languages: [PlayerMenuItem] = []
-        if let frame = state, (FirstLocalLaunch.isBundled && FirstLocalLaunch.offersChinese && frame.first) ||
+        let firstLanguages = (FirstLocalLaunch.isBundled && FirstLocalLaunch.offersChinese) ||
+            currentReplay?.firstDirect?.offersChinese == true
+        if let frame = state, (firstLanguages && frame.first) ||
             (SecondLocalLaunch.isBundled && frame.second) {
             let selected: PlayerLanguage = frame.firstChinese || frame.secondChinese ? .chinese : .japanese
             let prefix = frame.first ? "player.first.language." : "player.second.language."
@@ -6768,7 +6868,8 @@ struct PlayerWindow: View {
                 })
             }
         }
-        return .init(titleItems: titleItems, playbackItems: playbackItems, loadPages: loadPages, languages: languages)
+        return .init(titleItems: titleItems, playbackItems: playbackItems, loadPages: loadPages,
+                     languages: languages, firstTitle: state?.first == true)
     }
 
     var body: some View {
@@ -6788,7 +6889,8 @@ struct PlayerWindow: View {
     }
 
     private var playerContent: some View {
-        let bundledPlayer = BundledPlayer.active
+        let bundledPlayer = BundledPlayer.active || launch?.libraryTitle != nil || currentReplay?.firstDirect != nil ||
+            (launch?.firstDirectory == true && issue == nil)
         return VStack(spacing: 8) {
             if session == nil, !bundledPlayer {
                 Text("万華鏡").font(.largeTitle)
@@ -7464,7 +7566,8 @@ struct PlayerWindow: View {
                 if let failedReplay {
                     Button("重试本次配置") {
                         openReplay(assets: failedReplay.assets, replayURL: failedReplay.replay,
-                                   gameURL: failedReplay.game, ffmpeg: failedReplay.ffmpeg, saveURL: failedReplay.saveURL)
+                                   gameURL: failedReplay.game, ffmpeg: failedReplay.ffmpeg,
+                                   saveURL: failedReplay.firstDirect?.root ?? failedReplay.saveURL)
                     }
                     .disabled(work != nil)
                 }
@@ -7480,7 +7583,8 @@ struct PlayerWindow: View {
             }
         }
         .preferredColorScheme(bundledPlayer ? .dark : nil)
-        .playerTitle(chinese: state?.firstChinese == true || state?.secondChinese == true)
+        .playerTitle(chinese: state?.firstChinese == true || state?.secondChinese == true,
+                     first: currentReplay?.firstDirect != nil, libraryTitle: launch?.libraryTitle?.windowTitle)
         .focusedSceneValue(\.playerMenu, playerMenuContext)
         .sheet(item: $settingsPanel) { panel in
             FifthSettings(panel: panel, initial: state?.fifthFont, first: state?.first == true,
@@ -7629,6 +7733,7 @@ struct PlayerWindow: View {
         }
         .background {
             PlayerWindowCloseHook(applicationExit: applicationExit,
+                                  didClose: libraryDidClose,
                                   managedSaveRoot: currentReplay?.saveURL?.resolvingSymlinksInPath().standardizedFileURL.path.lowercased(),
                                   probeClose: shouldProbeExit(launch?.checkWindowClose),
                                   probeApplicationQuit: shouldProbeExit(launch?.checkApplicationQuit),
@@ -8764,6 +8869,12 @@ struct PlayerWindow: View {
     }
 
     nonisolated private static let playbackErrorMessages: [String: String] = [
+        "qlie_invalid_1pc_signature": "请保留完整的原版安装目录，包括 GameData 和同级文件，再重新选择游戏根目录。",
+        "player_save_directory_overlaps_input": "请将存档目录放到原版游戏目录之外。",
+        "first_direct_wrong_title": "请选择包含第一作 GameData 的原版游戏目录。",
+        "first_chinese_patch_identity": "没有找到匹配的第一作简中补丁，请核对 data8.pack 或选择日文。",
+        "first_direct_patch_layout": "简中补丁的显示内容与当前版本不匹配，请核对补丁和原版文件。",
+        "first_direct_patch_sources": "简中补丁与当前游戏版本不匹配，请核对原版文件。",
         "script_error": "原版脚本报告错误。",
         "system_data_changed_since_session_load": "系统数据在本次会话读取后发生了变化。重新载入回放配置后再保存。",
         "player_media_source_changed": "媒体文件和资源清单不一致，请检查导入的资源副本。",
@@ -8949,10 +9060,21 @@ struct PlayerWindow: View {
               !showingHistory, settingsPanel == nil else { return }
 
         // Resolve the new profile and bank before asking the running session to save.
-        let prepare: @Sendable () throws -> (replay: URL?, saves: URL)
+        let prepare: @Sendable () throws -> (replay: URL?, saves: URL, direct: FirstDirectGame?)
         let chineseSaves = launch?.simplifiedChineseSaves
         switch target {
         case .language(let language):
+            if frame.first, let direct = current.firstDirect {
+                guard direct.offersChinese, direct.language != language else { return }
+                prepare = {
+                    guard let next = try FirstDirectGame.open(game: current.game, assets: current.assets,
+                        root: direct.root, requested: language) else {
+                        throw ResourceError.rejected("first_direct_wrong_title")
+                    }
+                    return (nil, next.saves, next)
+                }
+                break
+            }
             let first = FirstLocalLaunch.isBundled && frame.first && FirstLocalLaunch.offersChinese
             let second = SecondLocalLaunch.isBundled && frame.second
             guard first || second, (language == .chinese) != (frame.firstChinese || frame.secondChinese) else { return }
@@ -8977,13 +9099,13 @@ struct PlayerWindow: View {
                             profile: SafeDirectory(nextReplay.deletingLastPathComponent().appendingPathComponent("localization-103")))
                     }
                 }
-                return (next.replay, saves)
+                return (next.replay, saves, nil)
             }
         case .fifthBank(let bank):
             guard frame.fifthTitleMenu, let local = launch?.saveURL,
                   bank != .imported || chineseSaves == nil else { return }
             let folders = FifthSaveLibrary(game: current.game, local: local)
-            prepare = { (current.replay, try folders.select(bank, chinese: chineseSaves)) }
+            prepare = { (current.replay, try folders.select(bank, chinese: chineseSaves), nil) }
         }
 
         let id = UUID()
@@ -9022,7 +9144,7 @@ struct PlayerWindow: View {
                     pendingSecondLanguage = language
                 }
                 openReplay(assets: current.assets, replayURL: next.replay, gameURL: current.game,
-                           ffmpeg: current.ffmpeg, saveURL: next.saves)
+                           ffmpeg: current.ffmpeg, saveURL: next.direct?.root ?? next.saves, firstDirect: next.direct)
             } catch is CancellationError {
                 return
             } catch {
@@ -9829,6 +9951,11 @@ struct PlayerWindow: View {
                 }
                 if let reason = next.titleQuitCleanupIssue {
                     issue = "退出清理报告了问题。\n\(Self.playbackMessage(reason))"
+                } else if launch?.libraryTitle != nil {
+                    // Dismissing a SwiftUI Window can just order it out. Its
+                    // content may be retained without receiving onDisappear.
+                    dismissWindow(id: "player")
+                    libraryDidClose?()
                 } else {
                     // Let the current input handler finish before AppKit requests termination.
                     DispatchQueue.main.async { NSApp.terminate(nil) }
@@ -11467,7 +11594,7 @@ struct PlayerWindow: View {
                     layer.backgroundResource == nil
                 let firstPrompt = state.first && layer.backgroundResource?.sourceSHA256 == ScriptMachine.firstDialogSurface
                 let slotText = firstSlotPage ? FirstTitleSurface.slotTextStyle(layer) : nil
-                let centered = firstPrompt || musicCaption || state.fifth && layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
+                let centered = firstPrompt || musicCaption || layer.backgroundResource?.sourceSHA256 == FifthTitleScene.dialog ||
                     layer.backgroundResource?.sourceSHA256 == SecondTitleProfile.dialogSurfaceSHA
                 for run in layer.runs {
                     if centered && run.horizontalAdvance != nil { continue }
@@ -11556,7 +11683,10 @@ struct PlayerWindow: View {
                     dialogueEnd = CGPoint(x: frame.minX + baseline.x + lineWidth,
                                           y: frame.maxY - baseline.y).applying(geometry.transform)
                 }
-                let textContext = projectedContext(layer.priority)
+                var textContext = projectedContext(layer.priority)
+                if let alpha = backgrounds[layer.id]?.dialogTextOpacity {
+                    textContext.opacity *= Double(alpha) / 255
+                }
                 textContext.withCGContext { graphics in
                     func drawText(in target: CGContext) {
                         if bias != 0 { target.translateBy(x:0,y:bias) }
@@ -12220,7 +12350,7 @@ struct PlayerWindow: View {
                 SecondLocalLaunch.remember(selected)
             }
         }
-        if next.first, FirstLocalLaunch.isBundled {
+        if next.first, FirstLocalLaunch.isBundled || currentReplay?.firstDirect != nil {
             let language: PlayerLanguage = next.firstChinese ? .chinese : .japanese
             if FirstLocalLaunch.isChecking {
                 if next.isWaitingForLoadConfirmation,
@@ -12239,7 +12369,10 @@ struct PlayerWindow: View {
             } else if next.canStartFromTitle, !next.isSystemLoadFrame, lastFirstLanguage != language,
                       let slots = currentReplay?.saveURL {
                 lastFirstLanguage = language
-                do { try FirstLocalLaunch.remember(language, slots: slots) }
+                do {
+                    if let direct = currentReplay?.firstDirect { try direct.remember() }
+                    else { try FirstLocalLaunch.remember(language, slots: slots) }
+                }
                 catch { issue = "语言已切换，未能记住下次启动的语言。" }
             }
         }
@@ -12599,7 +12732,8 @@ struct PlayerWindow: View {
         openReplay(assets: assets, replayURL: nil, gameURL: gameURL, ffmpeg: ffmpeg, saveURL: saveURL)
     }
 
-    private func openReplay(assets: SafeDirectory, replayURL: URL?, gameURL: URL, ffmpeg: URL, saveURL: URL? = nil) {
+    private func openReplay(assets: SafeDirectory, replayURL: URL?, gameURL: URL, ffmpeg: URL,
+                            saveURL: URL? = nil, firstDirect: FirstDirectGame? = nil) {
         let decoder = ffmpeg.resolvingSymlinksInPath().standardizedFileURL
         let readOnlyRoots = ([assets.root, gameURL] + (replayURL.map { [$0] } ?? [])).map {
             $0.resolvingSymlinksInPath().standardizedFileURL
@@ -12630,7 +12764,19 @@ struct PlayerWindow: View {
         }
         idleVisuals?.cancel()
         idleVisuals = nil
-        let configuration = ReplayConfiguration(assets: assets, replay: replayURL, game: gameURL, ffmpeg: ffmpeg, resolvedDecoder: decoder, saveURL: saveURL)
+        let root = saveURL
+        let direct: FirstDirectGame?
+        do {
+            direct = try replayURL == nil ? (firstDirect ?? FirstDirectGame.open(
+                game: gameURL, assets: assets, root: root, requested: launch?.firstLanguage)) : nil
+        } catch {
+            issue = Self.playbackMessage(String(describing: error))
+            FileHandle.standardError.write(Data("player_first_direct_issue=\(error)\n".utf8))
+            return
+        }
+        let saveURL = direct?.saves ?? root
+        let configuration = ReplayConfiguration(firstDirect: direct, assets: assets, replay: replayURL,
+            game: gameURL, ffmpeg: ffmpeg, resolvedDecoder: decoder, saveURL: saveURL)
         failedReplay = nil
         issue = nil
         let id = UUID()
@@ -12668,7 +12814,8 @@ struct PlayerWindow: View {
                                                  launch?.researchLabelReadStatus == true,
                                              recoverAutosaveSlot: launch?.recoverAutosaveSlot,
                                              resourceProvider: launch?.resourceProvider,
-                                             simplifiedChinese: simplifiedChinese)
+                                             simplifiedChinese: simplifiedChinese,
+                                             firstDirectLanguage: direct?.language)
                 }
                 let opened = try await withTaskCancellationHandler {
                     try await opening.value
@@ -12719,7 +12866,7 @@ struct PlayerWindow: View {
                         "--game-dir", gameURL.path, "--ffmpeg", ffmpeg.path
                     ]
                     if let replayURL { arguments += ["--replay-dir", replayURL.path] }
-                    if let saveURL { arguments += ["--save-dir", saveURL.path] }
+                    if let base = direct?.root ?? saveURL { arguments += ["--save-dir", base.path] }
                     if let saved = try? JSONEncoder().encode(arguments) { lastLaunchPaths = saved }
                 }
                 if let configurationIssue = opened.configurationRestoreIssue {

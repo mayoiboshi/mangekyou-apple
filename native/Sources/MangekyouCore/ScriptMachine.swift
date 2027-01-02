@@ -523,20 +523,32 @@ public struct ScriptMachine: Sendable {
     }
 
     public mutating func run(stepQuota: Int = 10_000) throws {
+        _ = try runSlice(stepQuota: stepQuota, stopAtCapture: false)
+    }
+
+    // Only a live compositor needs to observe the outgoing scene before
+    // the following script instructions mutate it. Do not add a VM phase,
+    // consume a wait or change the normal replay/CLI execution boundary.
+    mutating func runSlice(stepQuota: Int, stopAtCapture: Bool) throws -> ScriptLocation? {
         guard (1...Self.maximumSupportedSteps).contains(stepQuota) else { throw ResourceError.rejected("invalid_step_quota") }
         let clock = ContinuousClock(), started = ContinuousClock.now
         let initialProviderWait = repository?.resourceProviderWait ?? .zero
         for _ in 0..<stepQuota {
-            if phase != .ready { return }
-            if Task.isCancelled { stopReason = "machine_cancelled"; phase = .stopped; return }
+            if phase != .ready { return nil }
+            if Task.isCancelled { stopReason = "machine_cancelled"; phase = .stopped; return nil }
             let providerWait = max(.zero, (repository?.resourceProviderWait ?? .zero) - initialProviderWait)
             // A caller can schedule another slice after bounded archive reads.
-            if providerWait >= .seconds(180) { return }
+            if providerWait >= .seconds(180) { return nil }
             if started.duration(to: clock.now) - providerWait >= .seconds(30) {
-                stopReason = "machine_time_limit"; phase = .stopped; return
+                stopReason = "machine_time_limit"; phase = .stopped; return nil
             }
-            _ = step()
+            let committed = step()
+            if stopAtCapture, let committed, committed.command == "c",
+               committed.action == "effect_capture_request_candidate" || committed.action == "effect_black_fill_candidate" {
+                return committed.location
+            }
         }
+        return nil
     }
 
     /// Research-only continuation for a verified non-interactive helper that

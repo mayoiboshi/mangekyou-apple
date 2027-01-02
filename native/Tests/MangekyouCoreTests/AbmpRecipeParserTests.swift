@@ -455,6 +455,36 @@ final class AbmpRecipeParserTests: XCTestCase {
         return data as Data
     }
 
+    func testFirstTitleHoldsOnlyRepeatACompletePreviousFrame() throws {
+        let jpeg = try makeTinyJPEG(width: 4, height: 4)
+        var bytes = Data(repeating: 0, count: 64)
+        bytes.replaceSubrange(0..<6, with: "IMOAVI".utf8)
+        bytes.replaceSubrange(12..<17, with: "SOUND".utf8)
+        bytes.replaceSubrange(32..<37, with: "MOVIE".utf8)
+        bytes[48] = 3
+        bytes[52] = 4
+        bytes[56] = 4
+        func record(_ image: Data) -> Data {
+            var data = Data()
+            appendLE(&data, UInt32(28 + image.count))
+            data.append(Data(repeating: 0, count: 16))
+            appendLE(&data, UInt32(image.count))
+            appendLE(&data, UInt32(0))
+            data.append(image)
+            return data
+        }
+        let frame = record(jpeg), hold = record(Data())
+        let valid = bytes + frame + hold + frame
+        XCTAssertThrowsError(try AbmpContainerParser.parseImoavi(valid))
+        XCTAssertThrowsError(try AbmpContainerParser.parseImoavi(bytes + hold + frame + frame, allowFrameHolds: true))
+        var short = hold
+        short[0] = 27
+        XCTAssertThrowsError(try AbmpContainerParser.parseImoavi(bytes + frame + short + frame, allowFrameHolds: true))
+        let decoded = try AbmpContainerParser.parseImoavi(valid, allowFrameHolds: true)
+        XCTAssertEqual(decoded.frames.map(\.offset), [92, 92 + frame.count + hold.count])
+        XCTAssertEqual(decoded.frames.map(\.length), [jpeg.count, jpeg.count])
+    }
+
     func testEmptyImageSlotPreservesMotionOnlyAndImoaviLastFrameZeroDelta() throws {
         // 1. Empty abimgdat13 slot must not prevent MotionOnly classification.
         let meta = buildNarrowMetadata(motionName: "Flash")

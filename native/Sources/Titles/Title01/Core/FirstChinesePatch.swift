@@ -2,12 +2,12 @@ import Foundation
 
 /// A display overlay for the known first-title translation. Script addresses,
 /// callback targets and asset identities remain those of the original game.
-package final class FirstChinesePatch: Sendable {
+package final class FirstChinesePatch: Sendable, Equatable {
     package static let profile = "title01-zh-Hans-v1"
     package static let mapDigest = "0fe235235d32dae9516457be5f2dd33d5c28f119b5a62ded7011bcea05fbdefb"
     private static let patchDigest = "b9de45f448c2cbb79e4e653a19a8ef7baf681db2369bf48282d8e6f30b5de65e"
 
-    private struct Scene: Decodable, Sendable {
+    struct Scene: Decodable, Sendable, Equatable {
         let lines: [Int: String]
         let tags: [Int: [String]]
     }
@@ -17,43 +17,82 @@ package final class FirstChinesePatch: Sendable {
     }
     private struct Map: Decodable, Sendable {
         let profile, patch, catalog: String
-        let scenes: [String: Scene]
-        let dialogs: [String: [Int: [String]]]
-        let direct: [String: [Int: String]]
-        let names, captions, tracks: [String: String]
         let rasters: [Texture]
     }
-    private let map: Map
-    private let textures: [String: [Int: (Texture, Data)]]
+    struct Display: Decodable, Equatable, Sendable {
+        var scenes: [String: Scene] = [:]
+        var dialogs: [String: [Int: [String]]] = [:]
+        var direct: [String: [Int: String]] = [:]
+        var names: [String: String] = [:]
+        var captions: [String: String] = [:]
+        var tracks: [String: String] = [:]
+    }
+    struct Raster: Hashable, Sendable {
+        let file, source, originalDigest: String
+        let originalOffset: Int
+    }
+    private let map: Display
+    private let textures: [Raster: Data]
+
+    package static func == (lhs: FirstChinesePatch, rhs: FirstChinesePatch) -> Bool {
+        lhs.map == rhs.map && lhs.textures == rhs.textures
+    }
+
+    package static func isSupported(_ archive: Data) -> Bool {
+        archive.count == 15_604_052 && archive.sha256Hex == patchDigest
+    }
+
+    package static func isInstalled(in game: SafeDirectory) throws -> Bool {
+        let path = "GameData/data8.pack"
+        do {
+            return try game.withFile(path) { fd, size in
+                guard size == 15_604_052 else { return false }
+                return try isSupported(SafeDirectory.read(fd: fd, offset: 0, count: Int(size)))
+            }
+        } catch ResourceError.system("open_component", ENOENT) {
+            return false
+        }
+    }
+
+    package init(game: SafeDirectory, assets: SafeDirectory, runtime: QlieRuntimeCatalog) throws {
+        guard runtime.title == .title01, try Self.isInstalled(in: game) else {
+            throw ResourceError.rejected("first_chinese_patch_identity")
+        }
+        let built = try FirstDirectPatch.build(assets: assets, runtime: runtime)
+        map = built.display
+        textures = built.textures
+    }
 
     package init(index: Data, archive: Data, catalogSHA256: String) throws {
         guard index.count <= 2 * 1024 * 1024, index.sha256Hex == Self.mapDigest,
-              archive.count == 15_604_052, archive.sha256Hex == Self.patchDigest else {
+              Self.isSupported(archive) else {
             throw ResourceError.rejected("first_chinese_patch_identity")
         }
         let parsed = try JSONDecoder().decode(Map.self, from: index)
+        let display = try JSONDecoder().decode(Display.self, from: index)
         guard parsed.profile == Self.profile, parsed.patch == Self.patchDigest,
-              parsed.catalog == catalogSHA256, parsed.scenes.count == 9 else {
+              parsed.catalog == catalogSHA256, display.scenes.count == 9 else {
             throw ResourceError.rejected("first_chinese_catalog_identity")
         }
-        var images: [String: [Int: (Texture, Data)]] = [:]
+        var images: [Raster: Data] = [:]
+        var offsets: [String: Set<Int>] = [:]
         for r in parsed.rasters {
             guard r.offset >= 0, r.length > 0, r.offset <= archive.count - r.length,
-                  images[r.file]?[r.originalOffset] == nil else {
+                  offsets[r.file, default: []].insert(r.originalOffset).inserted else {
                 throw ResourceError.rejected("first_chinese_texture_range")
             }
             let data = archive.subdata(in: r.offset..<(r.offset+r.length))
             guard data.sha256Hex == r.digest else { throw ResourceError.rejected("first_chinese_texture_digest") }
-            images[r.file, default: [:]][r.originalOffset] = (r, data)
+            images[Raster(file: r.file, source: r.source, originalDigest: r.originalDigest,
+                          originalOffset: r.originalOffset)] = data
         }
-        self.map = parsed
+        self.map = display
         self.textures = images
     }
 
     package func raster(_ source: ScriptLocation) -> Data? {
-        guard let (ref, bytes) = textures[source.sourceFile]?[source.byteOffset],
-              ref.source == source.sourceSHA256, ref.originalDigest == source.rangeSHA256 else { return nil }
-        return bytes
+        textures[Raster(file: source.sourceFile, source: source.sourceSHA256,
+                        originalDigest: source.rangeSHA256, originalOffset: source.byteOffset)]
     }
 
     func text(_ at: ScriptLocation) -> String? {

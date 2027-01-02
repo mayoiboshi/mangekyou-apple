@@ -1,9 +1,11 @@
 import Foundation
 import CoreFoundation
 
-package enum QlieTitleIdentity: String, Sendable {
+public enum QlieTitleIdentity: String, Codable, Sendable, CaseIterable {
     case title01
     case title02
+    case title03
+    case title04
     case title05
     case generic
 
@@ -11,6 +13,8 @@ package enum QlieTitleIdentity: String, Sendable {
     package static let title01StartupSHA256 = "754a343bd5dd17442d38ad8d5ad358af026eceb87d0d8205e825834edfa55c7c"
     package static let title02ConfigSHA256 = "5f1ba4cb1642dd21fb25b67bb42518318a0110d40b17284a100d035e124bc3f3"
     package static let title02StartupSHA256 = "7b718e29b2000a658fb66c93b7d48ad366e3625ba01a0ad9c6f34af54b94137e"
+    package static let title03ConfigSHA256 = "aa3afec4bb5c8624065ac597231feeb6d21513de918e3b4d5854d309ccb16c04"
+    package static let title04ConfigSHA256 = "5aa7b865e283b615fea65866381595edbfc28d63eb1b466371e4a1cd1436b0df"
     package static let title05ConfigSHA256 = "8600dcf2ace873d943153354f127d97d7c3a219e8d5a5bc581ad6324a5dfb203"
     package static let title05StartupSHA256 = "793c5f20ea7b732168e3211642853e19c4a4be969f2aab84f660616f3c7294d1"
 
@@ -21,10 +25,32 @@ package enum QlieTitleIdentity: String, Sendable {
         if configSHA256 == title02ConfigSHA256 && startupSHA256 == title02StartupSHA256 {
             return .title02
         }
+        // The verified editions of 02/03 and 04/05 share startup scripts.
+        // Neither the startup script nor the archive count identifies a title.
+        if configSHA256 == title03ConfigSHA256 && startupSHA256 == title02StartupSHA256 {
+            return .title03
+        }
+        if configSHA256 == title04ConfigSHA256 && startupSHA256 == title05StartupSHA256 {
+            return .title04
+        }
         if configSHA256 == title05ConfigSHA256 && startupSHA256 == title05StartupSHA256 {
             return .title05
         }
         return .generic
+    }
+
+    /// Identify a selected installation without loading the story or opening saves.
+    public static func identify(in game: SafeDirectory, assets: SafeDirectory? = nil) throws -> Self {
+        let config = try game.read("GameData/System/config.txt", limit: 1024 * 1024)
+        let digest = config.sha256Hex
+        guard [title01ConfigSHA256, title02ConfigSHA256, title03ConfigSHA256,
+               title04ConfigSHA256, title05ConfigSHA256].contains(digest) else { return .generic }
+        try Task.checkCancellation()
+        guard let packed = try assets ?? QliePackSet.open(gameRoot: game), packed.isPackBacked else {
+            throw ResourceError.rejected("qlie_pack_set_required")
+        }
+        let startup = try packed.read("data0.pack/startup.s", limit: 16 * 1024 * 1024)
+        return detect(configSHA256: digest, startupSHA256: startup.sha256Hex)
     }
 }
 

@@ -321,6 +321,46 @@ final class QlieRuntimeCatalogTests: XCTestCase {
         }
     }
 
+    func testSeriesIdentificationRequiresTheMatchingPair() {
+        let profiles: [(QlieTitleIdentity, String, String)] = [
+            (.title01, QlieTitleIdentity.title01ConfigSHA256, QlieTitleIdentity.title01StartupSHA256),
+            (.title02, QlieTitleIdentity.title02ConfigSHA256, QlieTitleIdentity.title02StartupSHA256),
+            (.title03, QlieTitleIdentity.title03ConfigSHA256, QlieTitleIdentity.title02StartupSHA256),
+            (.title04, QlieTitleIdentity.title04ConfigSHA256, QlieTitleIdentity.title05StartupSHA256),
+            (.title05, QlieTitleIdentity.title05ConfigSHA256, QlieTitleIdentity.title05StartupSHA256)
+        ]
+        for (expected, config, script) in profiles {
+            XCTAssertEqual(QlieTitleIdentity.detect(configSHA256: config, startupSHA256: script), expected)
+            XCTAssertEqual(QlieTitleIdentity.detect(configSHA256: config, startupSHA256: "unrelated"), .generic)
+            XCTAssertEqual(QlieTitleIdentity.detect(configSHA256: "unrelated", startupSHA256: script), .generic)
+        }
+    }
+
+    func testFolderScanRejectsNamesAloneAndIgnoresChildSymlinks() throws {
+        let root = try fixture()
+        let named = try root.ensureSubdirectory("美少女万華鏡４")
+        _ = try named.ensureSubdirectory("GameData")
+        _ = try root.ensureSubdirectory("Other")
+        try FileManager.default.createSymbolicLink(at: root.root.appendingPathComponent("Alias"),
+                                                   withDestinationURL: named.root)
+        var scan = SeriesFolderScan()
+        try scan.add(root)
+        try scan.add(named)
+        XCTAssertTrue(scan.installations.isEmpty)
+        XCTAssertEqual(scan.unmatched.map(\.path), [named.root.path])
+    }
+
+    func testFirstTitlePatchIsOptionalAndRequiresExactIdentity() throws {
+        let game = try fixture()
+        let folder = try game.ensureSubdirectory("GameData")
+        XCTAssertFalse(try FirstChinesePatch.isInstalled(in: game))
+        let patch = folder.root.appendingPathComponent("data8.pack")
+        try Data([0, 1, 2]).write(to: patch)
+        XCTAssertFalse(try FirstChinesePatch.isInstalled(in: game))
+        try Data(repeating: 0, count: 15_604_052).write(to: patch)
+        XCTAssertFalse(try FirstChinesePatch.isInstalled(in: game))
+    }
+
     func testTitle01PrefersOriginalPacksOverData8Patch() {
         let baseEntry = QliePackSet.PackEntry(
             packIndex: 7,

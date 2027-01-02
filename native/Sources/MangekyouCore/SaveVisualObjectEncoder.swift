@@ -424,8 +424,23 @@ package enum SaveVisualObjectEncoder {
             }
             if image.selectedMember != nil {
                 guard let elapsed = actionElapsed, elapsed >= 0,
-                      let elapsedTicks = Int32(exactly: elapsed / 100) else {
+                      var elapsedTicks = Int32(exactly: elapsed / 100) else {
                     throw ResourceError.rejected("save_image_action_elapsed_unavailable")
+                }
+                // The first AVG's 1% click marker can be saved while both
+                // clocks are still on the same fractional first tick. V10
+                // otherwise truncates 0.8 to zero but rounds its remainder
+                // to one, which is indistinguishable from a legacy speed.
+                // Quantize both together only for that exact, live binding.
+                if slotHeaderVersion == 10, nativeClock, image.hasIndependentActionClock,
+                   image.selectedMember == 0, image.animationSpeed == 1, elapsedTicks == 0,
+                   serializedLayerRemainder == 1, (50..<100).contains(elapsed),
+                   abs(Float(elapsed) / 100 - image.layerClockRemainder) < 0.0001,
+                   storage.global[Data("cursorimage".utf8)]?.elements == [.object(handle)],
+                   let source = image.resource, source.byteOffset == 0, source.rangeSHA256 == source.sourceSHA256,
+                   source.sourceFile == "data7.pack/library/avg/window/click.b",
+                   source.sourceSHA256 == "8ebcf5053480aae6faf085abffa649b392304cba64da6a7f976ecf13ddd8419a" {
+                    elapsedTicks = serializedLayerRemainder
                 }
                 // At member 0, speed 0, and elapsed origin, both layouts
                 // write the same bytes when the layer remainder is also zero.

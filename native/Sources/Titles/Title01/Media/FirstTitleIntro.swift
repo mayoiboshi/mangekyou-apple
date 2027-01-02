@@ -10,8 +10,11 @@ package struct FirstTitleIntro: Sendable {
 
     package init(recipe: ScriptImageRecipe, source: ScriptLocation, container: Data) throws {
         guard source.sourceSHA256 == Self.digest, source.rangeSHA256 == Self.digest,
-              container.sha256Hex == Self.digest, source.byteLength == container.count,
-              let member = recipe.texturesByContainer[Self.digest]?[0], member.format == "IMOAVI",
+              container.sha256Hex == Self.digest, source.byteOffset == 0, source.byteLength == container.count else {
+            throw ResourceError.rejected("first_title_intro_identity")
+        }
+        recipe.ensureParsed(data: container, digest: Self.digest)
+        guard let member = recipe.texturesByContainer[Self.digest]?[0], member.format == "IMOAVI",
               let index = member.imoavi_frame_references, index.count == 112 else {
             throw ResourceError.rejected("first_title_intro_identity")
         }

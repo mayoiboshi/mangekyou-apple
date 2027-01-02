@@ -141,6 +141,17 @@ struct FirstTitlePetals: Sendable {
 
     func draw(in base: GraphicsContext, uptime: TimeInterval,
               origin: CGPoint, scale: CGFloat, opacity: UInt8) {
+        forEachPetal(at: uptime) { image, transform, rect in
+            var target = base
+            target.opacity = Double(opacity) / 255
+            target.translateBy(x: origin.x, y: origin.y)
+            target.scaleBy(x: scale, y: scale)
+            target.concatenate(transform)
+            target.draw(Image(decorative: image, scale: 1).interpolation(.medium), in: rect)
+        }
+    }
+
+    func forEachPetal(at uptime: TimeInterval, draw: (CGImage, CGAffineTransform, CGRect) -> Void) {
         let time = baseTime + max(0, uptime - received) * 1000
         for track in tracks {
             let t = time.truncatingRemainder(dividingBy: track.end)
@@ -155,13 +166,10 @@ struct FirstTitlePetals: Sendable {
             let h = Double(track.image.height) * interpolate("0x94") / 100
             let ax = interpolate("0x9c") * .pi / 180, ay = interpolate("0xa0") * .pi / 180
             let anchor = track.fromAnchor + (track.toAnchor - track.fromAnchor) * progress
-            var target = base
-            target.opacity = Double(opacity) / 255
-            target.translateBy(x: origin.x + x * scale, y: origin.y + y * scale)
-            target.rotate(by:.degrees(interpolate("0xa4")))
-            target.concatenate(CGAffineTransform(a:cos(ay), b:0, c:sin(ax)*sin(ay), d:cos(ax), tx:0, ty:0))
-            let bounds = CGRect(x:-w*anchor.x*scale, y:-h*anchor.y*scale, width:w*scale, height:h*scale)
-            target.draw(Image(decorative: track.image, scale:1).interpolation(.medium), in:bounds)
+            let transform = CGAffineTransform(translationX: x, y: y)
+                .rotated(by: interpolate("0xa4") * .pi / 180)
+                .concatenating(CGAffineTransform(a: cos(ay), b: 0, c: sin(ax)*sin(ay), d: cos(ax), tx: 0, ty: 0))
+            draw(track.image, transform, CGRect(x: -w*anchor.x, y: -h*anchor.y, width: w, height: h))
         }
     }
 }
