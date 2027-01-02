@@ -3,7 +3,7 @@ import CryptoKit
 import SwiftUI
 import MangekyouCore
 
-private struct LocalPlaybackProfile: Decodable, Sendable {
+struct LocalPlaybackProfile: Decodable, Sendable {
     struct FileIdentity: Decodable, Sendable {
         let size: Int64
         let sha256: String
@@ -54,7 +54,7 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         }
     }
 
-    func launch(game: URL) throws -> PlayerLaunch {
+    func launch(game: URL, saveDirectory: URL? = nil, decoder: URL? = nil) throws -> PlayerLaunch {
         try validateGame(game, verifyContents: false)
         let assetURL: URL
         if let assets {
@@ -72,7 +72,7 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         }
         let documents = try FileManager.default.url(for: .documentDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true)
-        let save = documents.appendingPathComponent("Mangekyou", isDirectory: true)
+        let save = saveDirectory ?? documents.appendingPathComponent("Mangekyou", isDirectory: true)
         let savePath = save.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
         var inputs = [game, assetURL]
         if let replayURL { inputs.append(replayURL) }
@@ -88,52 +88,18 @@ private struct LocalPlaybackProfile: Decodable, Sendable {
         _ = try SafeDirectory(save)
         var arguments = ["--assets-dir", assetURL.path, "--game-dir", game.path, "--save-dir", save.path]
         if let replayURL { arguments += ["--replay-dir", replayURL.path] }
+        if let decoder { arguments += ["--ffmpeg", decoder.path] }
         guard let launch = PlayerLaunch(arguments: arguments) else { throw LibraryError.decoderUnavailable }
         return launch
     }
-
-    #if !TITLE03_DESKTOP
-    static func validateDirectGame(_ url: URL) throws {
-        let original = try SafeDirectory(url)
-        do {
-            _ = try original.read("GameData/System/config.txt", limit: 1024 * 1024)
-            guard try QliePackSet.open(gameRoot: original) != nil else {
-                throw LibraryError.gameMismatch
-            }
-        } catch let error as LibraryError {
-            throw error
-        } catch {
-            throw LibraryError.gameMismatch
-        }
-    }
-
-    static func directLaunch(game: URL) throws -> PlayerLaunch {
-        try validateDirectGame(game)
-        let documents = try FileManager.default.url(for: .documentDirectory,
-            in: .userDomainMask, appropriateFor: nil, create: true)
-        let save = documents.appendingPathComponent("Mangekyou", isDirectory: true)
-        let savePath = save.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
-        let gamePath = game.resolvingSymlinksInPath().standardizedFileURL.pathComponents.map { $0.lowercased() }
-        guard !savePath.starts(with: gamePath), !gamePath.starts(with: savePath) else {
-            throw LibraryError.saveDirectoryOverlapsInput
-        }
-        if !FileManager.default.fileExists(atPath: save.path) {
-            try FileManager.default.createDirectory(at: save, withIntermediateDirectories: false)
-        }
-        _ = try SafeDirectory(save)
-        guard let launch = PlayerLaunch(arguments: [
-            "--game-dir", game.path, "--save-dir", save.path
-        ]) else { throw LibraryError.decoderUnavailable }
-        return launch
-    }
-    #endif
 }
 
-private enum LibraryError: LocalizedError {
-    case profileUnavailable, gameMismatch, saveDirectoryOverlapsInput, decoderUnavailable
+enum LibraryError: LocalizedError {
+    case profileUnavailable, gameMismatch, saveDirectoryOverlapsInput, decoderUnavailable, invalidGameRoot
 
     var errorDescription: String? {
         switch self {
+        case .invalidGameRoot: "没有找到完整的游戏文件。请选择直接包含 GameData 的原版游戏文件夹。"
         case .profileUnavailable: "本机回放配置尚未准备好。请安装与游戏版本匹配的本机配置后再导入。"
         case .gameMismatch: "这个目录的游戏文件与本机回放配置不匹配。请选择包含 GameData 的原版目录。"
         case .saveDirectoryOverlapsInput: "文稿中的 Mangekyou 存档目录与游戏资料重叠，请调整游戏目录位置。"
@@ -142,6 +108,7 @@ private enum LibraryError: LocalizedError {
     }
 }
 
+#if TITLE03_DESKTOP
 @MainActor private final class GameLibrary: ObservableObject {
     @Published private(set) var game = UserDefaults.standard.url(forKey: "library.importedGame")
     @Published private(set) var launch: PlayerLaunch?
@@ -163,36 +130,18 @@ private enum LibraryError: LocalizedError {
             defer { validating = false }
             do {
                 try await Task.detached(priority: .userInitiated) {
-                    #if TITLE03_DESKTOP
                     try LocalPlaybackProfile.load().validateGame(url, verifyContents: true)
-                    #else
-                    do {
-                        try LocalPlaybackProfile.load().validateGame(url, verifyContents: true)
-                    } catch LibraryError.profileUnavailable {
-                        try LocalPlaybackProfile.validateDirectGame(url)
-                    }
-                    #endif
                 }.value
                 game = url
                 UserDefaults.standard.set(url, forKey: "library.importedGame")
-            } catch {
-                issue = error.localizedDescription
-            }
+            } catch { issue = error.localizedDescription }
         }
     }
 
     func prepareLaunch() -> Bool {
         guard let game, !validating else { return false }
         do {
-            #if TITLE03_DESKTOP
             launch = try LocalPlaybackProfile.load().launch(game: game)
-            #else
-            do {
-                launch = try LocalPlaybackProfile.load().launch(game: game)
-            } catch LibraryError.profileUnavailable {
-                launch = try LocalPlaybackProfile.directLaunch(game: game)
-            }
-            #endif
             return true
         } catch {
             issue = error.localizedDescription
@@ -200,6 +149,7 @@ private enum LibraryError: LocalizedError {
         }
     }
 }
+#endif
 
 @main struct MangekyouApplication: App {
     @StateObject private var library = GameLibrary()
@@ -256,7 +206,7 @@ private enum LibraryError: LocalizedError {
                 FileHandle.standardError.write(Data("player_launch_profile_issue=\(error)\n".utf8))
             }
         } else {
-            launch = PlayerLaunch(arguments: arguments)
+            launch = arguments.isEmpty ? FirstDirectGame.shortcut() : PlayerLaunch(arguments: arguments)
         }
         if (FifthLocalLaunch.selfCheck || SecondLocalLaunch.checking || FifthRoute.selected != nil) && launch == nil { exit(66) }
         #endif
@@ -283,8 +233,8 @@ private enum LibraryError: LocalizedError {
                 unavailableOrLibrary
             }
         }
-        .defaultSize(width: BundledPlayer.checkingMultipleWindows ? 640 : launch == nil ? 760 : 1280,
-                     height: BundledPlayer.checkingMultipleWindows ? 360 : launch == nil ? 480 : (BundledPlayer.active ? 720 : 800))
+        .defaultSize(width: BundledPlayer.checkingMultipleWindows ? 640 : launch == nil ? 884 : 1280,
+                     height: BundledPlayer.checkingMultipleWindows ? 360 : launch == nil ? 666 : initialPlayerHeight)
         .commands {
             PlayerCommands()
             CommandGroup(replacing: .newItem) {
@@ -297,11 +247,24 @@ private enum LibraryError: LocalizedError {
         }
         Window("美少女万華鏡", id: "player") {
             if let player = library.launch {
+                #if TITLE03_DESKTOP
                 PlayerWindow(launch: player, applicationExit: applicationExit)
                     .id(player.game)
+                #else
+                PlayerWindow(launch: player, applicationExit: applicationExit,
+                             libraryDidClose: { library.closed(player.sessionID) })
+                    .id(player.sessionID)
+                #endif
             }
         }
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: 1280, height: initialPlayerHeight)
+    }
+
+    private var initialPlayerHeight: CGFloat {
+        #if !TITLE03_DESKTOP
+        if launch == nil || launch?.firstDirectory == true { return 720 }
+        #endif
+        return BundledPlayer.active ? 720 : 800
     }
 
     @ViewBuilder private var unavailableOrLibrary: some View {
@@ -315,11 +278,12 @@ private enum LibraryError: LocalizedError {
             ContentUnavailableView(SecondLocalLaunch.isBundled ? "无法载入第二作" : "无法载入第五作", systemImage: "folder.badge.questionmark",
                 description: Text("找不到本机播放配置或媒体工具。请检查工作目录是否已移动。"))
         } else {
-            libraryView
+            SeriesLibraryView(library: library)
         }
         #endif
     }
 
+    #if TITLE03_DESKTOP
     private var libraryView: some View {
         VStack(alignment: .leading, spacing: 26) {
             Text("游戏库").font(.system(size: 31, weight: .semibold))
@@ -345,7 +309,12 @@ private enum LibraryError: LocalizedError {
                 }
                 .padding(24)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
-                Text("存档位置：文稿 / Mangekyou").font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Text("存档位置：文稿 / Mangekyou")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("更换游戏目录…") { library.importGame() }.disabled(library.validating)
+                }
             } else {
                 VStack(alignment: .leading, spacing: 14) {
                     Image(systemName: "folder.badge.plus").font(.system(size: 34)).foregroundStyle(.tint)
@@ -372,4 +341,5 @@ private enum LibraryError: LocalizedError {
             Text(library.issue ?? "")
         }
     }
+    #endif
 }

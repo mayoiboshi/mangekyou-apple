@@ -40,6 +40,101 @@ struct SecondTitleScene: Decodable, Sendable {
     static let curved = "52a631c4618056017689cf987f913eb6285996195b8fd753a978d85e16121a73"
     static let flat = "9ccf304595fdbb8f481f9f9de8e0e77e20e5be8af81dd427cebdf8296ba7a1a4"
 
+    /// Populate the same scene used by indexed playback, once per original
+    /// container. Nested member offsets are relative to their immediate parent.
+    static func direct(_ root: AbmpContainerParser.ParsedContainer) throws -> Self {
+        typealias Member = AbmpContainerParser.ParsedMember
+        let invalid = ResourceError.rejected("title02_scene_layout")
+        let curved = root.containerSHA256 == Self.curved
+        guard !root.hasErrors, curved || root.containerSHA256 == flat else { throw invalid }
+
+        func member(_ container: AbmpContainerParser.ParsedContainer, _ slot: Int) throws -> Member {
+            guard let part = container.members.first(where: { $0.imageSlot == slot }), !part.compressed
+            else { throw invalid }
+            return part
+        }
+        func reference(_ part: Member, base: Int) -> Reference {
+            Reference(offset: base + part.rawOffset, length: part.rawLength, sha256: part.rawSHA256)
+        }
+        // These legacy scene children are not general-purpose nested
+        // surfaces. Only their motion tables are needed by this renderer.
+        func motions(_ child: AbmpContainerParser.ParsedContainer) throws -> [NarrowMotion] {
+            guard let header = child.members.first, header.name == "data_000.bin",
+                  let metadata = header.metadata ?? AbmpMotionParser.parseMetadata(
+                    tag: header.tag, decoded: header.decoded, containerSHA: child.containerSHA256),
+                  let table = metadata.narrowMotions else { throw invalid }
+            return table
+        }
+        func pose(_ key: NarrowKey) throws -> [Int32] {
+            try stride(from: 0x84, through: 0xa8, by: 4).map {
+                guard let value = key.transformFields[String(format: "0x%x", $0)] else { throw invalid }
+                return value
+            }
+        }
+        func pair(_ layer: NarrowLayer) throws -> [[Int32]] {
+            guard layer.keys.count >= 2, layer.keys.prefix(2).allSatisfy({ $0.type == 4 }) else { throw invalid }
+            return try layer.keys.prefix(2).map(pose)
+        }
+        let background = try member(root, 0)
+        let mark = try member(root, 1)
+        let particle = try member(root, 2)
+        guard let data = root.members.first(where: { $0.metadata != nil }),
+              let layers = data.metadata?.narrowMotions?.first?.layers,
+              let logo = mark.nested, let tiles = particle.nested,
+              let logoTrack = layers.first(where: { $0.keys.first?.type == 4 && $0.keys.first?.numbers.first == 1 }),
+              let logoKey = logoTrack.keys.first, let times = logoTrack.keyTimeValues, times.count >= 2,
+              let tracks = try motions(logo).first?.layers,
+              let clock = tracks.first?.keyTimeValues, clock.count >= 3,
+              let mask = tracks.first(where: { $0.keys.first?.type == 10 })?.keys.first
+        else { throw invalid }
+        let position = try pose(logoKey)
+        let sprites = try motions(tiles).map { spin -> Sprite in
+            guard let layer = spin.layers.first else { throw invalid }
+            let values = try pair(layer)
+            return Sprite(start: values[0].map(Float.init), end: values[1].map(Float.init))
+        }
+        let emitters = try layers.compactMap { layer -> Emitter? in
+            guard let key = layer.keys.first, key.type == 20 else { return nil }
+            guard key.version == "ablayer18", key.numbers.first == 2, key.sourceAreas.count == 2,
+                  let ticks = layer.keyTimeValues, ticks.count >= 2, ticks[0] == 0,
+                  let alpha = key.literalOpacityInput, key.offset >= 0, key.offset <= data.decoded.count - 0x2c
+            else { throw invalid }
+            let colors = [0x24, 0x28].map { AbmpBytes.u32(data.decoded, key.offset + $0) }
+            return Emitter(first: key.sourceAreas[0].map(Float.init), second: key.sourceAreas[1].map(Float.init),
+                           pose: try pose(key).map(Float.init), colors: colors, period: Int(ticks[1]),
+                           offset: key.offset, alpha: alpha, seed: UInt32(bitPattern: key.dualTextureRawInputs.key_cc),
+                           blend: Int(key.blend))
+        }
+        guard emitters.count == 2, sprites.count == 3 else { throw invalid }
+
+        let surface: Reference, model: Reference?, camera: [[Double]]?, scroll: [Int]?
+        if curved {
+            guard let back = background.nested, let movement = try motions(back).first?.layers.first
+            else { throw invalid }
+            let sky = try member(back, 0)
+            guard let mesh = sky.nested else { throw invalid }
+            let base = background.rawOffset + sky.rawOffset
+            model = try reference(member(mesh, 0), base: base)
+            surface = try reference(member(mesh, 1), base: base)
+            camera = try pair(movement).map { $0.map(Double.init) }
+            scroll = nil
+        } else {
+            guard let pan = layers.first, let ticks = pan.keyTimeValues, ticks.count >= 2 else { throw invalid }
+            let values = try pair(pan)
+            surface = reference(background, base: 0)
+            model = nil
+            camera = nil
+            scroll = [Int(values[0][1]), Int(values[1][1]), Int(ticks[1])]
+        }
+        return try Self(model: model, surface: surface, logo: reference(member(logo, 0), base: mark.rawOffset),
+                        mask: reference(member(logo, 1), base: mark.rawOffset),
+                        sprite: reference(member(tiles, 0), base: particle.rawOffset),
+                        emitters: emitters, variants: sprites, camera: camera, scroll: scroll,
+                        logoX: Int(position[0]), logoY: Int(position[1]), logoStart: Int(times[0]),
+                        logoEnd: Int(times[1]), logoDuration: Int(clock[2]), maskDuration: Int(clock[1]),
+                        maskMode: UInt32(bitPattern: mask.dualTextureRawInputs.key_cc))
+    }
+
     private func payload(_ member: Reference, in data: Data) throws -> Data {
         guard member.offset > 0, member.length > 0, member.offset <= data.count,
             member.length <= data.count - member.offset

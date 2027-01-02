@@ -98,26 +98,28 @@ extension ScriptMachine {
 
     /// Hints for the host's decoder only. Never load a new script, execute
     /// ahead or decide a branch. Only the actual sound request starts a track.
-    package var firstSkipAudioCandidates: [ScriptModuleReference] {
+    package var firstSkipAudioPaths: [String] {
         guard liveDialogueSkipIsActive, acceptsFirstDialogueInput,
               let catalog = repository?.catalog, let story = researchCurrentStoryDialoguePosition else { return [] }
+        func available(_ name: String) -> Bool {
+            catalog.reference(forPhysical: "data1.pack/" + name) != nil || (try? catalog.isIndexed(name)) == true
+        }
         for frame in storage.frames.reversed() {
             guard let records = frame.returnProgram?.document.records, let index = frame.returnIndex,
                   index > 0, records.indices.contains(index - 1), records[index - 1].location == story
             else { continue }
-            var voices = [ScriptModuleReference]()
-            var music: ScriptModuleReference?
+            var voices = [String]()
+            var music: String?
             for record in records[index...].prefix(192) {
                 guard record.location.sourceFile == story.sourceFile else { break }
-                if voices.count < 2, record.kind == .sound, let id = record.identifier,
-                   id.hasSuffix("％"), let ref = catalog.reference(forPhysical:
-                    "data1.pack/voice/\(asciiLower(String(id.dropLast()))).ogg"), !voices.contains(ref) {
-                    voices.append(ref)
+                if voices.count < 2, record.kind == .sound, let id = record.identifier, id.hasSuffix("％") {
+                    let name = "voice/\(asciiLower(String(id.dropLast()))).ogg"
+                    if !voices.contains(name), available(name) { voices.append(name) }
                 } else if music == nil, record.kind == .lineTag, record.command == "mload",
                           record.fields.count >= 2, record.fields[0].value == "BGM1" {
                     let name = asciiLower(record.fields[1].value)
-                    if name.hasPrefix("nbgm") {
-                        music = catalog.reference(forPhysical: "data1.pack/music/\(name).ogg")
+                    if name.hasPrefix("nbgm"), available("music/\(name).ogg") {
+                        music = "music/\(name).ogg"
                     }
                 }
                 if voices.count == 2 && music != nil { break }

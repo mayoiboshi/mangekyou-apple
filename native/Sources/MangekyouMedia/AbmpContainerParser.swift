@@ -230,7 +230,8 @@ enum AbmpContainerParser {
                     contentVerified = true
                 }
             } else if format == "IMOAVI" && includeExtendedValues {
-                if let parsed = try? parseImoavi(decoded) {
+                let titleHolds = containerSHA == FirstTitleIntro.digest && imageSlot == 0
+                if let parsed = try? parseImoavi(decoded, allowFrameHolds: titleHolds) {
                     width = parsed.width
                     height = parsed.height
                     imoaviVerified = true
@@ -595,7 +596,7 @@ enum AbmpContainerParser {
         return (width, height)
     }
 
-    private static func parseImoavi(_ data: Data) throws -> (
+    static func parseImoavi(_ data: Data, allowFrameHolds: Bool = false) throws -> (
         width: Int,
         height: Int,
         frames: [ImageMemberRecipe.FrameReference]
@@ -627,6 +628,12 @@ enum AbmpContainerParser {
             let recordSize = Int(AbmpBytes.u32(data, cursor))
             let payloadSize = Int(AbmpBytes.u32(data, cursor + 20))
             let jpegOffset = cursor + 28
+            // FirstTitleIntro maps 117 display positions to 112 JPEGs. A
+            // hold advances the slot, but contributes no new JPEG range.
+            if allowFrameHolds, payloadSize == 0, recordSize == 28, !frames.isEmpty {
+                cursor = jpegOffset
+                continue
+            }
             guard payloadSize > 0,
                   jpegOffset <= data.count,
                   payloadSize <= data.count - jpegOffset else {
