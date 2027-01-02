@@ -31,3 +31,44 @@ enum FirstStartupMedia {
         return pending
     }
 }
+
+/// A bounded lookahead while Skip is active. No speculative playback:
+/// the decoder output is used only for an identical whole-file request.
+struct FirstSkipAudio: Sendable {
+    private var jobs: [ScriptLocation: Task<PlayerMovie, Error>] = [:]
+
+    mutating func take(_ source: ScriptLocation) -> Task<PlayerMovie, Error>? {
+        jobs.removeValue(forKey: source)
+    }
+
+    mutating func update(_ candidates: [ScriptModuleReference], assets: SafeDirectory, ffmpeg: URL,
+                         cached: (ScriptLocation) -> Bool) {
+        var next: [ScriptLocation: Task<PlayerMovie, Error>] = [:]
+        for reference in candidates {
+            if let source = jobs.keys.first(where: {
+                $0.sourceFile == reference.sourceFile && $0.sourceSHA256 == reference.sourceSHA256
+            }) {
+                next[source] = take(source)
+                continue
+            }
+            guard let size = try? assets.withFile(reference.sourceFile, { _, size in Int(size) }),
+                  (1...8 * 1024 * 1024).contains(size) else { continue }
+            let source = reference.wholeFileLocation(byteLength: size)
+            guard !cached(source) else { continue }
+            next[source] = Task.detached(priority: .utility) {
+                try PlayerMovie.prepareAudio(source, assets: assets, ffmpeg: ffmpeg,
+                    fastLossless: source.sourceFile.hasPrefix("data1.pack/music/"))
+            }
+        }
+        cancel()
+        jobs = next
+    }
+
+    mutating func cancel() {
+        for job in jobs.values {
+            job.cancel()
+            Task.detached { (try? await job.value)?.remove() }
+        }
+        jobs.removeAll()
+    }
+}
