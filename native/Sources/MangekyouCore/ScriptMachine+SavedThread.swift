@@ -17,7 +17,8 @@ extension ScriptMachine {
     }
 
     private static func savedScopeName(_ handles: [UInt64], storage: ScriptStorage, frame: ScriptFrame,
-                                       checkpointScope: CheckpointScope? = nil) throws -> String? {
+                                       checkpointScope: CheckpointScope? = nil,
+                                       firstTitle: Bool = false) throws -> String? {
         guard !handles.isEmpty else { return nil }
         guard handles.count == 1, let handle = handles.first else {
             throw ResourceError.rejected("save_scope_selector_count_outside_profile")
@@ -28,7 +29,8 @@ extension ScriptMachine {
         if let checkpointScope, handle == checkpointScope.handle { return checkpointScope.rawValue }
         let isSaveableTimer = storage.timers[handle].map(Self.isSaveScopedTimer) ?? false
         guard storage.tables[handle] != nil || storage.lists[handle] != nil ||
-                  storage.images[handle] != nil || storage.movies[handle] != nil || isSaveableTimer else {
+                  storage.images[handle] != nil || storage.movies[handle] != nil || isSaveableTimer ||
+                  (firstTitle && isFirstDialogueScope(handle, in: storage)) else {
             if storage.timers[handle] != nil {
                 throw ResourceError.rejected("save_scope_active_timer_outside_profile")
             }
@@ -80,7 +82,7 @@ extension ScriptMachine {
 
     static func restoredScope(_ name: String?, storage: ScriptStorage, frame: ScriptFrame,
                               checkpointScope: CheckpointScope? = nil,
-                              slotHeaderVersion: Int32 = 10) throws -> [UInt64] {
+                              slotHeaderVersion: Int32 = 10, firstTitle: Bool = false) throws -> [UInt64] {
         guard let name else { return [] }
         let loweredName = asciiLower(name)
         if let checkpointScope,
@@ -146,13 +148,15 @@ extension ScriptMachine {
                 }
             }
             let key = Data(loweredName.utf8)
+            let dialogue = firstTitle && slotHeaderVersion == 10 && loweredName == "messagetext"
             guard frame.locals[key] == nil, !storage.globalObjectAliases.contains(key),
                   let binding = storage.global[key], binding.elements.count == 1,
                   case .object(let handle) = binding.first,
                   storage.tables[handle] != nil || storage.lists[handle] != nil || storage.images[handle] != nil ||
                       storage.movies[handle] != nil ||
+                      (dialogue && isFirstDialogueScope(handle, in: storage)) ||
                       (storage.timers[handle].map(Self.isSaveScopedTimer) ?? false),
-                  try savedScopeName([handle], storage: storage, frame: frame) == loweredName else {
+                  try savedScopeName([handle], storage: storage, frame: frame, firstTitle: dialogue) == loweredName else {
                 throw ResourceError.rejected("saved_routine_scope_outside_profile")
             }
             return [handle]
@@ -208,11 +212,12 @@ extension ScriptMachine {
             }
             label = "@@" + name
         }
+        let firstTitle = slotHeaderVersion == 10 && usesFirstTitleWindow
         for (index, frame) in storage.frames.enumerated() {
             let scopeIssue: String?
             do {
                 _ = try Self.savedScopeName(frame.tableScope, storage: storage, frame: frame,
-                    checkpointScope: index == storage.frames.count - 1 ? checkpointScope : nil)
+                    checkpointScope: index == storage.frames.count - 1 ? checkpointScope : nil, firstTitle: firstTitle)
                 scopeIssue = nil
             }
             catch { scopeIssue = String(describing: error) }
@@ -384,7 +389,7 @@ extension ScriptMachine {
             }
             var scope = Array(repeating: "", count: 16)
             if let name = try Self.savedScopeName(frame.tableScope, storage: storage, frame: frame,
-                checkpointScope: active ? checkpointScope : nil) { scope[0] = name }
+                checkpointScope: active ? checkpointScope : nil, firstTitle: firstTitle) { scope[0] = name }
             return try SaveReaderCursor.Routine.encode(scope: scope,
                 rawState: active ? wait.mode : 0, waitTime: active ? wait.remaining : 0,
                 skipTime: active ? wait.initial : 0, channel: 0,

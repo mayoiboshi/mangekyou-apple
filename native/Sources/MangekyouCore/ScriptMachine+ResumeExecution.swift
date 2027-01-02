@@ -188,7 +188,7 @@ extension ScriptMachine {
                     staged.frames[index].tableScope = try Self.restoredScope(name, storage: staged,
                         frame: staged.frames[index],
                         checkpointScope: isActive ? Self.checkpointScope(at: resume) : nil,
-                        slotHeaderVersion: slot.headerVersion)
+                        slotHeaderVersion: slot.headerVersion, firstTitle: usesFirstTitleWindow)
                 }
                 try Self.stageSavedDialogueLog(saveResumeBoundary?.statePrefix, state: state,
                                                location: record.location, storage: &staged)
@@ -260,7 +260,7 @@ extension ScriptMachine {
             staged.frames[0].tableScope = try Self.restoredScope(restoredScopeNames[0], storage: staged,
                 frame: staged.frames[0], checkpointScope: root.rawState == 0
                     ? Self.checkpointScope(at: target.program.document.records[target.index]) : nil,
-                slotHeaderVersion: slot.headerVersion)
+                slotHeaderVersion: slot.headerVersion, firstTitle: usesFirstTitleWindow)
             try Self.stageSavedDialogueLog(saveResumeBoundary?.statePrefix, state: state,
                                            location: record.location, storage: &staged)
             try staged.validate()

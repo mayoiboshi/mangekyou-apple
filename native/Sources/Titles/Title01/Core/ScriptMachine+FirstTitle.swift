@@ -228,6 +228,13 @@ extension ScriptMachine {
         firstTextOutline("messagetext", slot: 0, style: 13)
     }
 
+    // Some AVG calls wait inside MessageText. Save the named object just
+    // like a scoped image, never the transient handle or an arbitrary message.
+    static func isFirstDialogueScope(_ handle: UInt64, in storage: ScriptStorage) -> Bool {
+        storage.messages[handle] != nil &&
+            storage.global[Data("messagetext".utf8)]?.elements == [.object(handle)]
+    }
+
     private func firstTextOutline(_ name: String, slot: Int, style: Int32) -> (UInt64, UInt32)? {
         guard usesFirstTitleWindow,
               case .object(let id) = storage.global[Data(name.utf8)]?.first,

@@ -2,7 +2,7 @@ import AppKit
 
 // Render the independent desktop launcher mark at native iconset scales.
 @MainActor
-func icon(_ pixels: Int) throws -> Data {
+func icon(_ pixels: Int, square: Bool = false) throws -> Data {
     guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
                                     bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
                                     isPlanar: false, colorSpaceName: .deviceRGB,
@@ -24,8 +24,8 @@ func icon(_ pixels: Int) throws -> Data {
     func circle(_ center: CGPoint, _ radius: CGFloat) -> NSBezierPath {
         NSBezierPath(ovalIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius*2, height: radius*2))
     }
-    let rect = CGRect(x: 95, y: 95, width: 834, height: 834)
-    let tile = NSBezierPath(roundedRect: rect, xRadius: 187, yRadius: 187)
+    let rect = square ? CGRect(x: 0, y: 0, width: 1024, height: 1024) : CGRect(x: 95, y: 95, width: 834, height: 834)
+    let tile = square ? NSBezierPath(rect: rect) : NSBezierPath(roundedRect: rect, xRadius: 187, yRadius: 187)
     g.saveGState()
     g.setShadow(offset: CGSize(width: 0, height: -8), blur: 24, color: color(0x10081b, 0.32).cgColor)
     color(0x10142b).setFill()
@@ -97,14 +97,57 @@ func icon(_ pixels: Int) throws -> Data {
     NSBezierPath(ovalIn: CGRect(x: -13, y: -127, width: 26, height: 172)).fill()
     circle(CGPoint(x: 0, y: 53), 18).fill()
     g.restoreGState()
-    tile.lineWidth = 8
-    color(0xfff0ed, 0.12).setStroke()
-    tile.stroke()
+    if !square {
+        tile.lineWidth = 8
+        color(0xfff0ed, 0.12).setStroke()
+        tile.stroke()
+    } else {
+        guard let opaque = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
+                  bytesPerRow: 4 * pixels, space: CGColorSpaceCreateDeviceRGB(),
+                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue), let drawing = rep.cgImage else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        opaque.draw(drawing, in: CGRect(x: 0, y: 0, width: pixels, height: pixels))
+        let result = NSMutableData()
+        guard let image = opaque.makeImage(),
+              let writer = CGImageDestinationCreateWithData(result, "public.png" as CFString, 1, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        CGImageDestinationAddImage(writer, image, nil)
+        guard CGImageDestinationFinalize(writer) else { throw CocoaError(.fileWriteUnknown) }
+        return result as Data
+    }
     guard let bytes = rep.representation(using: .png, properties: [:]) else { throw CocoaError(.fileWriteUnknown) }
     return bytes
 }
 
 let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+if CommandLine.arguments.contains("--ipad-assets") {
+    let group = directory.appendingPathComponent("AppIcon.appiconset", isDirectory: true)
+    let mark = directory.appendingPathComponent("PadMark.imageset", isDirectory: true)
+    let accent = directory.appendingPathComponent("AccentColor.colorset", isDirectory: true)
+    for folder in [group, mark, accent] {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    let info: [String: Any] = ["author": "xcode", "version": 1]
+    let components = ["red": "0.680", "green": "0.130", "blue": "0.300", "alpha": "1.000"]
+    let color: [String: Any] = ["color-space": "srgb", "components": components]
+    let swatch: [String: Any] = ["idiom": "universal", "color": color]
+    try JSONSerialization.data(withJSONObject: ["colors": [swatch], "info": info], options: .sortedKeys)
+        .write(to: accent.appendingPathComponent("Contents.json"), options: .atomic)
+    let images: [[String: String]] = [["filename": "Icon.png", "idiom": "universal",
+        "platform": "ios", "size": "1024x1024"]]
+    let marks: [[String: String]] = [["filename": "Mark.png", "idiom": "universal", "scale": "2x"]]
+    for (folder, maps) in [(directory, []), (group, images), (mark, marks)] {
+        var object: [String: Any] = ["info": info]
+        if !maps.isEmpty { object["images"] = maps }
+        try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+            .write(to: folder.appendingPathComponent("Contents.json"), options: .atomic)
+    }
+    try icon(1024, square: true).write(to: group.appendingPathComponent("Icon.png"), options: .atomic)
+    try icon(192, square: true).write(to: mark.appendingPathComponent("Mark.png"), options: .atomic)
+    exit(0)
+}
 for size in [16, 32, 128, 256, 512] {
     for factor in 1...2 {
         let suffix = factor == 1 ? "" : "@2x"

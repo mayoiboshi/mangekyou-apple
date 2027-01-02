@@ -2,6 +2,7 @@ import SwiftUI
 import MangekyouCore
 import MangekyouMedia
 
+#if os(macOS)
 extension PlayerState {
     var acceptsFirstLogScroll: Bool {
         first && !isWaitingForLoadConfirmation && !firstAlbumViewer && !waitingForChoice &&
@@ -117,6 +118,8 @@ struct FirstDialogueInput {
         return exit ? .loadMenuEscape : nil
     }
 }
+
+#endif
 
 extension PlayerLayer {
     /// Parts of a single bar share one pointer target and presentation clock.
